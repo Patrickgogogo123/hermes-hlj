@@ -52,6 +52,10 @@ plugins:
           # 发送前的独立复核：一个没参与分析的新会话再审一遍结论。0 关闭；
           # 1 表示复核不过时最多回原会话修 1 轮，仍不过就不当结论发布。
           supervisor_max_rounds: 1
+          # lenient：只在结论与证据矛盾、答非所问、泄密、危险建议时报不过，拿不准就放行，
+          # 并顺手把反馈群摘要改通顺（改写稿仍要过运行时校验才采用）。
+          # strict：按全部标准判，不改写。
+          supervisor_strictness: lenient
         response_policy:
           @HLJ_INCLUDE response_policy@
 

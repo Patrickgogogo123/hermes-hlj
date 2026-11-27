@@ -760,6 +760,10 @@ class RouterClarifyTest(unittest.TestCase):
         self.plugin = load_package()
         self.plugin.register(self.ctx)
         self.started: list[str] = []
+        # The plugin module is shared across tests; keep the real launcher from the first load.
+        if not hasattr(self.plugin, "_real_start_worker"):
+            self.plugin._real_start_worker = self.plugin._start_worker
+        self.real_start_worker = self.plugin._real_start_worker
         self.plugin._start_worker = lambda ctx, config, task_id, operation_id, session_id: self.started.append(task_id) or (True, "term-1", "")
 
     def tearDown(self) -> None:
@@ -845,6 +849,19 @@ class RouterHandoffTest(RouterClarifyTest):
         plain = self.ctx.hooks["pre_llm_call"](platform="wecom", user_message="派单失败了怎么办", session_id="s")
         self.assertIn("context", plain)
         self.assertNotIn("action", plain)
+
+    def test_the_worker_is_told_which_review_mode_to_run(self) -> None:
+        task_id = self._finished_task("failed", code="X")  # any task in the store will do
+        config = self.plugin._worker_config(self.ctx)
+        started, _terminal, reason = self.real_start_worker(self.ctx, config, task_id, "op-2", "sess")
+        self.assertTrue(started, reason)
+        command = self.ctx.dispatches[-1][1]["command"]
+        self.assertIn("--supervisor-max-rounds 1", command)
+        self.assertIn("--supervisor-strictness lenient", command)
+        original = self.ctx.get_config
+        self.ctx.get_config = lambda key, default=None: "strict" if key == "worker.supervisor_strictness" else original(key, default)
+        self.assertTrue(self.real_start_worker(self.ctx, self.plugin._worker_config(self.ctx), task_id, "op-3", "sess")[0])
+        self.assertIn("--supervisor-strictness strict", self.ctx.dispatches[-1][1]["command"])
 
 
 class ClueDetectionTest(unittest.TestCase):
@@ -960,6 +977,48 @@ class WorkerGateTest(unittest.TestCase):
         self.assertIn("证据：", report)
         self.assertEqual(verdict["status"], "passed")
         self.assertEqual(json.loads((self.work / "final-result.json").read_text(encoding="utf-8"))["supervisor"]["status"], "passed")
+
+    TIDIED = "已判断为 bugfix，已经帮你联系研发处理，有结论后会再同步。"
+
+    def _verdict(self, **fields: Any) -> str:
+        return json.dumps({"passed": True, "issues": [], "required_fixes": [], **fields}, ensure_ascii=False)
+
+    def test_the_reviewer_may_tidy_the_summary_and_the_tidy_up_is_used_when_it_still_passes_the_rules(self) -> None:
+        self.reviews.append(self._verdict(feedback_polished=self.TIDIED))
+        summary, _report, _session, verdict = self._run()
+        self.assertEqual(summary, self.TIDIED)
+        self.assertTrue(verdict["polished"])
+        self.assertEqual(verdict["feedback_original"], "已判断为 bugfix，已经帮你联系研发处理。")
+
+    def test_a_tidy_up_that_breaks_a_rule_is_not_used(self) -> None:
+        self.reviews.append(self._verdict(feedback_polished="已判断为 bugfix，日志证据显示回调缺失。"))
+        summary, _report, _session, verdict = self._run()
+        self.assertEqual(summary, "已判断为 bugfix，已经帮你联系研发处理。")
+        self.assertFalse(verdict["polished"])
+        self.assertTrue(verdict["polish_rejected_because"][0].startswith("DEBUG_FEEDBACK_VISIBILITY"), verdict)
+
+    def test_a_tidy_up_cannot_introduce_an_identifier(self) -> None:
+        self.reviews.append(self._verdict(feedback_polished="已判断为 bugfix，订单 C99999999zzzzzz1 已经联系研发处理。"))
+        summary, _report, _session, verdict = self._run()
+        self.assertEqual(summary, "已判断为 bugfix，已经帮你联系研发处理。")
+        self.assertFalse(verdict["polished"])
+
+    def test_strict_mode_never_rewrites(self) -> None:
+        self.args.supervisor_strictness = "strict"
+        self.reviews.append(self._verdict(feedback_polished=self.TIDIED))
+        summary, _report, _session, verdict = self._run()
+        self.assertEqual(summary, "已判断为 bugfix，已经帮你联系研发处理。")
+        self.assertFalse(verdict.get("polished"))
+
+    def test_the_two_modes_ask_the_reviewer_for_different_things(self) -> None:
+        (self.work / "request.json").write_text("{}", encoding="utf-8")
+        task = {"request": {}}
+        lenient = self.worker._review_prompt(task, self.work, "摘要", "报告", "lenient")
+        strict = self.worker._review_prompt(task, self.work, "摘要", "报告", "strict")
+        self.assertIn("拿不准就判 true", lenient)
+        self.assertIn("不得增加或删除事实", lenient)
+        self.assertNotIn("拿不准就判 true", strict)
+        self.assertIn("不要改写结果", strict)
 
     def test_the_reviewers_doubts_go_back_to_the_same_session_once(self) -> None:
         self.reviews += [VERDICT_REJECT, VERDICT_PASS]

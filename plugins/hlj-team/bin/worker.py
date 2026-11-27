@@ -249,6 +249,9 @@ def _parse_args() -> argparse.Namespace:
     # Independent review before publishing. 0 switches it off; N is how many
     # review-then-repair rounds a result gets before it is published as unverified.
     parser.add_argument("--supervisor-max-rounds", type=int, default=1)
+    # lenient: only clear, serious problems fail a result, and the reviewer may
+    # tidy the short text the asker sees. strict: every criterion, no rewriting.
+    parser.add_argument("--supervisor-strictness", choices=["lenient", "strict"], default="lenient")
     return parser.parse_args()
 
 
@@ -708,24 +711,44 @@ def _review_material(workdir: Path) -> str:
     return text
 
 
-def _review_prompt(task: dict[str, Any], workdir: Path, summary: str, report: str) -> str:
+# What a reviewer must not let through. In the lenient mode (the default) only
+# clear, serious problems count, because a reviewer that fails results over
+# wording would hold up every task; strict mode applies every criterion.
+_REVIEW_RULES_LENIENT = (
+    "现在是宽松模式。目的只有两个：不让明显有问题的结论发出去；把给提问者看的那段话理顺。不是把结果改得完美。\n"
+    "只有下面四种情况才判 passed=false，拿不准就判 true：\n"
+    "1. 结论与材料直接矛盾，或者把材料里没有的事当成事实写出来（明确标成推测的不算）。\n"
+    "2. 没有回答原始问题。\n"
+    "3. 泄露密钥或完整手机号，或者给提问者看的摘要里出现 SLS、trace、调用链、代码路径、内部工具名。\n"
+    "4. 建议里包含未经确认就改数据、删数据、在线上执行写操作的步骤。\n"
+    "下面这些一律不算问题，不要因此判 false：措辞、格式、详略、顺序；标明了是推测的假设；次要细节缺少依据；你自己会换一种排查思路。\n"
+    "feedback_polished：把「待复核的反馈群摘要」稍微改写得通顺一点，像同事之间说话，保持原意。"
+    "只能调整措辞和语序，不得增加或删除事实、数字、结论、建议，不得出现材料里没有的订单号、姓名、术语；"
+    "长度与原文相近，不超过 300 字。原文已经通顺就原样返回。"
+)
+_REVIEW_RULES_STRICT = (
+    "现在是严格模式。判定标准：\n"
+    "1. 有据：报告里的事实性断言（时间、报错、订单号、traceId、userId、代码位置）都能在材料里找到依据；"
+    "找不到依据又没有明确标成推测的，算 unsupported_claim。\n"
+    "2. 对题：结论回答了原始问题；答非所问算 not_answered。\n"
+    "3. 一致：结论与证据之间、摘要与报告之间不自相矛盾。\n"
+    "4. 不泄露：反馈群摘要不出现 SLS、trace、调用链、代码路径、内部工具名，也没有密钥或完整手机号。\n"
+    "5. 建议安全：不包含未经确认就改数据、删数据、在线上执行写操作的步骤。\n"
+    "只有影响结论正确性、或造成泄露与误导的问题才判 passed=false；措辞、格式、详略一律不算问题。\n"
+    "不要改写结果，feedback_polished 返回空字符串。"
+)
+
+
+def _review_prompt(task: dict[str, Any], workdir: Path, summary: str, report: str, strictness: str = "lenient") -> str:
+    rules = _REVIEW_RULES_STRICT if strictness == "strict" else _REVIEW_RULES_LENIENT
     return (
-        "你是 HLJ 排障结果的独立复核员。你没有参与分析，只依据下面给出的材料，"
-        "判断这份结果能不能发给提问题的人和研发群。\n"
+        "你是 HLJ 排障结果的复核员。你没有参与分析，只依据下面给出的材料看这份结果。\n"
         "只输出一个 JSON 对象，不要输出其它文字，不要调用任何工具，不要修改任何文件。\n"
         "输出格式：\n"
         '{"passed": true 或 false, "confidence": 0 到 1 的数字, '
         '"issues": [{"type": "unsupported_claim|not_answered|misclassified|contradiction|internal_leak|unsafe_advice", "detail": "具体说明并引用原文"}], '
-        '"required_fixes": ["给分析者的具体修改要求"], "summary": "一两句话的复核结论"}\n'
-        "判定标准：\n"
-        "1. 有据：报告里的事实性断言（时间、报错、订单号、traceId、userId、代码位置）都能在材料里找到依据；"
-        "找不到依据又没有明确标成推测的，算 unsupported_claim。\n"
-        "2. 对题：结论回答了原始问题；答非所问算 not_answered。\n"
-        "3. 一致：结论与证据之间、摘要与报告之间不自相矛盾。\n"
-        "4. 不泄露：反馈群摘要不出现 SLS、trace、调用链、代码路径、内部工具名，也没有密钥或完整手机号。\n"
-        "5. 建议安全：不包含未经确认就改数据、删数据、在线上执行写操作的步骤。\n"
-        "复核是为了拦住会误导人的结论，不是为了润色：只有影响结论正确性、或造成泄露与误导的问题才判 passed=false；"
-        "措辞、格式、详略一律不算问题。材料不足以支持某个方向时，倾向判 passed=false 并说明缺什么。\n\n"
+        '"required_fixes": ["给分析者的具体修改要求"], "summary": "一两句话的复核结论", "feedback_polished": "改写后的反馈群摘要，不改写时为空字符串"}\n'
+        f"{rules}\n\n"
         f"## 原始请求\n{json.dumps(task.get('request') or {}, ensure_ascii=False)}\n\n"
         f"## 材料（已脱敏）\n{_review_material(workdir)}\n\n"
         f"## 待复核的反馈群摘要\n{summary}\n\n"
@@ -754,7 +777,31 @@ def _parse_verdict(text: str) -> dict[str, Any] | None:
         "issues": issues,
         "required_fixes": fixes,
         "summary": str(value.get("summary") or "")[:400],
+        "feedback_polished": str(value.get("feedback_polished") or "").strip()[:1600],
     }
+
+
+def _tidied_summary(
+    task_type: str, summary: str, report: str, verdict: dict[str, Any], corpus: str,
+) -> str:
+    """The reviewer's tidied summary when it still passes every runtime rule, else the Worker's own.
+
+    A light rewrite must not become a way for a fact to slip in, so it is
+    checked exactly like an original result.
+    """
+    polished = str(verdict.get("feedback_polished") or "").strip()
+    verdict["polished"] = False
+    if not polished or polished == summary:
+        return summary
+    problems = _validate_worker_result(task_type, polished, report) + _unsupported_identifiers(corpus, polished, report)
+    if len(polished) > max(300, int(len(summary) * 1.5) + 60):
+        problems.append("POLISH_TOO_LONG: 改写后的摘要比原文长太多")
+    if problems:
+        verdict["polish_rejected_because"] = problems[:3]
+        return summary
+    verdict["polished"] = True
+    verdict["feedback_original"] = summary
+    return polished
 
 
 def _review(
@@ -770,10 +817,11 @@ def _review(
     deterministic checks remain the only gate.
     """
     base = {"status": "reviewer_error", "passed": True, "issues": [], "required_fixes": [], "summary": ""}
+    strictness = str(getattr(args, "supervisor_strictness", "lenient") or "lenient")
     try:
         raw, _review_session = _run_zcode(
             task, workdir, args, worker_home, codex_home, repository_root,
-            prompt_override=_review_prompt(task, workdir, summary, report), route=route, review=True,
+            prompt_override=_review_prompt(task, workdir, summary, report, strictness), route=route, review=True,
         )
     except WorkerError as exc:
         return {**base, "summary": f"复核未能运行（{exc.code}），按运行时校验的结果发布。"}
@@ -1607,6 +1655,8 @@ def _validate_and_repair(
         if verdict["status"] == "rejected":
             fixes = verdict["required_fixes"] or verdict["issues"] or ["结论缺乏材料支持"]
             return summary, report, [f"SUPERVISOR_REJECTED: {fix}" for fix in fixes[:5]], [], verdict
+        if str(getattr(args, "supervisor_strictness", "lenient") or "lenient") == "lenient":
+            summary = _tidied_summary(task_type, summary, report, verdict, corpus)
         return summary, report, [], [], verdict
 
     def record(attempt: int, feedback: str, report: str, errors: list[str], verdict: dict[str, Any] | None) -> None:

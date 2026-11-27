@@ -220,6 +220,8 @@ def _worker_config(ctx) -> dict[str, Any]:
         "hplus_token_env": str(ctx.get_config("worker.hplus_token_env", "HLJ_HPLUS_TOKEN") or "HLJ_HPLUS_TOKEN").strip(),
         # Independent review before anything is published; 0 switches it off.
         "supervisor_max_rounds": int(ctx.get_config("worker.supervisor_max_rounds", 1) if ctx.get_config("worker.supervisor_max_rounds", 1) is not None else 1),
+        # lenient (the default) only fails clear, serious problems and tidies the text the asker sees.
+        "supervisor_strictness": str(ctx.get_config("worker.supervisor_strictness", "lenient") or "lenient"),
         "response_policy": _response_policy(ctx),
     }
 
@@ -350,6 +352,7 @@ def _start_worker(ctx, config: dict[str, Any], task_id: str, operation_id: str, 
         argv.extend(["--hermes-bin", str(config["hermes_bin"])])
     argv.extend(["--hermes-home", str(_hermes_home())])
     argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 1)), 2)))])
+    argv.extend(["--supervisor-strictness", "strict" if config.get("supervisor_strictness") == "strict" else "lenient"])
     for user_id in response_policy.get("full_answer_user_ids", []) or []:
         if str(user_id).strip():
             argv.extend(["--full-answer-user-id", str(user_id).strip()])
