@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run any hermes subcommand against this profile, with .env loaded.
+#   ./bin/hlj-hermes doctor
+#   ./bin/hlj-hermes send --to wecom:<id> "hello"
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec python3 "$ROOT/scripts/launch.py" "$@"

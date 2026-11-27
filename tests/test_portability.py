@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""Guards against re-introducing machine-specific values."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from contextlib import suppress
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXCLUDED_DIRS = {".git", "tests", "__pycache__", "repos"}
+
+# Built from pieces so this file does not match itself.
+FORBIDDEN = (
+    "/" + "Users" + r"/[A-Za-z0-9._-]+",
+    "/" + "wang" + "/",
+    r"43\.98\." + r"178\.166",
+)
+
+# Standard macOS app locations are install candidates, not machine couplings.
+ALLOWED_APPLICATIONS = ("/Applications/ZCode.app", "/Applications/ChatGPT.app")
+
+
+def load(relative: str) -> types.ModuleType:
+    """Import a script from this repository under a throwaway module name."""
+    import importlib.util
+
+    path = ROOT / relative
+    spec = importlib.util.spec_from_file_location(f"hlj_test_{path.stem}", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def files() -> list[Path]:
+    result = []
+    for path in ROOT.rglob("*"):
+        if not path.is_file():
+            continue
+        if any(part in EXCLUDED_DIRS for part in path.relative_to(ROOT).parts):
+            continue
+        result.append(path)
+    return result
+
+
+class PortabilityTest(unittest.TestCase):
+    def test_no_machine_local_paths(self) -> None:
+        offenders = []
+        for path in files():
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for pattern in FORBIDDEN:
+                for match in re.finditer(pattern, text):
+                    offenders.append(f"{path.relative_to(ROOT)}: {match.group(0)}")
+            for match in re.finditer(r"/Applications/[A-Za-z0-9][A-Za-z0-9._-]*", text):
+                if not match.group(0).startswith(ALLOWED_APPLICATIONS):
+                    offenders.append(f"{path.relative_to(ROOT)}: {match.group(0)}")
+        self.assertEqual(offenders, [], "\n".join(offenders))
+
+    def test_env_example_has_no_secret_shape(self) -> None:
+        text = (ROOT / ".env.example").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"\bsk-[A-Za-z0-9]{16,}", text))
+        self.assertIsNone(re.search(r"\b[0-9a-f]{64}\b", text))
+
+    def test_config_template_keeps_placeholders(self) -> None:
+        text = (ROOT / "config" / "config.yaml.tpl").read_text(encoding="utf-8")
+        for placeholder in (
+            "@HLJ_REPO_ROOT@",
+            "@HLJ_CODEX_BIN@",
+            "@HLJ_ZCODE_BIN@",
+            "@HLJ_ZCODE_NODE_BIN@",
+            "@HLJ_HERMES_BIN@",
+        ):
+            self.assertIn(placeholder, text)
+        self.assertNotIn("43." + "98." + "178." + "166", text)
+
+    def test_dry_run_does_not_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "setup_home.py"),
+                 "--repo", str(ROOT), "--home", str(home), "--dry-run"],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("[write]", result.stdout)
+            # Nothing at all. Probing a hermes binary used to make Hermes
+            # provision the target profile here (hundreds of MB), which is why
+            # this test took 95 seconds and raced its own cleanup on a Mac
+            # that has Hermes.
+            self.assertFalse(home.exists(), sorted(p.name for p in home.iterdir()) if home.exists() else "")
+
+
+class InstallerProbeTest(unittest.TestCase):
+    """Probing a hermes binary must stay cheap and must not outlive its timeout."""
+
+    def test_timed_out_probe_kills_its_children(self) -> None:
+        module = load("scripts/setup_home.py")
+        module.PROBE_TIMEOUT_SECONDS = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            pid_file = root / "grandchild.pid"
+            stub = root / "hermes"
+            # A launcher that starts a long-lived child of its own, then hangs.
+            stub.write_text(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"" + str(pid_file) + "\"\nsleep 60\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            started = time.monotonic()
+            self.assertFalse(module.works(str(stub), ["plugins", "list"], None))
+            self.assertLess(time.monotonic() - started, 30)
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and alive(pid):
+                    time.sleep(0.1)
+                self.assertFalse(alive(pid), f"child {pid} of the timed-out probe is still running")
+            finally:
+                if alive(pid):
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+
+    def test_only_an_install_probes_hermes_and_it_does_so_in_the_target(self) -> None:
+        module = load("scripts/setup_home.py")
+        calls = []
+        module.first_working = lambda candidates, args, home=None: calls.append((tuple(args), home)) or ""
+        env = {"HLJ_HERMES_BIN": "/nonexistent/hermes"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "target"
+            stub = root / "hermes"
+            stub.write_text("", encoding="utf-8")
+            env = {"HLJ_HERMES_BIN": str(stub)}
+            # A dry run executes nothing for hermes: `plugins list` makes
+            # Hermes provision the profile it is given.
+            detected = module.detect(root, target, env, dry_run=True)
+            self.assertEqual(detected["HLJ_HERMES_BIN"], str(stub))
+            self.assertEqual({args for args, _ in calls}, {("--version",)})
+            # An install has to probe in the profile being installed: the pm
+            # launcher refuses a profile it has not provisioned, the venv
+            # binary works in any, so only the target tells them apart.
+            module.detect(root, target, env)
+            self.assertEqual(calls[-1], (("plugins", "list"), target))
+
+    def test_engine_line_says_none_when_nothing_was_detected(self) -> None:
+        module = load("scripts/setup_home.py")
+        self.assertIn("[engine] none", module.engine_line("codex", ""))
+        self.assertEqual(module.engine_line("codex", "/usr/bin/codex"), "[engine] codex")
+        self.assertEqual(module.engine_line("zcode", ""), "[engine] zcode")
+
+
+class DoctorTest(unittest.TestCase):
+    def test_empty_config_values_do_not_read_the_next_line(self) -> None:
+        module = load("scripts/doctor.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yaml"
+            path.write_text(
+                "        worker:\n"
+                "          codex_bin: \n"
+                "          # a comment between empty values\n"
+                "          zcode_bin: \n"
+                "          zcode_node_bin: \n"
+                "          zcode_data_dir: /x/zcode-data\n"
+                "          hermes_bin: \n"
+                "        response_policy: {}\n",
+                encoding="utf-8",
+            )
+            values = module.config_values(path)
+        self.assertEqual(values["codex_bin"], "")
+        self.assertEqual(values["zcode_bin"], "")
+        self.assertEqual(values["zcode_node_bin"], "")
+        self.assertEqual(values["hermes_bin"], "")
+        # Not a key doctor reads; it must not leak into a neighbouring value.
+        self.assertNotIn("zcode_data_dir", values)
+        self.assertNotIn("/x/zcode-data", values.values())
+        self.assertNotIn("repository_root", values)
+
+    def test_query_key_check_follows_the_key_file(self) -> None:
+        module = load("scripts/doctor.py")
+        helper_name = Path("plugins") / "hlj-team" / "skills" / "sls-log-query" / "scripts" / "agent_scope_sls_key.py"
+        fake_key = "ab" * 32  # the right shape, not a real key
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp).resolve()
+            helper = fake_home / "plugins" / "hlj-team" / "skills" / "sls-log-query" / "scripts" / "agent_scope_sls_key.py"
+            helper.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / helper_name, helper)
+            previous_home = os.environ.get("HOME")
+            previous_key = os.environ.pop("AGENT_SCOPE_SLS_API_KEY", None)
+            os.environ["HOME"] = str(fake_home)
+            try:
+                status, detail = module.query_key_status(fake_home)
+                self.assertEqual(status, "FAIL")
+                self.assertIn("import", detail)
+                self.assertNotIn(fake_key, detail)
+                key_dir = fake_home / ".config" / "hlj-ai-agents"
+                key_dir.mkdir(parents=True, mode=0o700)
+                key_dir.chmod(0o700)
+                key_file = key_dir / "agent-scope-sls-key"
+                key_file.write_text(fake_key + "\n", encoding="ascii")
+                key_file.chmod(0o600)
+                status, detail = module.query_key_status(fake_home)
+                self.assertEqual(status, "PASS")
+                self.assertNotIn(fake_key, detail)
+            finally:
+                if previous_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = previous_home
+                if previous_key is not None:
+                    os.environ["AGENT_SCOPE_SLS_API_KEY"] = previous_key
+
+    def test_roster_check_reads_the_install_manifest(self) -> None:
+        module = load("scripts/doctor.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            self.assertIsNone(module.placeholder_parts(home))  # nothing installed
+            (home / "hlj-team").mkdir()
+            manifest = home / "hlj-team" / "install-manifest.json"
+            manifest.write_text("{}", encoding="utf-8")
+            self.assertIsNone(module.placeholder_parts(home))  # install predates the check
+            manifest.write_text('{"placeholder_parts": ["response_policy"]}', encoding="utf-8")
+            self.assertEqual(module.placeholder_parts(home), ["response_policy"])
+            manifest.write_text('{"placeholder_parts": []}', encoding="utf-8")
+            self.assertEqual(module.placeholder_parts(home), [])
+
+
+class PrivatePartsTest(unittest.TestCase):
+    """The roster and WeCom IDs are not in the repository; the installer splices them back in."""
+
+    @staticmethod
+    def _repo(root: Path) -> tuple[Path, Path, types.ModuleType]:
+        module = load("scripts/setup_home.py")
+        repo = root / "repo"
+        parts = repo / "config" / "private"
+        parts.mkdir(parents=True)
+        template = repo / "config" / "config.yaml.tpl"
+        template.write_text(
+            "plugins:\n  entries:\n    hlj-team:\n      settings:\n        response_policy:\n"
+            "          @HLJ_INCLUDE response_policy@\n"
+            "platforms:\n  wecom:\n    home_channel:\n"
+            "      @HLJ_INCLUDE home_channel@\n",
+            encoding="utf-8",
+        )
+        (parts / "response_policy.example.yaml").write_text("# example\nfull_answer_user_ids:\n  - wo-EXAMPLE\n", encoding="utf-8")
+        (parts / "home_channel.example.yaml").write_text("platform: wecom\nchat_id: wr-EXAMPLE\n", encoding="utf-8")
+        return repo, template, module
+
+    def test_parts_land_under_their_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, template, module = self._repo(Path(tmp).resolve())
+            text, leftovers = module.render_template(template, repo, {})
+            self.assertEqual(leftovers, [])
+            self.assertIn("        response_policy:\n          # example\n          full_answer_user_ids:\n            - wo-EXAMPLE\n", text)
+            self.assertIn("    home_channel:\n      platform: wecom\n      chat_id: wr-EXAMPLE\n", text)
+
+    def test_a_fresh_clone_previews_from_the_examples_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, template, module = self._repo(Path(tmp).resolve())
+            names = module.include_names(template)
+            self.assertEqual(names, ["response_policy", "home_channel"])
+            # Rendering is a preview: it falls back to the examples and creates no file.
+            module.render_template(template, repo, {})
+            self.assertEqual(
+                sorted(p.name for p in (repo / "config" / "private").iterdir()),
+                ["home_channel.example.yaml", "response_policy.example.yaml"],
+            )
+            module.ensure_private_parts(repo, names)
+            self.assertEqual(module.placeholder_parts(repo, names), ["response_policy", "home_channel"])
+
+    def test_private_values_win_and_editing_them_changes_the_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, template, module = self._repo(Path(tmp).resolve())
+            names = module.include_names(template)
+            module.ensure_private_parts(repo, names)
+            before = module.config_fingerprint(repo, template, names)
+            (repo / "config" / "private" / "response_policy.yaml").write_text(
+                "full_answer_user_ids:\n  - wo-SOMEONE-ELSE\n", encoding="utf-8")
+            text, _ = module.render_template(template, repo, {})
+            self.assertIn("            - wo-SOMEONE-ELSE\n", text)
+            self.assertNotIn("wo-EXAMPLE", text.split("home_channel:")[0])
+            self.assertEqual(module.placeholder_parts(repo, names), ["home_channel"])
+            self.assertNotEqual(module.config_fingerprint(repo, template, names), before)
+
+    def test_the_repository_holds_no_wecom_ids(self) -> None:
+        module = load("scripts/setup_home.py")
+        for name in module.include_names(ROOT / "config" / "config.yaml.tpl"):
+            self.assertTrue((ROOT / "config" / "private" / f"{name}.example.yaml").is_file(), f"config/private/{name}.example.yaml is missing")
+        # config/private/<name>.yaml is gitignored and may sit in a checkout with
+        # the real values; everything else must be free of WeCom IDs.
+        id_pattern = re.compile(r"\b[wr]o[A-Za-z0-9]{18,}\b")
+        for path in files():
+            if path.parent == ROOT / "config" / "private" and path.name.endswith(".yaml"):
+                continue
+            self.assertIsNone(id_pattern.search(path.read_text(encoding="utf-8", errors="ignore")), f"WeCom ID in {path.relative_to(ROOT)}")
+
+
+class EnvSeedTest(unittest.TestCase):
+    """A .env written by the Hermes installer must still receive this project's keys."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # The installer writes into its --repo (config/private/*.yaml), so the tests
+        # run it against a copy and leave the checkout alone.
+        cls.repo = Path(tempfile.mkdtemp()) / "repo"
+        shutil.copytree(ROOT, cls.repo, ignore=shutil.ignore_patterns(".git", "tests", "__pycache__"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.repo.parent, ignore_errors=True)
+
+    @classmethod
+    def _install(cls, root: Path, *extra: str) -> subprocess.CompletedProcess:
+        # Stock PATH and a throwaway HOME: no hermes binary is visible, so the
+        # installer cannot start provisioning the profile.
+        fake_home = root / "userhome"
+        fake_home.mkdir(exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_") and k not in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}
+        env.update(HOME=str(fake_home), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "setup_home.py"),
+             "--repo", str(cls.repo), "--home", str(root / "home"), *extra],
+            capture_output=True, text=True, timeout=120, env=env,
+        )
+
+    @staticmethod
+    def _module() -> types.ModuleType:
+        return load("scripts/setup_home.py")
+
+    def test_keys_missing_from_an_existing_env_are_added(self) -> None:
+        module = self._module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env_file = root / "home" / ".env"
+            env_file.parent.mkdir()
+            # What the Hermes installer leaves behind: its own keys, none of ours.
+            env_file.write_text("# written by the hermes installer\nOPENAI_API_KEY=\nHLJ_ROUTER_MODEL=my-own-model\n", encoding="utf-8")
+            result = self._install(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # What was there stays, byte for byte, at the top.
+            self.assertTrue(env_file.read_text(encoding="utf-8").startswith(
+                "# written by the hermes installer\nOPENAI_API_KEY=\nHLJ_ROUTER_MODEL=my-own-model\n"))
+            values = module.load_dotenv(env_file)
+            self.assertEqual(values["HLJ_ROUTER_MODEL"], "my-own-model")
+            self.assertEqual(values["OPENAI_API_KEY"], "")
+            for key in ("HLJ_RELAY_BASE_URL", "GLM_API_KEY", "WECOM_BOT_ID", "WECOM_SECRET", "WECOM_DM_POLICY", "GATEWAY_ALLOW_ALL_USERS"):
+                self.assertIn(key, values)
+            self.assertEqual(values["WECOM_DM_POLICY"], "open")
+            self.assertEqual(values["HLJ_WORKER_TIMEOUT"], "2700")
+            self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+            self.assertIn("[update]", result.stdout)
+
+    def test_dry_run_leaves_an_existing_env_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env_file = root / "home" / ".env"
+            env_file.parent.mkdir()
+            env_file.write_text("OPENAI_API_KEY=\n", encoding="utf-8")
+            before = env_file.read_bytes()
+            result = self._install(root, "--dry-run")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_file.read_bytes(), before)
+            self.assertIn("[dry-run] add to", result.stdout)
+
+    def test_nothing_is_added_when_every_key_is_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env_file = root / "home" / ".env"
+            env_file.parent.mkdir()
+            shutil.copyfile(ROOT / ".env.example", env_file)
+            before = env_file.read_bytes()
+            result = self._install(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_file.read_bytes(), before)
+            self.assertIn(f"[skip] {env_file} exists", result.stdout)
+
+
+class InstallerLinkTest(unittest.TestCase):
+    """setup_home.py must stop before writing when a managed path is a link."""
+
+    @staticmethod
+    def _module() -> types.ModuleType:
+        import importlib.util
+        import types
+
+        spec = importlib.util.spec_from_file_location("hlj_setup_home_test", ROOT / "scripts" / "setup_home.py")
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+    @staticmethod
+    def _layout(tmp: str) -> tuple[Path, Path, Path]:
+        root = Path(tmp).resolve()
+        repo, home, old = root / "repo", root / "home", root / "old-plugin"
+        (repo / "plugins" / "hlj-team" / "skills" / "sls-log-query").mkdir(parents=True)
+        (repo / "plugins" / "hlj-team" / "plugin.yaml").write_text("name: hlj-team\n", encoding="utf-8")
+        (repo / "skills" / "technical-writing").mkdir(parents=True)
+        old.mkdir()
+        (old / "old.txt").write_text("old plugin", encoding="utf-8")
+        return repo, home, old
+
+    def _blocked(self, repo: Path, home: Path) -> list[Path]:
+        module = self._module()
+        return module.blocked_links(module.sync_plan(repo, home), home)
+
+    def test_link_to_elsewhere_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, home, old = self._layout(tmp)
+            (home / "plugins").mkdir(parents=True)
+            (home / "plugins" / "hlj-team").symlink_to(old, target_is_directory=True)
+            self.assertEqual(self._blocked(repo, home), [home / "plugins" / "hlj-team"])
+
+    def test_link_in_a_parent_directory_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, home, old = self._layout(tmp)
+            home.mkdir()
+            (home / "plugins").symlink_to(old, target_is_directory=True)
+            self.assertEqual(self._blocked(repo, home), [home / "plugins"])
+
+    def test_link_to_the_repository_copy_is_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, home, _ = self._layout(tmp)
+            (home / "plugins").mkdir(parents=True)
+            (home / "plugins" / "hlj-team").symlink_to(repo / "plugins" / "hlj-team", target_is_directory=True)
+            module = self._module()
+            plan = module.sync_plan(repo, home)
+            self.assertEqual(module.blocked_links(plan, home), [])
+            for source, destination in plan:
+                module.sync_tree(source, destination, False)
+            self.assertTrue((home / "plugins" / "hlj-team").is_symlink())
+            self.assertTrue((repo / "plugins" / "hlj-team" / "plugin.yaml").is_file())
+            self.assertTrue((home / "skills" / "technical-writing").is_dir())
+
+    def test_install_stops_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home, old = root / "home", root / "old-plugin"
+            old.mkdir()
+            (old / "old.txt").write_text("old plugin", encoding="utf-8")
+            (home / "plugins").mkdir(parents=True)
+            (home / "config.yaml").write_text("someone's own config", encoding="utf-8")
+            (home / "plugins" / "hlj-team").symlink_to(old, target_is_directory=True)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "setup_home.py"),
+                 "--repo", str(ROOT), "--home", str(home)],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("[refuse]", result.stdout)
+            self.assertIn("--home", result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse((home / ".env").exists())
+            self.assertFalse((home / "hlj-team").exists())
+            self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), "someone's own config")
+            self.assertTrue((home / "plugins" / "hlj-team").is_symlink())
+            self.assertTrue((old / "old.txt").is_file())
+
+
+class InstallScriptTest(unittest.TestCase):
+    """install.sh is the first thing a new machine runs; it must refuse early and say why."""
+
+    def test_old_python_is_refused_before_anything_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            stub = root / "python3"
+            # Reports itself like an old interpreter and fails the version check.
+            stub.write_text(
+                '#!/bin/sh\ncase "$1" in --version) echo "Python 3.8.10" ;; esac\nexit 1\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(ROOT / "install.sh"), "--home", str(home)],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ.get('PATH', '')}"},
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("python3 3.9+ is required", result.stderr)
+            self.assertIn("REQUIREMENTS.md", result.stderr)
+            self.assertFalse(home.exists())
+
+
+class FallbackTest(unittest.TestCase):
+    def test_worker_switches_to_deepseek_on_provider_failure(self) -> None:
+        import importlib.util
+        import os
+        import types
+
+        plugin = ROOT / "plugins" / "hlj-team"
+        spec = importlib.util.spec_from_file_location("hlj_worker_test", plugin / "bin" / "worker.py")
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workdir = root / "work"
+            workdir.mkdir()
+            os.environ["DEEPSEEK_API_KEY"] = "test-key"
+            args = types.SimpleNamespace(
+                model="glm-5.3",
+                fallback_base_url="https://api.deepseek.com/v1",
+                fallback_model="deepseek-chat",
+                fallback_auth_env="DEEPSEEK_API_KEY",
+                hermes_home=str(root),
+                zcode_data_dir=str(root / "zcode-data"),
+                zcode_bin="",
+                db=str(root / "tasks.sqlite3"),
+                task_id="T1",
+                operation_id="O1",
+                timeout=60,
+            )
+            routes = module._available_routes(args)
+            self.assertEqual([r["name"] for r in routes], ["primary", "deepseek"])
+
+            calls: list[str] = []
+
+            def fake_run(task, workdir, args, worker_home, codex_home, repository_root, prompt_override=None, resume_session=None, route=None):
+                calls.append(route["name"])
+                if route["name"] == "primary":
+                    raise module.WorkerError("PROVIDER_UPSTREAM_UNAVAILABLE", "502")
+                return "fallback answer", "session-1"
+
+            module._run_codex = fake_run
+            task = {"request": {}, "operation": "dispatch", "codex_session_id": None}
+            text, session, route = module._run_codex_with_retries(
+                task, workdir, args, root, root / "codex-home", root, routes=routes,
+            )
+            self.assertEqual(text, "fallback answer")
+            self.assertEqual(session, "session-1")
+            self.assertEqual(route["name"], "deepseek")
+            self.assertEqual(calls, ["primary", "deepseek"])
+            self.assertTrue((workdir / "provider-fallback.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,17 @@
+# Third-party notices
+
+This repository builds on and redistributes the following projects:
+
+- **Hermes Agent** — https://github.com/NousResearch/hermes-agent — MIT.
+  The `hermes` binary itself is installed from the official installer and is
+  not vendored here.
+
+- **technical-writing skill** — `skills/technical-writing/` — MIT,
+  Copyright (c) 2026 RainbowBird. See the LICENSE file in that directory.
+
+- **hlj-team plugin** and **hlj-sls-troubleshooting skill** — internal HLJ code,
+  MIT licensed under the repository LICENSE.
+
+ZCode and ChatGPT/Codex are proprietary applications and are **not**
+redistributed by this repository. The installer only references binaries that
+already exist on the host machine.

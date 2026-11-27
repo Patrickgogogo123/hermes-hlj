@@ -1,0 +1,8 @@
+# 示例值，不是真实 ID。安装器发现缺少 config/private/home_channel.yaml 时会复制这份。
+# 真实的那份不进仓库：从原来的机器拷过来，填好后重跑 ./install.sh。
+# 这一段会被原样拼进 config.yaml 的 platforms.wecom.home_channel 下。
+
+platform: wecom
+chat_id: wr-EXAMPLE-GROUP-ID
+name: wr-EXAMPLE-GROUP-ID
+user_id: wo-EXAMPLE-USER-ID

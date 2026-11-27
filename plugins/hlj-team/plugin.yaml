@@ -1,0 +1,12 @@
+name: hlj-team
+version: 0.1.0
+description: "WeCom router for consultations, bug investigations and requirements, with isolated Codex workers and dual-group reporting."
+author: hlj
+kind: standalone
+provides_tools:
+  - team_dispatch
+  - team_followup
+  - team_task
+provides_hooks:
+  - pre_llm_call
+  - transform_llm_output

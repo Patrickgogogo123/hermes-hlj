@@ -1,0 +1,20 @@
+# 示例值，不是真实名单。安装器发现缺少 config/private/response_policy.yaml 时会复制这份。
+# 真实的那份不进仓库：从原来的机器拷过来，填好后重跑 ./install.sh。
+# 这一段会被原样拼进 config.yaml 的 response_policy 下。
+
+# 完整技术回复白名单；其余会话只返回简短结论。
+full_answer_user_ids:
+  - wo-EXAMPLE-USER-ID
+# 反馈群：排障结论的摘要发到这里。
+feedback_group_ids:
+  - wr-EXAMPLE-GROUP-ID
+# 研发群：完整报告发到这里。
+deep_analysis_group_id: wr-EXAMPLE-GROUP-ID
+# 部门与花名，供 Router 判断该找谁。
+departments:
+  部门A:
+    - {name: 花名甲, role: 负责人, user_id: ""}
+    - {name: 花名乙, role: 成员, user_id: ""}
+  部门B:
+    - {name: 花名丙, role: 负责人, user_id: ""}
+    - {name: 花名丁, role: 成员, user_id: ""}
