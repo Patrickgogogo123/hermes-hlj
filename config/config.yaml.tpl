@@ -49,6 +49,9 @@ plugins:
           zcode_node_bin: @HLJ_ZCODE_NODE_BIN@
           zcode_data_dir: @HLJ_ZCODE_DATA_DIR@
           hermes_bin: @HLJ_HERMES_BIN@
+          # 发送前的独立复核：一个没参与分析的新会话再审一遍结论。0 关闭；
+          # 1 表示复核不过时最多回原会话修 1 轮，仍不过就不当结论发布。
+          supervisor_max_rounds: 1
         response_policy:
           @HLJ_INCLUDE response_policy@
 

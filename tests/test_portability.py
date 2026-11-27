@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import builtins
+import contextlib
+import io
+import json
 import os
 import re
 import shutil
@@ -17,6 +21,7 @@ import types
 import unittest
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDED_DIRS = {".git", "tests", "__pycache__", "repos"}
@@ -692,6 +697,382 @@ class FallbackTest(unittest.TestCase):
             self.assertEqual(route["name"], "deepseek")
             self.assertEqual(calls, ["primary", "deepseek"])
             self.assertTrue((workdir / "provider-fallback.json").is_file())
+
+
+def load_package() -> types.ModuleType:
+    """The Router plugin the way Hermes loads it: as a package, so its relative imports work."""
+    import importlib.util
+
+    name = "hlj_team_under_test"
+    if name not in sys.modules:
+        location = ROOT / "plugins" / "hlj-team"
+        spec = importlib.util.spec_from_file_location(name, location / "__init__.py", submodule_search_locations=[str(location)])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+class RouterHarness:
+    """A minimal Hermes plugin context plus a fake WeCom session: enough to drive the tool handlers."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.tools: dict[str, dict] = {}
+        self.hooks: dict[str, object] = {}
+        self.dispatches: list[tuple[str, dict]] = []
+        self.session = {
+            "HERMES_SESSION_PLATFORM": "wecom", "HERMES_SESSION_CHAT_ID": "chat-1",
+            "HERMES_SESSION_CHAT_TYPE": "group", "HERMES_SESSION_USER_ID": "user-1",
+        }
+
+    def get_config(self, key: str, default: Any = None) -> Any:
+        values = {
+            "worker.database": self.root / "tasks.sqlite3", "worker.workspace_root": self.root / "work",
+            "worker.home": self.root / "worker-home", "worker.codex_home": self.root / "codex-home",
+            "worker.zcode_data_dir": self.root / "zcode-data",
+        }
+        return values.get(key, default)
+
+    def register_hook(self, name: str, handler: object, **_: Any) -> None:
+        self.hooks[name] = handler
+
+    def register_tool(self, **kwargs: Any) -> None:
+        self.tools[kwargs["name"]] = kwargs
+
+    def dispatch_tool(self, name: str, args: dict, **_: Any) -> dict:
+        self.dispatches.append((name, args))
+        return {"session_id": "term-1"}
+
+
+class RouterClarifyTest(unittest.TestCase):
+    """The Router asks a consultant for one clue at a time, and only for what a consultant can see."""
+
+    def setUp(self) -> None:
+        self.saved = {name: sys.modules.get(name) for name in ("gateway", "gateway.session_context")}
+        gateway, session = types.ModuleType("gateway"), types.ModuleType("gateway.session_context")
+        session.get_session_env = lambda key, _default=None: self.ctx.session.get(key, "")
+        session.async_delivery_supported = lambda: True
+        gateway.session_context = session
+        sys.modules["gateway"], sys.modules["gateway.session_context"] = gateway, session
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ctx = RouterHarness(Path(self.tmp.name).resolve())
+        self.plugin = load_package()
+        self.plugin.register(self.ctx)
+        self.started: list[str] = []
+        self.plugin._start_worker = lambda ctx, config, task_id, operation_id, session_id: self.started.append(task_id) or (True, "term-1", "")
+
+    def tearDown(self) -> None:
+        for name, module in self.saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+        self.tmp.cleanup()
+
+    def _dispatch(self, **args: Any) -> dict:
+        return json.loads(self.ctx.tools["team_dispatch"]["handler"](args, task_id="t", session_id="s"))
+
+    def test_an_incident_without_a_clue_is_asked_about_before_any_task_exists(self) -> None:
+        result = self._dispatch(question="客户付款失败了")
+        self.assertTrue(result["needs_info"], result)
+        self.assertEqual(result["missing"], ["locator", "time"])
+        self.assertIn("履约单号", result["question"])
+        self.assertIn("allow_partial=true", result["guidance"])
+        self.assertIn("不要索要服务名", result["guidance"])
+        self.assertFalse((self.ctx.root / "tasks.sqlite3").exists())
+
+    def test_each_answer_narrows_it_down_until_the_worker_can_start(self) -> None:
+        self.assertEqual(self._dispatch(question="客户付款失败了")["missing"], ["locator", "time"])
+        narrowed = self._dispatch(question="客户付款失败了，订单 C33012184nODXv2")
+        self.assertEqual(narrowed["missing"], ["time"])
+        self.assertIn("什么时候", narrowed["question"])
+        started = self._dispatch(question="客户付款失败了，订单 C33012184nODXv2，刚才发生的")
+        self.assertTrue(started["ok"], started)
+        self.assertEqual(len(self.started), 1)
+
+    def test_the_router_stops_asking_when_the_user_has_nothing_more(self) -> None:
+        started = self._dispatch(question="客户付款失败了", allow_partial=True)
+        self.assertTrue(started["ok"], started)
+        self.assertEqual(len(self.started), 1)
+
+    def test_how_to_and_requirement_questions_are_never_asked(self) -> None:
+        for kind, question in (("auto", "佣金订单是怎么算的"), ("consultation", "这个按钮点了没反应"), ("requirement", "支持批量导出")):
+            self.assertTrue(self._dispatch(question=question, task_type=kind)["ok"], question)
+        self.assertEqual(len(self.started), 3)
+
+    def test_the_questions_never_name_things_a_consultant_cannot_see(self) -> None:
+        clues = self.plugin.clues
+        for missing in (["locator"], ["time"], ["locator", "time"]):
+            question = clues.clarification(missing)["question"]
+            for forbidden in ("服务名", "环境", "trace", "日志", "机器", "pod", "test", "prod", "userId"):
+                self.assertNotIn(forbidden, question)
+
+
+class RouterHandoffTest(RouterClarifyTest):
+    """When a Worker finishes, the validated text goes out as is; the Router model is not asked to re-write it."""
+
+    def _finished_task(self, status: str, **fields: Any) -> str:
+        store = self.plugin.store
+        identity = {"platform": "wecom", "chat_id": "chat-1", "chat_type": "group", "user_id": "user-1"}
+        task_id = store.create_task(self.ctx.root / "tasks.sqlite3", identity, {"task_type": "debug", "question": "付款失败"}, "op-1")["id"]
+        store.claim_task(self.ctx.root / "tasks.sqlite3", task_id, "op-1")
+        if status == "succeeded":
+            store.complete_task(self.ctx.root / "tasks.sqlite3", task_id, "op-1", "完整报告", fields["summary"], "session-1")
+        else:
+            store.fail_task(self.ctx.root / "tasks.sqlite3", task_id, "op-1", fields["code"], "原始错误")
+        return task_id
+
+    def _notice(self, task_id: str) -> str:
+        # The shape Hermes injects: the Worker's last output lines as a new user message.
+        return "[IMPORTANT: Background process term-1 exited with code 0.]\nCommand: python worker.py\nOutput:\n" + self.plugin.clues.receipt(task_id, "succeeded")
+
+    def test_a_finished_task_is_answered_with_its_stored_summary_and_no_model_turn(self) -> None:
+        task_id = self._finished_task("succeeded", summary="已判断为 bugfix，已经帮你联系研发处理。")
+        decision = self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=self._notice(task_id), session_id="s")
+        self.assertEqual(decision, {"action": "block", "message": "已判断为 bugfix，已经帮你联系研发处理。"})
+
+    def test_a_failed_task_is_answered_with_its_failure_text(self) -> None:
+        task_id = self._finished_task("failed", code="SLS_QUERY_FAILED")
+        decision = self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=self._notice(task_id), session_id="s")
+        self.assertEqual(decision, {"action": "block", "message": "这次排障没有完成，已经同步研发跟进（错误码：SLS_QUERY_FAILED）。"})
+
+    def test_ordinary_turns_and_other_chats_tasks_still_go_to_the_model(self) -> None:
+        task_id = self._finished_task("succeeded", summary="摘要")
+        self.ctx.session["HERMES_SESSION_CHAT_ID"] = "chat-2"
+        self.assertNotIn("action", self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=self._notice(task_id), session_id="s") or {})
+        self.ctx.session["HERMES_SESSION_CHAT_ID"] = "chat-1"
+        plain = self.ctx.hooks["pre_llm_call"](platform="wecom", user_message="派单失败了怎么办", session_id="s")
+        self.assertIn("context", plain)
+        self.assertNotIn("action", plain)
+
+
+class ClueDetectionTest(unittest.TestCase):
+    """Real things consultants write, and what the Router concludes about each."""
+
+    def _needs(self, question: str, kind: str = "auto") -> list[str]:
+        return load("plugins/hlj-team/clues.py").needs_clarification(question, kind)
+
+    def test_what_counts_as_a_clue(self) -> None:
+        self.assertEqual(self._needs("客户付款失败了"), ["locator", "time"])
+        self.assertEqual(self._needs("订单 C33012184nODXv2 付款失败了"), ["time"])
+        self.assertEqual(self._needs("付款失败，单号：F1234567890", "debug"), ["time"])
+        self.assertEqual(self._needs("13812345678 这个客户刚才说登录不了", "debug"), [])
+        self.assertEqual(self._needs("客户微信是 abc_123 昨天提交不了"), [])
+        self.assertEqual(self._needs("客户叫张三 付不了款", "debug"), ["time"])
+        self.assertEqual(self._needs("今天上午 10 点多 客户反映派单失败"), ["locator"])
+        self.assertEqual(self._needs("3天前就一直打不开", "debug"), ["locator"])
+
+    def test_error_texts_and_ordinals_are_not_clues(self) -> None:
+        self.assertEqual(self._needs("提示「系统异常」，点不动", "debug"), ["locator", "time"])
+        self.assertEqual(self._needs("第3点要注意，付款失败", "debug"), ["locator", "time"])
+
+    def test_only_incidents_are_asked_about(self) -> None:
+        self.assertEqual(self._needs("佣金订单是怎么算的"), [])
+        self.assertEqual(self._needs("客户「李子园」说订单查不到"), [])
+        self.assertEqual(self._needs("这个按钮点了没反应", "consultation"), [])
+        self.assertEqual(self._needs("支持批量导出", "requirement"), [])
+
+    def test_a_finished_task_reads_as_finished(self) -> None:
+        clues, store = load("plugins/hlj-team/clues.py"), load("plugins/hlj-team/store.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "tasks.sqlite3"
+            identity = {"platform": "wecom", "chat_id": "c", "chat_type": "dm", "user_id": "u"}
+            task_id = store.create_task(db, identity, {"task_type": "debug"}, "op")["id"]
+            self.assertEqual(clues.user_facing_result(store.get_task(db, task_id)), "")  # still queued
+            store.claim_task(db, task_id, "op")
+            store.complete_task(db, task_id, "op", "完整报告", "已校验的摘要", "session")
+            finished = store.get_task(db, task_id)
+        self.assertEqual(clues.user_facing_result(finished), "已校验的摘要")
+        self.assertEqual(clues.receipt(task_id, finished["status"]), f"[HLJ-TASK] {task_id} completed")
+
+
+VALID_DEBUG_OUTPUT = (
+    "===FEEDBACK===\n已判断为 bugfix，已经帮你联系研发处理。\n===REPORT===\n"
+    "分类：bugfix\n\n根因：支付回调没有到达。\n\n证据：日志显示订单 C33012184nODXv2 在 11:51 发起支付后没有回调。\n\n"
+    "影响：仅该订单。\n\n建议：研发核实回调链路。"
+)
+VERDICT_PASS = '{"passed": true, "issues": [], "required_fixes": [], "summary": "结论有据"}'
+VERDICT_REJECT = '{"passed": false, "issues": [{"type": "unsupported_claim", "detail": "根因没有材料支持"}], "required_fixes": ["把根因改成假设，或给出日志依据"], "summary": "根因是猜的"}'
+
+
+class WorkerGateTest(unittest.TestCase):
+    """The three checks a result passes before anyone sees it: rules, identifiers, independent review."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.worker = load("plugins/hlj-team/bin/worker.py")
+        self.args = argparse.Namespace(supervisor_max_rounds=1, db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op", timeout=600)
+        (self.work / "request.json").write_text(json.dumps({"task_type": "debug", "question": "订单 C33012184nODXv2 付款失败"}), encoding="utf-8")
+        self.reviews: list[str] = []
+        self.repairs: list[str] = []
+        self.repair_prompts: list[str] = []
+        self.worker._run_zcode = self._fake_review
+        self.worker._run_codex = self._fake_repair
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _fake_review(self, *_: Any, **__: Any) -> tuple[str, str]:
+        answer = self.reviews.pop(0) if self.reviews else VERDICT_PASS
+        if isinstance(answer, Exception):
+            raise answer
+        return answer, "review-session"
+
+    def _fake_repair(self, *_: Any, prompt_override: str = "", **__: Any) -> tuple[str, str]:
+        self.repair_prompts.append(prompt_override)
+        return (self.repairs.pop(0) if self.repairs else VALID_DEBUG_OUTPUT), "session-1"
+
+    def _run(self, initial: str = VALID_DEBUG_OUTPUT) -> tuple[Any, ...]:
+        task = {"id": "T1", "operation": "dispatch", "request": {"task_type": "debug", "question": "订单 C33012184nODXv2 付款失败"}}
+        return self.worker._validate_and_repair(task, self.work, self.args, self.root, self.root, self.root, (initial, "session-1"))
+
+    def _attempts(self) -> list[dict]:
+        return json.loads((self.work / "verification-attempts.json").read_text(encoding="utf-8"))["attempts"]
+
+    def test_an_identifier_the_worker_was_never_given_is_caught_without_a_model(self) -> None:
+        made_up = VALID_DEBUG_OUTPUT.replace("C33012184nODXv2", "C99999999zzzzzz1")
+        self.reviews.append(VERDICT_PASS)
+        summary, report, _session, verdict = self._run(made_up)
+        self.assertEqual(verdict["status"], "passed")  # repaired in the same session, then reviewed
+        first = self._attempts()[0]
+        self.assertTrue(first["errors"][0].startswith("UNSUPPORTED_IDENTIFIER"), first["errors"])
+        self.assertIn("C99999999zzzzzz1", self.repair_prompts[0])
+        self.assertEqual(len(self.reviews), 0)  # the review only ran once the rules passed
+
+    def test_identifiers_may_come_from_the_logs_the_worker_fetched(self) -> None:
+        (self.work / "sls-query-result.json").write_text(json.dumps({"logs": [{"traceId": "0a5e" + "ab" * 14, "content": "订单 C44036727PiLl6s 支付"}]}), encoding="utf-8")
+        output = VALID_DEBUG_OUTPUT.replace("证据：日志显示", "证据：traceId 0a5e" + "ab" * 14 + "，订单 C44036727PiLl6s；日志显示")
+        _summary, _report, _session, verdict = self._run(output)
+        self.assertEqual(verdict["status"], "passed")
+        self.assertEqual(self._attempts()[0]["errors"], [])
+
+    def test_class_names_are_not_mistaken_for_order_numbers(self) -> None:
+        self.assertEqual(self.worker._unsupported_identifiers("", "FiveCityDirectRecommendFacadeImpl 和 CancelOrderService 抛异常"), [])
+
+    def test_a_reviewed_result_carries_the_verdict(self) -> None:
+        self.reviews.append(VERDICT_PASS)
+        summary, report, session, verdict = self._run()
+        self.assertEqual((summary, session), ("已判断为 bugfix，已经帮你联系研发处理。", "session-1"))
+        self.assertIn("证据：", report)
+        self.assertEqual(verdict["status"], "passed")
+        self.assertEqual(json.loads((self.work / "final-result.json").read_text(encoding="utf-8"))["supervisor"]["status"], "passed")
+
+    def test_the_reviewers_doubts_go_back_to_the_same_session_once(self) -> None:
+        self.reviews += [VERDICT_REJECT, VERDICT_PASS]
+        _summary, _report, _session, verdict = self._run()
+        self.assertEqual(verdict["status"], "passed")
+        self.assertEqual([attempt["supervisor"] for attempt in self._attempts()], ["rejected", "passed"])
+        self.assertIn("把根因改成假设，或给出日志依据", self.repair_prompts[0])
+
+    def test_still_rejected_after_the_repair_is_returned_as_unverified_not_raised(self) -> None:
+        self.reviews += [VERDICT_REJECT, VERDICT_REJECT]
+        summary, report, session, verdict = self._run()
+        self.assertEqual(verdict["status"], "rejected")
+        self.assertEqual(summary, "已判断为 bugfix，已经帮你联系研发处理。")
+        self.assertEqual(len(self.repair_prompts), 1)
+        error = json.loads((self.work / "validation-error.json").read_text(encoding="utf-8"))
+        self.assertEqual(error["failure_code"], "SUPERVISOR_REJECTED")
+
+    def test_a_broken_reviewer_does_not_hold_the_result_hostage(self) -> None:
+        self.reviews.append(self.worker.WorkerError("ZCODE_TIMEOUT", "复核超时"))
+        _summary, _report, _session, verdict = self._run()
+        self.assertEqual((verdict["status"], verdict["passed"]), ("reviewer_error", True))
+
+    def test_the_review_can_be_switched_off(self) -> None:
+        self.args.supervisor_max_rounds = 0
+        self.worker._run_zcode = lambda *a, **k: self.fail("the reviewer must not run")
+        _summary, _report, _session, verdict = self._run()
+        self.assertEqual(verdict["status"], "disabled")
+
+    def test_a_result_that_breaks_the_rules_never_reaches_the_reviewer(self) -> None:
+        self.worker._run_zcode = lambda *a, **k: self.fail("must not review an invalid result")
+        self.repairs += ["还是一段没有协议标记的话", "依然没有标记"]  # repairs that do not help either
+        with self.assertRaises(self.worker.WorkerError) as caught:
+            self._run("没有协议标记的一段话")
+        self.assertEqual(caught.exception.code, "WORKER_OUTPUT_INVALID")
+        self.assertEqual(len(self.repair_prompts), 2)
+
+    def test_verdicts_are_read_tolerantly_or_rejected(self) -> None:
+        parse = self.worker._parse_verdict
+        self.assertEqual(parse("```json\n" + VERDICT_PASS + "\n```")["passed"], True)
+        self.assertIsNone(parse("我认为可以通过"))
+        self.assertIsNone(parse('{"confidence": 0.9}'))
+
+    def test_an_unverified_result_is_flagged_for_engineers_and_hedged_for_the_asker(self) -> None:
+        feedback, notice = self.worker._unverified_summary({"request": {"task_type": "debug"}}, json.loads(VERDICT_REJECT))
+        self.assertIn("没有通过后台复核", feedback)
+        self.assertNotIn("根因", feedback)
+        self.assertTrue(notice.startswith("【复核未通过】"))
+        self.assertIn("根因没有材料支持", notice)
+
+
+class WorkerMainTest(unittest.TestCase):
+    """main() end to end with the engine and the network replaced: what the Router and the groups receive."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.worker = load("plugins/hlj-team/bin/worker.py")
+        plugin = ROOT / "plugins" / "hlj-team"
+        db = self.root / "tasks.sqlite3"
+        identity = {"platform": "wecom", "chat_id": "selftest-chat", "chat_type": "dm", "user_id": "selftest-user"}
+        request = {"task_type": "debug", "environment": "test", "service": "hplus", "trace_id": "", "keyword": "ERROR", "minutes": 30, "limit": 5, "question": "自查测试"}
+        self.task_id = self.worker.store.create_task(db, identity, request, "op")["id"]
+        self.db = db
+        sys.argv = [
+            "worker.py", "--task-id", self.task_id, "--operation-id", "op", "--db", str(db),
+            "--work-root", str(self.root / "work"), "--worker-home", str(self.root / "worker-home"),
+            "--codex-home", str(self.root / "codex-home"), "--zcode-data-dir", str(self.root / "zcode-data"),
+            "--plugin-dir", str(plugin), "--repository-root", str(self.root / "repos"),
+            "--codex-bin", "codex", "--zcode-bin", "", "--zcode-node-bin", "", "--model", "glm-5.3",
+            "--timeout", "600", "--hermes-home", str(self.root / "profile"), "--supervisor-max-rounds", "1",
+        ]
+        # No network, no engine: the query writes a small result, the analysis and the review answer from scripts.
+        self.worker._query = lambda task, workdir, plugin_dir, env: (workdir / "sls-query-result.json").write_text(
+            json.dumps({"ok": True, "logs": [{"content": "订单 C33012184nODXv2 支付回调缺失"}]}), encoding="utf-8")
+        self.reviews: list[str] = []
+        self.worker._run_zcode = lambda *a, **k: (self.reviews.pop(0), "review-session")
+        self.worker._run_codex_with_retries = lambda *a, **k: (VALID_DEBUG_OUTPUT, "session-1", {"name": "primary", "model": "glm-5.3"})
+        self.worker._run_codex = lambda *a, **k: (VALID_DEBUG_OUTPUT, "session-1")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _main(self) -> str:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = self.worker.main()
+        self.assertIn(code, (0, 1))
+        return buffer.getvalue()
+
+    def test_a_reviewed_result_ends_with_a_receipt_and_the_validated_summary(self) -> None:
+        self.reviews.append(VERDICT_PASS)
+        out = self._main()
+        self.assertEqual(out.splitlines()[-1], f"[HLJ-TASK] {self.task_id} completed")
+        task = self.worker.store.get_task(self.db, self.task_id)
+        self.assertEqual(task["status"], "succeeded")
+        self.assertEqual(task["result_summary"], "已判断为 bugfix，已经帮你联系研发处理。")
+
+    def test_a_rejected_result_is_published_as_unverified(self) -> None:
+        self.reviews += [VERDICT_REJECT, VERDICT_REJECT]
+        out = self._main()
+        self.assertEqual(out.splitlines()[-1], f"[HLJ-TASK] {self.task_id} completed")
+        task = self.worker.store.get_task(self.db, self.task_id)
+        self.assertIn("没有通过后台复核", task["result_summary"])
+        self.assertTrue(task["result_text"].startswith("【复核未通过】"))
+        self.assertTrue(any(item.get("stage") == "review_failed" for item in task["progress_history"]), task["progress_history"])
+
+    def test_a_crashed_engine_ends_with_a_failure_receipt(self) -> None:
+        def crash(*_: Any, **__: Any) -> tuple[str, str, dict]:
+            raise self.worker.WorkerError("ZCODE_MODEL_NOT_SELECTED", "ZCode 没有选中模型。")
+        self.worker._run_codex_with_retries = crash
+        out = self._main()
+        self.assertEqual(out.splitlines()[-1], f"[HLJ-TASK] {self.task_id} failed ZCODE_MODEL_NOT_SELECTED")
+        self.assertEqual(self.worker.store.get_task(self.db, self.task_id)["status"], "failed")
 
 
 if __name__ == "__main__":

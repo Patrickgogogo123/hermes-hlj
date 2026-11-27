@@ -24,6 +24,7 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
+import clues
 import store
 
 
@@ -58,11 +59,11 @@ FALLBACK_TRIGGER_CODES = {
     "ZCODE_MODEL_NOT_SELECTED",
     "ZCODE_TIMEOUT",
 }
-# Reserved seam for the SuperAgent-style independent semantic reviewer.
-# The current deployment intentionally leaves this disabled. Deterministic
-# protocol and safety checks remain authoritative until a Supervisor model is
-# configured and its structured verdict is integrated into the publish gate.
-SUPERVISOR_STATUS = "not_configured"
+# The independent review that runs before anything is published. The reviewer
+# only reads and answers: no shell, no file changes, no follow-up questions.
+_REVIEW_TOOLS_OFF = "AskUserQuestion EnterPlanMode ExitPlanMode Bash Edit Write NotebookEdit WebFetch WebSearch"
+_REVIEW_SECONDS = 300
+_REVIEW_EVIDENCE_CHARS = 14000
 CODEX_NON_RETRYABLE_FAILURES = {
     "CODEX_AUTH_ENV_MISSING",
     "CODEX_AUTH_FAILED",
@@ -245,6 +246,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--full-answer-user-id", action="append", default=[])
     parser.add_argument("--hermes-bin", default="")
     parser.add_argument("--hermes-home", default="")
+    # Independent review before publishing. 0 switches it off; N is how many
+    # review-then-repair rounds a result gets before it is published as unverified.
+    parser.add_argument("--supervisor-max-rounds", type=int, default=1)
     return parser.parse_args()
 
 
@@ -643,19 +647,155 @@ def _validate_worker_result(task_type: str, feedback: str, report: str) -> list[
     return errors
 
 
-def _supervisor_verdict() -> dict[str, Any]:
-    """Return the reserved semantic-review stage status.
+def _supervisor_disabled() -> dict[str, Any]:
+    return {"status": "disabled", "passed": None, "issues": [], "required_fixes": [], "summary": ""}
 
-    A future Supervisor should return a structured verdict with ``passed``,
-    ``issues`` and ``required_fixes``. Keeping the shape here makes the stage
-    visible in task artifacts before an independent model is connected.
+
+# Report claims that cite an identifier must cite one the Worker was actually given.
+_IDENTIFIERS = (
+    ("订单号", re.compile(r"(?<![A-Za-z0-9])[CFS]\d{4}[A-Za-z0-9]{6,20}(?![A-Za-z0-9])")),
+    ("traceId", re.compile(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})(?![0-9A-Za-z])")),
+    ("userId/customerId", re.compile(r"(?i)(?:user_?id|customer_?id|客户\s?i[cd]|客户编号|用户编号|uid)\s*[=:：是为]*\s*#?\s*(\d{5,10})")),
+)
+_EVIDENCE_FILES = ("request.json", "sls-query-result.json", "hplus-query-result.json", "hplus-query-error.json")
+_EVIDENCE_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".txt", ".py"}
+
+
+def _evidence_corpus(workdir: Path) -> str:
+    """Everything the Worker was given to work from: request, query results, installed skills."""
+    parts: list[str] = []
+    for name in _EVIDENCE_FILES:
+        path = workdir / name
+        if path.is_file():
+            parts.append(path.read_text(encoding="utf-8", errors="replace"))
+    skills = workdir / "skills"
+    if skills.is_dir():
+        for path in sorted(skills.rglob("*")):
+            if path.is_file() and path.suffix in _EVIDENCE_SUFFIXES and "__pycache__" not in path.parts:
+                parts.append(path.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(parts)
+
+
+def _unsupported_identifiers(corpus: str, *texts: str) -> list[str]:
+    """Identifiers a result cites that appear nowhere in what the Worker was given.
+
+    A made-up order number or traceId is the most damaging way a report can be
+    wrong, and it is cheap to catch: nothing the Worker did not receive can be
+    in the corpus.
     """
+    combined = "\n".join(texts)
+    errors: list[str] = []
+    for label, pattern in _IDENTIFIERS:
+        missing = [value for value in dict.fromkeys(pattern.findall(combined)) if value not in corpus]
+        if missing:
+            errors.append(
+                f"UNSUPPORTED_IDENTIFIER: 以下{label}在提供的日志、请求和代码资料里找不到，"
+                f"请删除，或改成资料里真实存在的值：{', '.join(missing[:3])}"
+            )
+    return errors
+
+
+def _review_material(workdir: Path) -> str:
+    """The evidence a reviewer may rely on, already masked, capped to keep the review affordable."""
+    parts: list[str] = []
+    for name in ("request.json", "sls-query-result.json", "hplus-query-result.json"):
+        path = workdir / name
+        if path.is_file():
+            parts.append(f"### {name}\n{path.read_text(encoding='utf-8', errors='replace')}")
+    text = "\n\n".join(parts) or "（本次任务没有取得日志证据）"
+    if len(text) > _REVIEW_EVIDENCE_CHARS:
+        text = text[:_REVIEW_EVIDENCE_CHARS] + f"\n…(材料过长已截断，完整内容在工作目录的同名文件里)"
+    return text
+
+
+def _review_prompt(task: dict[str, Any], workdir: Path, summary: str, report: str) -> str:
+    return (
+        "你是 HLJ 排障结果的独立复核员。你没有参与分析，只依据下面给出的材料，"
+        "判断这份结果能不能发给提问题的人和研发群。\n"
+        "只输出一个 JSON 对象，不要输出其它文字，不要调用任何工具，不要修改任何文件。\n"
+        "输出格式：\n"
+        '{"passed": true 或 false, "confidence": 0 到 1 的数字, '
+        '"issues": [{"type": "unsupported_claim|not_answered|misclassified|contradiction|internal_leak|unsafe_advice", "detail": "具体说明并引用原文"}], '
+        '"required_fixes": ["给分析者的具体修改要求"], "summary": "一两句话的复核结论"}\n'
+        "判定标准：\n"
+        "1. 有据：报告里的事实性断言（时间、报错、订单号、traceId、userId、代码位置）都能在材料里找到依据；"
+        "找不到依据又没有明确标成推测的，算 unsupported_claim。\n"
+        "2. 对题：结论回答了原始问题；答非所问算 not_answered。\n"
+        "3. 一致：结论与证据之间、摘要与报告之间不自相矛盾。\n"
+        "4. 不泄露：反馈群摘要不出现 SLS、trace、调用链、代码路径、内部工具名，也没有密钥或完整手机号。\n"
+        "5. 建议安全：不包含未经确认就改数据、删数据、在线上执行写操作的步骤。\n"
+        "复核是为了拦住会误导人的结论，不是为了润色：只有影响结论正确性、或造成泄露与误导的问题才判 passed=false；"
+        "措辞、格式、详略一律不算问题。材料不足以支持某个方向时，倾向判 passed=false 并说明缺什么。\n\n"
+        f"## 原始请求\n{json.dumps(task.get('request') or {}, ensure_ascii=False)}\n\n"
+        f"## 材料（已脱敏）\n{_review_material(workdir)}\n\n"
+        f"## 待复核的反馈群摘要\n{summary}\n\n"
+        f"## 待复核的研发群报告\n{report}"
+    )
+
+
+def _parse_verdict(text: str) -> dict[str, Any] | None:
+    """The reviewer's verdict, or None when it did not answer in the agreed shape."""
+    stripped = str(text or "").strip()
+    start, end = stripped.find("{"), stripped.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        value = json.loads(stripped[start:end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("passed"), bool):
+        return None
+    issues = [str(item.get("detail") if isinstance(item, dict) else item)[:400] for item in (value.get("issues") or [])][:8]
+    fixes = [str(item)[:400] for item in (value.get("required_fixes") or [])][:8]
+    confidence = value.get("confidence")
     return {
-        "status": SUPERVISOR_STATUS,
-        "passed": None,
-        "issues": [],
-        "required_fixes": [],
+        "passed": value["passed"],
+        "confidence": confidence if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
+        "issues": issues,
+        "required_fixes": fixes,
+        "summary": str(value.get("summary") or "")[:400],
     }
+
+
+def _review(
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace,
+    worker_home: Path, codex_home: Path, repository_root: Path,
+    summary: str, report: str, route: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """One independent pass over a result before it is published.
+
+    A fresh session that never saw the analysis: it gets the question, the
+    evidence and the result, and answers in JSON. When the reviewer itself
+    fails, the result is not held hostage: the verdict says so and the
+    deterministic checks remain the only gate.
+    """
+    base = {"status": "reviewer_error", "passed": True, "issues": [], "required_fixes": [], "summary": ""}
+    try:
+        raw, _review_session = _run_zcode(
+            task, workdir, args, worker_home, codex_home, repository_root,
+            prompt_override=_review_prompt(task, workdir, summary, report), route=route, review=True,
+        )
+    except WorkerError as exc:
+        return {**base, "summary": f"复核未能运行（{exc.code}），按运行时校验的结果发布。"}
+    verdict = _parse_verdict(raw)
+    if verdict is None:
+        return {**base, "summary": "复核输出不是约定的 JSON，按运行时校验的结果发布。"}
+    verdict["status"] = "passed" if verdict["passed"] else "rejected"
+    return verdict
+
+
+def _unverified_summary(task: dict[str, Any], verdict: dict[str, Any]) -> tuple[str, str]:
+    """(feedback text, notice for the report) when a result failed its review.
+
+    The engineers get the analysis together with the reviewer's doubts, and make
+    up their own minds; the person who asked is told it is not a conclusion yet.
+    """
+    task_type = str((task.get("request") or {}).get("task_type") or "debug")
+    label = {"consultation": "咨询", "requirement": "需求分析"}.get(task_type, "排障")
+    issues = (verdict.get("issues") or verdict.get("required_fixes") or ["结论缺乏材料支持"])[:8]
+    notice = "【复核未通过】这份结果没有通过独立复核，以下为初步分析，不作为结论，请研发自行判断。复核意见：\n" + "\n".join(f"- {issue}" for issue in issues)
+    feedback = f"这次{label}的初步分析已经生成，但没有通过后台复核，已转研发人工确认，暂时不作为结论。"
+    return feedback, notice
 
 
 def _infer_task_type(task: dict[str, Any]) -> str:
@@ -920,8 +1060,12 @@ def _compact_deep_report(task: dict[str, Any], result: str) -> str:
     return "\n".join(lines)
 
 
-def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: str, workdir: Path) -> None:
-    """Publish a concise result to研发群; the full report remains private."""
+def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: str, workdir: Path, notice: str = "") -> None:
+    """Publish a concise result to研发群; the full report remains private.
+
+    ``notice`` is the reviewer's doubts when a result is published unverified. It
+    goes above the compacted report; the full text already carries it.
+    """
     target = str(args.deep_report_target or "").strip()
     source_chat = str(task.get("chat_id") or "").strip()
     if not target or source_chat == target:
@@ -939,7 +1083,10 @@ def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: st
         os.chmod(full_report_path, 0o600)
     except OSError:
         pass
-    report_text = _compact_deep_report(task, result)
+    body = result[len(notice):].strip() if notice and result.startswith(notice) else result
+    report_text = _compact_deep_report(task, body)
+    if notice:
+        report_text = notice + "\n\n" + report_text
     report_path.write_text(report_text + "\n", encoding="utf-8")
     try:
         os.chmod(report_path, 0o600)
@@ -1117,7 +1264,10 @@ def _run_zcode(
     prompt_override: str | None = None,
     resume_session: str | None = None,
     route: dict[str, Any] | None = None,
+    review: bool = False,
 ) -> tuple[str, str]:
+    """Run one engine turn. With ``review`` it is a reviewer's turn: a fresh session
+    that cannot change anything, used for the independent check before publishing."""
     del codex_home
     route = route or _primary_route(args)
     auth_names = _validated_auth_env([*args.auth_env, str(route.get("auth_env") or "")])
@@ -1151,7 +1301,7 @@ def _run_zcode(
             "--prompt", prompt,
             "--cwd", str(workdir),
             "--mode", "yolo",
-            "--disallowed-tools", "AskUserQuestion EnterPlanMode ExitPlanMode",
+            "--disallowed-tools", _REVIEW_TOOLS_OFF if review else "AskUserQuestion EnterPlanMode ExitPlanMode",
             "--output-format", "stream-json",
             "--no-color",
         ]
@@ -1170,8 +1320,12 @@ def _run_zcode(
                     stdout=stdout,
                     stderr=stderr,
                 )
-                _progress(args, "zcode_started", "ZCode Worker 已启动")
-                deadline = time.monotonic() + max(60, min(args.timeout, 7200))
+                if review:
+                    _progress(args, "review_started", "独立复核已启动")
+                else:
+                    _progress(args, "zcode_started", "ZCode Worker 已启动")
+                budget = _REVIEW_SECONDS if review else args.timeout
+                deadline = time.monotonic() + max(60, min(budget, 7200))
                 while True:
                     _consume_zcode_events(events_path, args, state)
                     remaining = deadline - time.monotonic()
@@ -1194,7 +1348,8 @@ def _run_zcode(
             raise WorkerError("ZCODE_NOT_FOUND", "找不到 ZCode CLI。请检查 worker.zcode_bin。")
         session_id, final_text = _zcode_session_and_result(events_path)
         session_id = session_id or (str(session_to_resume) if session_to_resume else "")
-        if session_id:
+        # A reviewer's session is never the one follow-up questions resume.
+        if session_id and not review:
             store.set_codex_session(args.db, args.task_id, args.operation_id, session_id)
         stderr_text = _read_tail(stderr_path)
         stdout_tail = _read_tail(events_path)
@@ -1407,14 +1562,27 @@ def _validate_and_repair(
     worker_home: Path, codex_home: Path, repository_root: Path,
     initial: tuple[str, str],
     route: dict[str, Any] | None = None,
-) -> tuple[str, str, str]:
-    """Validate the result and repair it in the same Codex session when needed."""
+) -> tuple[str, str, str, dict[str, Any]]:
+    """Check a result three ways, repairing it in the same session when needed.
+
+    First the protocol and completeness rules, then the identifiers the result
+    cites against what the Worker was given, then (unless switched off) an
+    independent review. Returns (summary, report, session id, review verdict).
+
+    A verdict with status "rejected" means the text passed every runtime check
+    but not the review, even after its repair round; the caller publishes it as
+    unverified instead of raising.
+    """
     task_type = task.get("request", {}).get("task_type", "debug")
     route_name = str((route or {}).get("name") or "primary")
     raw_output, session_id = initial
+    review_rounds = max(0, min(int(getattr(args, "supervisor_max_rounds", 1)), 2))
     attempts: list[dict[str, Any]] = []
+    corpus: str | None = None
 
-    def parse(raw: str) -> tuple[str, str, list[str]]:
+    def check(raw: str) -> tuple[str, str, list[str], list[str], dict[str, Any] | None]:
+        """(summary, report, all errors, runtime errors, review verdict)."""
+        nonlocal corpus
         try:
             summary, report = _parse_worker_result(raw)
         except ValueError as exc:
@@ -1422,64 +1590,77 @@ def _validate_and_repair(
                 workdir / "worker-output-parse-error.json",
                 {"error": str(exc), "output": mask_text(raw)[:20000]},
             )
-            return "", "", [f"OUTPUT_PROTOCOL: {exc}"]
-        return summary, report, _validate_worker_result(task_type, summary, report)
+            protocol = f"OUTPUT_PROTOCOL: {exc}"
+            return "", "", [protocol], [protocol], None
+        runtime = _validate_worker_result(task_type, summary, report)
+        if corpus is None:
+            corpus = _evidence_corpus(workdir)
+        runtime += _unsupported_identifiers(corpus, summary, report)
+        if runtime:
+            return summary, report, runtime, runtime, None
+        if not review_rounds:
+            return summary, report, [], [], _supervisor_disabled()
+        _progress(args, "reviewing", "输出已通过运行时校验，正在进行独立复核")
+        verdict = _review(
+            task, workdir, args, worker_home, codex_home, repository_root, summary, report, route,
+        )
+        if verdict["status"] == "rejected":
+            fixes = verdict["required_fixes"] or verdict["issues"] or ["结论缺乏材料支持"]
+            return summary, report, [f"SUPERVISOR_REJECTED: {fix}" for fix in fixes[:5]], [], verdict
+        return summary, report, [], [], verdict
 
-    def record(attempt: int, feedback: str = "", full_report: str = "", errors: list[str] | None = None) -> None:
+    def record(attempt: int, feedback: str, report: str, errors: list[str], verdict: dict[str, Any] | None) -> None:
         attempts.append(
             {
                 "attempt": attempt,
                 "valid": not errors,
-                "errors": errors or [],
+                "errors": errors,
                 "feedback": mask_text(feedback)[:2000],
-                "report_length": len(full_report),
+                "report_length": len(report),
+                "supervisor": (verdict or {}).get("status"),
             }
         )
         _atomic_json(workdir / "verification-attempts.json", {"task_type": task_type, "attempts": attempts})
 
-    summary, report, errors = parse(raw_output)
-    record(0, summary, report, errors)
-    if not errors:
+    def accept(summary: str, report: str, verdict: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
         _atomic_json(
             workdir / "final-result.json",
             {
                 "valid": True,
                 "task_type": task_type,
-                    "engine_route": route_name,
+                "engine_route": route_name,
                 "feedback": mask_text(summary),
                 "report": mask_text(report),
-                "supervisor": _supervisor_verdict(),
+                "supervisor": verdict,
             },
         )
-        _progress(args, "validated", "Worker 输出已通过逻辑校验")
-        return summary, report, session_id
+        reviewed = verdict.get("status") == "passed"
+        _progress(args, "validated", "Worker 输出已通过校验和独立复核" if reviewed else "Worker 输出已通过逻辑校验")
+        return summary, report, session_id, verdict
 
-    if not session_id:
-        _atomic_json(
-            workdir / "validation-error.json",
-            {
-                "failure_code": "WORKER_OUTPUT_INVALID",
-                "task_type": task_type,
-                    "engine_route": route_name,
-                "errors": errors,
-                "repair_session": "missing",
-                "supervisor": _supervisor_verdict(),
-            },
-        )
-        raise WorkerError("WORKER_OUTPUT_INVALID", "Worker 输出未通过校验，且没有可恢复的 Codex 会话：" + "；".join(errors[:4]))
+    summary, report, errors, runtime, verdict = check(raw_output)
+    record(0, summary, report, errors, verdict)
+    if not errors:
+        return accept(summary, report, verdict or _supervisor_disabled())
 
     last_errors = errors
-    for repair_round in range(1, OUTPUT_REPAIR_MAX_ATTEMPTS + 1):
+    repairs_left, review_repairs_left = OUTPUT_REPAIR_MAX_ATTEMPTS, review_rounds
+    for attempt in range(1, OUTPUT_REPAIR_MAX_ATTEMPTS + 1):
+        by_review = not runtime
+        if not session_id or repairs_left <= 0 or (by_review and review_repairs_left <= 0):
+            break
+        repairs_left -= 1
+        if by_review:
+            review_repairs_left -= 1
         _progress(
-            args,
-            "repairing",
-            f"Worker 输出未通过校验，正在同一 Codex 会话修复（第 {repair_round}/{OUTPUT_REPAIR_MAX_ATTEMPTS} 轮）",
+            args, "repairing",
+            f"输出未通过{'独立复核' if by_review else '后台校验'}，正在同一会话修复（第 {attempt} 轮）",
         )
         repair_prompt = (
             "上一轮输出没有通过后台校验。请在同一会话中重新检查日志、代码和原始请求，"
             "只输出修正后的完整结果，不要解释修复过程。必须严格使用两段协议：\n"
             f"{_FEEDBACK_MARKER}\n<反馈群简短结论>\n{_REPORT_MARKER}\n<研发群完整报告>\n\n"
-            "校验错误如下，请逐条修正：\n- " + "\n- ".join(last_errors)
+            "校验错误如下，请逐条修正：\n- " + "\n- ".join(last_errors[:6])
             + "\n\n反馈群摘要不得暴露内部工具、重试或原始错误；研发报告必须区分事实、推测、证据、影响和建议。"
         )
         try:
@@ -1491,36 +1672,40 @@ def _validate_and_repair(
             )
             session_id = resumed_session or session_id
         except WorkerError as exc:
-            record(repair_round, errors=[f"REPAIR_CODEX_FAILED: {exc.code}；{str(exc)[:400]}"])
             last_errors = [f"REPAIR_CODEX_FAILED: {exc.code}"]
+            record(attempt, "", errors=last_errors)
+            runtime = last_errors
             continue
-        summary, report, errors = parse(raw_output)
-        record(repair_round, summary, report, errors)
+        summary, report, errors, runtime, verdict = check(raw_output)
+        record(attempt, summary, report, errors, verdict)
         if not errors:
-            _atomic_json(
-                workdir / "final-result.json",
-                {
-                    "valid": True,
-                    "task_type": task_type,
-                    "engine_route": route_name,
-                    "feedback": mask_text(summary),
-                    "report": mask_text(report),
-                    "supervisor": _supervisor_verdict(),
-                },
-            )
-            _progress(args, "validated", "Worker 输出已通过逻辑校验")
-            return summary, report, session_id
+            return accept(summary, report, verdict or _supervisor_disabled())
         last_errors = errors
+
+    if summary and report and not runtime and (verdict or {}).get("status") == "rejected":
+        # Every runtime check passed; only the reviewer is still not convinced.
+        _atomic_json(
+            workdir / "validation-error.json",
+            {
+                "failure_code": "SUPERVISOR_REJECTED",
+                "task_type": task_type,
+                "engine_route": route_name,
+                "errors": last_errors[:6],
+                "attempts": len(attempts),
+                "supervisor": verdict,
+            },
+        )
+        return summary, report, session_id, verdict
 
     _atomic_json(
         workdir / "validation-error.json",
         {
             "failure_code": "WORKER_OUTPUT_INVALID",
             "task_type": task_type,
-                    "engine_route": route_name,
-            "errors": last_errors,
+            "engine_route": route_name,
+            "errors": last_errors[:6],
             "attempts": len(attempts),
-            "supervisor": _supervisor_verdict(),
+            "supervisor": verdict,
         },
     )
     raise WorkerError(
@@ -1538,11 +1723,14 @@ class WorkerError(Exception):
 
 
 def _failure_feedback(task_type: str, code: str) -> str:
-    if task_type == "consultation":
-        return f"这次咨询查询没有完成，已经同步研发跟进（错误码：{code}）。"
-    if task_type == "requirement":
-        return f"这次需求分析没有完成，已经同步研发跟进（错误码：{code}）。"
-    return f"这次排障没有完成，已经同步研发跟进（错误码：{code}）。"
+    return clues.failure_feedback(task_type, code)
+
+
+def _finish(args: argparse.Namespace, code: int) -> int:
+    """Print the receipt the Router recognises, so it answers with the stored summary itself."""
+    final = store.get_task(args.db, args.task_id) or {}
+    print(clues.receipt(args.task_id, str(final.get("status") or "failed"), final.get("failure_code")))
+    return code
 
 
 def _progress(args: argparse.Namespace, stage: str, message: str) -> None:
@@ -1599,16 +1787,22 @@ def main() -> int:
         )
         _atomic_json(workdir / "provider-route.json", {"route": used_route.get("name"), "model": used_route.get("model")})
         _progress(args, "validating", "正在校验 Worker 的结论、证据和发布格式")
-        summary, result, session_id = _validate_and_repair(
+        summary, result, session_id, verdict = _validate_and_repair(
             task, workdir, args, worker_home, codex_home, repository_root,
             (raw_output, session_id), route=used_route,
         )
+        notice = ""
+        if verdict.get("status") == "rejected":
+            # Not a conclusion yet: the asker is told so, the engineers get it with the doubts attached.
+            summary, notice = _unverified_summary(task, verdict)
+            result = notice + "\n\n" + result
+            _progress(args, "review_failed", "复核仍有疑点：结果不作为结论发布，已附复核意见转研发确认")
         _progress(args, "reporting", "分析完成，正在发送反馈摘要和研发报告")
         _send_feedback_summary(args, task, summary, workdir)
-        _send_deep_report(args, task, result, workdir)
+        _send_deep_report(args, task, result, workdir, notice=notice)
         store.complete_task(db_path, args.task_id, args.operation_id, result, summary, session_id)
         print(summary)
-        return 0
+        return _finish(args, 0)
     except WorkerError as exc:
         if exc.session_id:
             store.set_codex_session(db_path, args.task_id, args.operation_id, exc.session_id)
@@ -1621,13 +1815,13 @@ def main() -> int:
             workdir,
         )
         print(_failure_feedback(task.get("request", {}).get("task_type", "debug"), exc.code))
-        return 1
+        return _finish(args, 1)
     except subprocess.TimeoutExpired:
         store.fail_task(db_path, args.task_id, args.operation_id, "SLS_QUERY_TIMEOUT", "AgentScope SLS 查询超时。")
         _send_feedback_summary(args, task, _failure_feedback(task.get("request", {}).get("task_type", "debug"), "SLS_QUERY_TIMEOUT"), workdir)
         _send_deep_report(args, task, "排障任务未完成。失败代码：SLS_QUERY_TIMEOUT\n\n失败原因：AgentScope SLS 查询超时。", workdir)
         print(_failure_feedback(task.get("request", {}).get("task_type", "debug"), "SLS_QUERY_TIMEOUT"))
-        return 1
+        return _finish(args, 1)
     except Exception as exc:
         # Do not expose exception reprs: subprocess and provider errors may contain credentials.
         code = "WORKER_ERROR"
@@ -1636,7 +1830,7 @@ def main() -> int:
         _send_feedback_summary(args, task, _failure_feedback(task.get("request", {}).get("task_type", "debug"), code), workdir)
         _send_deep_report(args, task, f"排障任务未完成。失败代码：{code}\n\n失败原因：{message}", workdir)
         print(_failure_feedback(task.get("request", {}).get("task_type", "debug"), code))
-        return 1
+        return _finish(args, 1)
 
 
 if __name__ == "__main__":

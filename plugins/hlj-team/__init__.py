@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib import request as urlrequest
 
+from . import clues
 from . import store
 
 
@@ -27,6 +28,15 @@ _ROUTER_INTENT_CONTEXT = (
     "clarification 用于消息不足以确定用户要做什么的情况，此时直接向用户询问缺失信息。"
     "历史上下文只用于解析明确的指代，不得把新消息自动继承成上一条 Worker 任务。"
     "路由判断必须基于用户意图和消息完整性，不能依赖固定的闲聊词表。"
+)
+# How the Router behaves when team_dispatch answers needs_info (see clues.py).
+_CLARIFY_GUIDANCE = (
+    "这是排障类请求，但还缺定位线索，任务尚未创建。请照做："
+    "1. 把 question 字段的那一句话转告用户，可以口语化，但不要增加别的问题，一次只问这一件事；"
+    "2. 用户回答后，把他几轮说的话合并成完整的一句话放进 question，重新调用 team_dispatch；"
+    "3. 最多只会被反问两次（线索、时间各一次）；用户表示不知道、没有或不方便提供时，带 allow_partial=true 重新调用，照常派单；"
+    "4. 提问的对象是顾问，只能问发生时间、客户联系方式（手机号/姓名/微信号）和订单编号，"
+    "不要索要服务名、环境、traceId、日志原文、机器或代码路径这些他们接触不到的信息。"
 )
 
 
@@ -60,6 +70,36 @@ def _response_policy_prompt(ctx, **kwargs: Any) -> dict[str, str] | None:
     info = _response_context(ctx)
     audience = "当前发送者属于已登记的研发/排障成员，保留完整技术回复。" if info["mode"] == "full" else "反馈群只保留简短回复，完整报告由 Worker 发到研发群。"
     return {"context": _ROUTER_INTENT_CONTEXT + audience}
+
+
+def _deliver_worker_result(ctx, **kwargs: Any) -> dict[str, str] | None:
+    """Answer a Worker completion notice with the validated summary itself, and skip the model turn.
+
+    When a Worker finishes, Hermes feeds its last output lines back as a new user
+    message. Left to the Router model, that turn re-writes a summary that has
+    already been checked and published; so the turn is vetoed and the stored
+    text goes out as is.
+    """
+    if str(kwargs.get("platform") or "").lower() not in {"wecom", "wecom_callback"}:
+        return None
+    message = kwargs.get("user_message")
+    if not isinstance(message, str):
+        return None
+    receipt = clues.parse_receipt(message)
+    if not receipt:
+        return None
+    task = store.get_task(_worker_config(ctx)["db"], receipt[0])
+    if not task:
+        return None
+    identity, error = _identity()
+    if error or not _allowed(task, identity):
+        return None
+    text = clues.user_facing_result(task)
+    return {"action": "block", "message": text} if text else None
+
+
+def _before_llm_call(ctx, **kwargs: Any) -> dict[str, Any] | None:
+    return _deliver_worker_result(ctx, **kwargs) or _response_policy_prompt(ctx, **kwargs)
 
 
 def _rewrite_feedback_output(ctx, response_text: str = "", platform: str = "", **_: Any) -> str | None:
@@ -178,6 +218,8 @@ def _worker_config(ctx) -> dict[str, Any]:
         "hplus_base_url": str(ctx.get_config("worker.hplus_base_url", "https://admin.hunliji.com") or "https://admin.hunliji.com").strip().rstrip("/"),
         "hplus_cookie_env": str(ctx.get_config("worker.hplus_cookie_env", "HLJ_HPLUS_COOKIE") or "HLJ_HPLUS_COOKIE").strip(),
         "hplus_token_env": str(ctx.get_config("worker.hplus_token_env", "HLJ_HPLUS_TOKEN") or "HLJ_HPLUS_TOKEN").strip(),
+        # Independent review before anything is published; 0 switches it off.
+        "supervisor_max_rounds": int(ctx.get_config("worker.supervisor_max_rounds", 1) if ctx.get_config("worker.supervisor_max_rounds", 1) is not None else 1),
         "response_policy": _response_policy(ctx),
     }
 
@@ -307,6 +349,7 @@ def _start_worker(ctx, config: dict[str, Any], task_id: str, operation_id: str, 
     if config.get("hermes_bin"):
         argv.extend(["--hermes-bin", str(config["hermes_bin"])])
     argv.extend(["--hermes-home", str(_hermes_home())])
+    argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 1)), 2)))])
     for user_id in response_policy.get("full_answer_user_ids", []) or []:
         if str(user_id).strip():
             argv.extend(["--full-answer-user-id", str(user_id).strip()])
@@ -393,7 +436,7 @@ def _task_schema() -> dict[str, Any]:
 
 def register(ctx) -> None:
     config = _worker_config(ctx)
-    ctx.register_hook("pre_llm_call", lambda **kwargs: _response_policy_prompt(ctx, **kwargs))
+    ctx.register_hook("pre_llm_call", lambda **kwargs: _before_llm_call(ctx, **kwargs))
     ctx.register_hook("transform_llm_output", lambda **kwargs: _rewrite_feedback_output(ctx, **kwargs))
 
     def team_dispatch(args: dict[str, Any], task_id: str | None = None, session_id: str | None = None, **_kw) -> str:
@@ -419,6 +462,12 @@ def register(ctx) -> None:
             return _json_result({"ok": False, "error": "service 不能为空。"})
         if not question:
             return _json_result({"ok": False, "error": "question 不能为空。"})
+        # An incident the Worker cannot locate yet: ask for one clue at a time,
+        # in terms a consultant can act on, instead of running a blind search.
+        if task_type in {"auto", "debug"} and args.get("allow_partial") is not True:
+            missing = clues.needs_clarification(question, task_type)
+            if missing:
+                return _json_result({"ok": False, "needs_info": True, **clues.clarification(missing), "guidance": _CLARIFY_GUIDANCE})
         if len(service) > 200 or len(trace_id) > 512 or len(keyword) > 500 or any(
             "\x00" in value for value in (service, trace_id, keyword, question)
         ):
@@ -554,7 +603,8 @@ def register(ctx) -> None:
                 "keyword": {"type": "string", "description": "错误关键词；与 trace_id 至少提供一个"},
                 "minutes": {"type": "integer", "minimum": 1, "maximum": 10080, "default": 60},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
-                "question": {"type": "string", "description": "用户原始问题，Worker 会据此选择排障或咨询流程"},
+                "question": {"type": "string", "description": "用户原始问题的完整描述（多轮反问时把用户几轮的回答合并进来），Worker 会据此选择排障或咨询流程"},
+                "allow_partial": {"type": "boolean", "default": False, "description": "用户明确表示没有订单号/客户联系方式，或不知道时间时为 true：不再反问，直接派单。"},
             },
             "required": ["question"],
             "additionalProperties": False,
