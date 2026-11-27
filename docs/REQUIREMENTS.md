@@ -18,7 +18,7 @@
 | 软件 | `python3` | 是 | 3.9 及以上。只用来跑本仓库的安装、启动、预检脚本 | `python3 --version` |
 | 软件 | Hermes Agent | 是 | 没装时 `./install.sh` 会调用官方安装器，它自己会准备好 Python 3.14 和 Node | `command -v hermes` |
 | 软件 | ZCode.app | 用 ZCode 引擎时（推荐） | macOS 应用，安装器从 `/Applications/ZCode.app` 探测 | `ls /Applications/ZCode.app` |
-| 软件 | Node.js | 用 ZCode 引擎时 | 20 及以上。系统里没有时，安装器会用 Hermes 自带的那份 | `node --version` |
+| 软件 | Node.js | 用 ZCode 引擎时 | 22.13 及以上，ZCode 命令行用到了 `node:sqlite`。安装器会挑第一个能启动 ZCode 的那个，通常是 Hermes 自带的 | `./doctor.sh` |
 | 软件 | Codex CLI | 没有 ZCode 时 | `codex` 在 PATH 里，或 ChatGPT.app 自带的那份 | `codex --version` |
 | 软件 | 磁盘空间 | 是 | Hermes 本体约 2.6GB，每个 profile 首次运行再加 0.4–0.7GB，建议预留 5GB 以上 | `df -h ~` |
 | 配置 | `.env` 的 4 个必填值 | 是 | 中转站地址、中转站 key、企业微信 Bot ID 和 Secret | `./doctor.sh` |
@@ -66,8 +66,10 @@ Debian / Ubuntu：`sudo apt-get install -y git curl`。
 3. 环境变量 `HLJ_CODEX_BIN`，或 PATH 里的 `codex`
 
 - **ZCode** 只有 macOS 版，是当前生产使用的引擎。
-- **Node** 要求 20 及以上（沿用项目原有口径）。找不到系统里的 `node` 时，安装器接着找
-  `~/.hermes/tools/node-*/bin/node`。Hermes 官方安装器会在那里放一份 Node，所以装完 Hermes 通常已经有了。
+- **Node** 要求 22.13 及以上：ZCode 命令行用到了 `node:sqlite` 这个内置模块，Node 20 下它一启动就退出
+  （实测 26.12 可用、20.20 不行）。安装器不会只看 `node --version`，而是拿每个候选 Node 去启动一次 ZCode，
+  用第一个成功的。候选顺序是环境变量、PATH 里的 `node`、`~/.hermes/tools/node-*/bin/node`、Homebrew 目录。
+  Hermes 官方安装器会在 `~/.hermes/tools` 放一份够新的 Node，所以装完 Hermes 通常已经有了。
 - **Codex** 用 `npm i -g @openai/codex` 安装。`.env` 里的 `HLJ_RELAY_WIRE_API` 决定它走 `chat` 还是 `responses`；
   README 提醒 0.158 起的 Codex 只支持 `/v1/responses`，中转站只有 `chat/completions` 时请用 ZCode。
 
@@ -128,6 +130,8 @@ python3 plugins/hlj-team/skills/sls-log-query/scripts/agent_scope_sls_key.py imp
 ```
 
 密钥落在 `~/.config/hlj-ai-agents/agent-scope-sls-key`，也可以改用环境变量 `AGENT_SCOPE_SLS_API_KEY`。
+Worker 在隔离的环境里查询日志，读不到 `~/.config`，所以它先用自己真实的 HOME 读出密钥，再只在内存里传给查询脚本；
+这一步是自动的，不需要额外配置。
 说明见 README 的[日志查询密钥](../README.md#日志查询密钥)。
 
 ## 花名名单和企微 ID
@@ -175,6 +179,8 @@ python3 plugins/hlj-team/skills/sls-log-query/scripts/agent_scope_sls_key.py imp
 | `git: command not found` | git | 见[git 和 curl](#git-和-curl) |
 | `curl is required to bootstrap hermes` 或 `git is required to bootstrap hermes` | curl 或 git | 同上 |
 | `python3 3.9+ is required` | 没有 python3，或版本太低 | 见[python3](#python3) |
+| doctor 的 `FAIL ZCode CLI`，或 worker 报 `ZCODE_EXIT_NONZERO` 且日志里有 `No such built-in module: node:sqlite` | Node 太旧，ZCode 命令行启动不了 | 重跑 `./install.sh`，它会换一个能用的 Node；都没有就先装 Node 22.13 或更新 |
+| worker 报 `ZCODE_MODEL_NOT_SELECTED` | Worker 的模型配置还没生成 | 在 `.env` 里填好 `HLJ_RELAY_BASE_URL` 和 `GLM_API_KEY`，重跑 `./install.sh` |
 | `[engine] none: neither ZCode nor Codex was detected`，或 doctor 的 `FAIL worker engine` | 没有可用的 Worker 引擎 | 见[Worker 引擎](#worker-引擎) |
 | doctor 的 4 行 `FAIL env ...` | `.env` 没填 | 见[.env](#env) |
 | doctor 的 `FAIL AgentScope query key` | 没导入查询密钥 | 见[AgentScope 查询密钥](#agentscope-查询密钥) |

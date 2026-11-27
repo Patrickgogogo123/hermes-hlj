@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
 import os
 import re
 import shutil
@@ -247,6 +249,116 @@ class DoctorTest(unittest.TestCase):
             self.assertEqual(module.placeholder_parts(home), [])
 
 
+class WorkerSlsKeyTest(unittest.TestCase):
+    """The Worker queries SLS with HOME inside its sandbox, so the key must be handed over explicitly."""
+
+    def setUp(self) -> None:
+        # Whatever this machine has in its own environment must not leak into the test.
+        self.saved = os.environ.pop("AGENT_SCOPE_SLS_API_KEY", None)
+
+    def tearDown(self) -> None:
+        if self.saved is not None:
+            os.environ["AGENT_SCOPE_SLS_API_KEY"] = self.saved
+
+    @staticmethod
+    def _worker() -> types.ModuleType:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("hlj_worker_key_test", ROOT / "plugins" / "hlj-team" / "bin" / "worker.py")
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+    def test_key_comes_from_the_profile_env(self) -> None:
+        module = self._worker()
+        plugin = ROOT / "plugins" / "hlj-team"
+        previous = os.environ.get("HOME")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                (home / "nowhere").mkdir()
+                os.environ["HOME"] = str(home / "nowhere")  # a machine without the key file
+                # Assertions here only check presence: a real key must never end up in a failure message.
+                self.assertFalse(module._with_sls_key({}, plugin, str(home)))
+                (home / ".env").write_text("OTHER=x\nAGENT_SCOPE_SLS_API_KEY=" + "ab" * 32 + "\n", encoding="utf-8")
+                self.assertEqual(module._with_sls_key({}, plugin, str(home)), {"AGENT_SCOPE_SLS_API_KEY": "ab" * 32})
+        finally:
+            if previous is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous
+        os.environ["AGENT_SCOPE_SLS_API_KEY"] = "kept"
+        self.assertEqual(module._with_sls_key({}, plugin, ""), {"AGENT_SCOPE_SLS_API_KEY": "kept"})
+
+    def test_key_file_is_read_with_the_workers_own_home(self) -> None:
+        module = self._worker()
+        previous = os.environ.get("HOME")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.environ["HOME"] = tmp  # a machine without the key file
+                self.assertEqual(module._with_sls_key({}, ROOT / "plugins" / "hlj-team", ""), {})
+                key_dir = Path(tmp) / ".config" / "hlj-ai-agents"
+                key_dir.mkdir(parents=True, mode=0o700)
+                key_file = key_dir / "agent-scope-sls-key"
+                key_file.write_text("cd" * 32 + "\n", encoding="ascii")
+                key_file.chmod(0o600)
+                result = module._with_sls_key({}, ROOT / "plugins" / "hlj-team", "")
+                self.assertEqual(sorted(result), ["AGENT_SCOPE_SLS_API_KEY"])
+                self.assertTrue(result["AGENT_SCOPE_SLS_API_KEY"])
+        finally:
+            if previous is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous
+
+
+    def test_worker_defines_every_function_it_calls(self) -> None:
+        # The Worker is launched as a script of its own: a helper that exists
+        # only in the Router plugin is invisible to it. That shipped once and
+        # took both engines down at the model step.
+        source = (ROOT / "plugins" / "hlj-team" / "bin" / "worker.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        top_level = {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef))}
+        top_level |= {alias.asname or alias.name.split(".")[0] for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+        top_level |= {target.id for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign)) for target in (node.targets if isinstance(node, ast.Assign) else [node.target]) if isinstance(target, ast.Name)}
+        called = {node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        self.assertEqual(sorted(called - top_level - set(dir(builtins))), [])
+
+    def test_only_provider_credentials_are_passed_to_the_engine(self) -> None:
+        module = self._worker()
+        self.assertEqual(
+            module._validated_auth_env(["GLM_API_KEY", "deepseek_api_key", "PATH", "HERMES_HOME", "HLJ_HPLUS_TOKEN", "GLM_API_KEY", "NOT_A_NAME "]),
+            ["GLM_API_KEY", "HLJ_HPLUS_TOKEN"],
+        )
+        self.assertEqual(module._validated_auth_env("GLM_API_KEY"), [])
+
+
+    def test_zcode_gets_a_node_that_can_start_it(self) -> None:
+        module = load("scripts/setup_home.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            zcode = root / "zcode.cjs"
+            zcode.write_text("#!/bin/sh\necho 0.18.0\n", encoding="utf-8")
+            zcode.chmod(0o755)
+            # A Node 20 that cannot start the CLI, and a newer one that can.
+            old, new = root / "node-20", root / "node-26"
+            old.write_text('#!/bin/sh\ncase "$*" in *zcode.cjs*) echo "Error: No such built-in module: node:sqlite" >&2; exit 1;; esac\necho v20.20.2\n', encoding="utf-8")
+            new.write_text('#!/bin/sh\ncase "$*" in *zcode.cjs*) echo 0.18.0;; *) echo v26.12.1;; esac\n', encoding="utf-8")
+            for stub in (old, new):
+                stub.chmod(0o755)
+            self.assertEqual(module.zcode_pair([str(zcode)], [str(old), str(new)]), (str(zcode), str(new), ""))
+            # Nothing works: report what exists and why, so that doctor can explain.
+            self.assertEqual(module.zcode_pair([str(zcode)], [str(old)])[0:2], (str(zcode), str(old)))
+            self.assertIn("node:sqlite", module.zcode_pair([str(zcode)], [str(old)])[2])
+            ok, detail = module.zcode_starts(str(old), str(zcode))
+            self.assertFalse(ok)
+            self.assertIn("v20.20.2", detail)
+            self.assertIn("node:sqlite", detail)
+            self.assertIn("22.13", detail)
+            self.assertEqual(module.zcode_starts(str(new), str(zcode)), (True, "ZCode CLI 0.18.0 on Node v26.12.1"))
+
+
 class PrivatePartsTest(unittest.TestCase):
     """The roster and WeCom IDs are not in the repository; the installer splices them back in."""
 
@@ -332,18 +444,43 @@ class EnvSeedTest(unittest.TestCase):
         shutil.rmtree(cls.repo.parent, ignore_errors=True)
 
     @classmethod
-    def _install(cls, root: Path, *extra: str) -> subprocess.CompletedProcess:
+    def _install(cls, root: Path, *extra: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         # Stock PATH and a throwaway HOME: no hermes binary is visible, so the
         # installer cannot start provisioning the profile.
         fake_home = root / "userhome"
         fake_home.mkdir(exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_") and k not in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}
         env.update(HOME=str(fake_home), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        env.update(env_extra or {})
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "setup_home.py"),
              "--repo", str(cls.repo), "--home", str(root / "home"), *extra],
             capture_output=True, text=True, timeout=120, env=env,
         )
+
+    def test_a_changed_binary_reaches_the_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ("node-a", "node-b"):
+                (root / name).write_text("#!/bin/sh\necho v26.0.0\n", encoding="utf-8")
+                (root / name).chmod(0o755)
+            config = root / "home" / "config.yaml"
+
+            def backups() -> list[Path]:
+                return sorted(config.parent.glob("config.yaml.bak.*"))
+
+            first = self._install(root, env_extra={"HLJ_ZCODE_NODE_BIN": str(root / "node-a")})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn(f"zcode_node_bin: {root / 'node-a'}\n", config.read_text(encoding="utf-8"))
+            # Same detection again: the rendered config is left alone.
+            self.assertEqual(self._install(root, env_extra={"HLJ_ZCODE_NODE_BIN": str(root / "node-a")}).returncode, 0)
+            self.assertEqual(backups(), [])
+            # A different Node: re-rendered, previous copy kept.
+            second = self._install(root, env_extra={"HLJ_ZCODE_NODE_BIN": str(root / "node-b")})
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn(f"zcode_node_bin: {root / 'node-b'}\n", config.read_text(encoding="utf-8"))
+            self.assertEqual(len(backups()), 1)
+            self.assertIn("[update]", second.stdout)
 
     @staticmethod
     def _module() -> types.ModuleType:

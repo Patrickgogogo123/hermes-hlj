@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -127,6 +128,40 @@ def _dotenv_value(hermes_home: str, name: str) -> str:
     return ""
 
 
+_SLS_KEY_ENV = "AGENT_SCOPE_SLS_API_KEY"
+
+
+def _sls_query_key(plugin_dir: Path, hermes_home: str) -> str:
+    """The shared AgentScope query key, or "" when this machine has none.
+
+    The query runs with HOME pointed at the isolated worker home, where the key
+    file under ~/.config does not exist. So it is read here, with the Worker's
+    own HOME, and handed over in memory only.
+    """
+    configured = (os.environ.get(_SLS_KEY_ENV) or _dotenv_value(hermes_home, _SLS_KEY_ENV)).strip()
+    if configured:
+        return configured
+    helper = Path(plugin_dir) / "skills" / "sls-log-query" / "scripts" / "agent_scope_sls_key.py"
+    try:
+        spec = importlib.util.spec_from_file_location("hlj_agent_scope_sls_key", helper)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return str(module.read_key())
+    except Exception:
+        # Missing or unreadable: the query reports that in its own words.
+        return ""
+
+
+def _with_sls_key(env: dict[str, str], plugin_dir: Path, hermes_home: str) -> dict[str, str]:
+    result = dict(env)
+    if not result.get(_SLS_KEY_ENV):
+        key = _sls_query_key(plugin_dir, hermes_home)
+        if key:
+            result[_SLS_KEY_ENV] = key
+    return result
+
+
 def _webhook_chunks(text: str, max_bytes: int = 3500) -> list[str]:
     chunks: list[str] = []
     current = ""
@@ -226,6 +261,31 @@ def _ensure_dirs(args: argparse.Namespace) -> tuple[Path, Path]:
         except OSError:
             pass
     return workdir, worker_home
+
+
+_AUTH_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+def _validated_auth_env(values: Any) -> list[str]:
+    """The environment-variable names that may carry credentials to the engine.
+
+    The Worker runs as a script of its own, so it cannot borrow the Router
+    plugin's copy of this check.
+    """
+    if not isinstance(values, list):
+        return []
+    provider_auth_names = {"GLM_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "HLJ_HPLUS_COOKIE", "HLJ_HPLUS_TOKEN"}
+    accepted = []
+    for value in values:
+        name = str(value).strip()
+        if (
+            _AUTH_ENV_NAME.fullmatch(name)
+            and name in provider_auth_names
+            and not name.startswith("HERMES_")
+            and name not in {"PATH", "HOME", "CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+        ):
+            accepted.append(name)
+    return sorted(set(accepted))
 
 
 def _safe_env(
@@ -1515,6 +1575,7 @@ def main() -> int:
         _install_task_skill(workdir, plugin_dir, args.hermes_home)
         _install_code_context(workdir, repository_root)
         query_env = _safe_env(worker_home, codex_home, args.auth_env, args.hermes_home, Path(args.zcode_data_dir).expanduser().resolve())
+        query_env = _with_sls_key(query_env, plugin_dir, args.hermes_home)
         _query_hplus_customer(task, workdir, query_env, args)
         request = task.get("request", {})
         should_query_sls = (

@@ -22,9 +22,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 PLACEHOLDERS = (
@@ -109,6 +111,66 @@ def add_missing_env(example: Path, env_file: Path, dry_run: bool) -> list[str]:
 PROBE_TIMEOUT_SECONDS = 45
 
 
+def probe(command: str, args: list[str], env_extra: dict[str, str] | None = None) -> tuple[int | None, str, str]:
+    """(return code, first output line, first error line) of a short command.
+
+    The code is None when the command could not run or timed out.
+    """
+    try:
+        result = subprocess.run(
+            [command, *args], capture_output=True, text=True, timeout=PROBE_TIMEOUT_SECONDS,
+            env={**os.environ, **(env_extra or {})}, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "", ""
+    output = ((result.stdout or "") + "\n" + (result.stderr or "")).strip().splitlines()
+    error = next((line for line in output if "Error" in line), "")
+    return result.returncode, (output[0][:160] if output else ""), error[:160]
+
+
+def existing_files(candidates: list[str]) -> list[str]:
+    result: list[str] = []
+    for candidate in candidates:
+        if candidate and Path(candidate).expanduser().is_file():
+            result.append(str(candidate))
+    return list(dict.fromkeys(result))
+
+
+def zcode_starts(node: str, zcode: str) -> tuple[bool, str]:
+    """Whether this Node can start the ZCode CLI, plus a one-line description.
+
+    `zcode.cjs` uses Node built-ins of its own era (node:sqlite), so "node runs"
+    says nothing about the pair. The probe gets HOME and the ZCode data dir in a
+    throwaway directory, so it leaves nothing behind in the user's own state.
+    """
+    with tempfile.TemporaryDirectory(prefix="hlj-zcode-probe-") as scratch:
+        isolated = {"HOME": scratch, "TMPDIR": scratch, "ZCODE_DATA_BASE_DIR": str(Path(scratch) / "zcode")}
+        code, output, error = probe(node, [zcode, "--version"], isolated)
+    _, node_version, _ = probe(node, ["--version"])
+    if code == 0 and output:
+        return True, f"ZCode CLI {output} on Node {node_version or '?'}"
+    detail = f": {error}" if error else ""
+    return False, f"Node {node_version or '?'} cannot start the ZCode CLI{detail}. It needs Node 22.13 or newer; re-run ./install.sh"
+
+
+def zcode_pair(zcode_candidates: list[str], node_candidates: list[str]) -> tuple[str, str, str]:
+    """The ZCode CLI, the first Node that can start it, and the reason when none can.
+
+    When no pair works, the first existing ones are returned together with the
+    reason, so that the installer and doctor can explain instead of saying
+    "not installed".
+    """
+    zcodes, nodes = existing_files(zcode_candidates), existing_files(node_candidates)
+    problem = ""
+    for zcode in zcodes:
+        for node in nodes:
+            ok, detail = zcode_starts(node, zcode)
+            if ok:
+                return zcode, node, ""
+            problem = problem or detail
+    return (zcodes[0] if zcodes else ""), (nodes[0] if nodes else ""), problem
+
+
 def works(command: str, args: list[str], home: Path | None = None) -> bool:
     if not command:
         return False
@@ -185,16 +247,12 @@ def first_dir(*candidates: str) -> str:
 
 
 def detect(repo: Path, home: Path, env: dict[str, str], dry_run: bool = False) -> dict[str, str]:
-    zcode = first_working(
+    zcode, node, zcode_problem = zcode_pair(
         [
             env.get("HLJ_ZCODE_BIN", ""),
             "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
         ],
-        ["--version"],
-    )
-    node = first_working(
         [env.get("HLJ_ZCODE_NODE_BIN", ""), shutil.which("node") or "", *glob_node()],
-        ["--version"],
     )
     codex = first_working(
         [
@@ -237,6 +295,7 @@ def detect(repo: Path, home: Path, env: dict[str, str], dry_run: bool = False) -
         "HLJ_ZCODE_NODE_BIN": node,
         "HLJ_ZCODE_DATA_DIR": str(home / "hlj-team" / "zcode-data"),
         "HLJ_HERMES_BIN": hermes,
+        "HLJ_ZCODE_PROBLEM": zcode_problem,
     }
 
 
@@ -537,12 +596,18 @@ def write_zcode_config(home: Path, values: dict[str, str], env: dict[str, str], 
     )
 
 
-def engine_line(engine: str, codex_bin: str) -> str:
-    if engine == "zcode":
+def engine_line(engine: str, codex_bin: str, zcode_problem: str = "") -> str:
+    if engine == "zcode" and not zcode_problem:
         return "[engine] zcode"
+    if engine == "zcode":
+        backup = "falling back to Codex" if codex_bin else "Codex was not detected either, so the Worker cannot run"
+        return f"[engine] zcode is not usable ({zcode_problem}); {backup}"
     if codex_bin:
         return "[engine] codex"
     return "[engine] none: neither ZCode nor Codex was detected, so the Worker cannot run"
+
+
+ENGINE_KEYS = ("HLJ_ZCODE_BIN", "HLJ_ZCODE_NODE_BIN", "HLJ_HERMES_BIN", "HLJ_CODEX_BIN")
 
 
 def main() -> int:
@@ -605,14 +670,23 @@ def main() -> int:
     template_hash = config_fingerprint(repo, template, names)
     manifest_path = home / "hlj-team" / "install-manifest.json"
     previous_hash = ""
+    previous_detected: dict[str, Any] = {}
     if manifest_path.is_file():
         try:
-            previous_hash = json.loads(manifest_path.read_text(encoding="utf-8")).get("config_template_sha256", "")
-        except (OSError, json.JSONDecodeError):
-            previous_hash = ""
-    template_changed = previous_hash != template_hash and (home / "config.yaml").exists()
+            previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+            previous_hash = str(previous.get("config_template_sha256") or "")
+            previous_detected = dict(previous.get("detected") or {})
+        except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+            previous_hash, previous_detected = "", {}
+    # A binary that moved (Hermes upgraded, a Node that can start the ZCode CLI
+    # was found) has to reach config.yaml as well. A plain re-run used to keep
+    # the stale path.
+    engines_changed = bool(previous_detected) and any(
+        str(previous_detected.get(key) or "") != values[key] for key in ENGINE_KEYS
+    )
+    template_changed = (previous_hash != template_hash or engines_changed) and (home / "config.yaml").exists()
     if template_changed:
-        print("[update] config template changed; regenerating config.yaml (previous copy kept as .bak)")
+        print("[update] config template, private parts or detected binaries changed; regenerating config.yaml (previous copy kept as .bak)")
     render_config(template, repo, home / "config.yaml", values, args.force or template_changed, args.dry_run)
     write_codex_config(home, settings, args.force, args.dry_run)
     write_zcode_config(home, values, settings, args.force, args.dry_run)
@@ -638,7 +712,7 @@ def main() -> int:
         print(f"[write] {manifest_path}")
         if manifest["placeholder_parts"]:
             print("[warn] example values still in use in " + ", ".join(f"config/private/{name}.yaml" for name in manifest["placeholder_parts"]))
-        print(engine_line(manifest["worker_engine"], values["HLJ_CODEX_BIN"]))
+        print(engine_line(manifest["worker_engine"], values["HLJ_CODEX_BIN"], values.get("HLJ_ZCODE_PROBLEM", "")))
 
     print("\nNext: edit $HERMES_HOME/.env, re-run ./install.sh (to generate worker config), then ./start.sh")
     return 0

@@ -32,7 +32,7 @@ Hermes Gateway ── Router（判断 闲聊 / 排障 / 咨询 / 需求）
 | `python3` 3.9+ | 只用来跑本仓库的安装、启动、预检脚本。Hermes 自己的运行时（Python 3.14、Node）由它的安装器负责 |
 | Hermes Agent | `install.sh` 检测不到时会调用官方安装脚本，需要能访问 GitHub |
 | ZCode（推荐） | 默认 Worker 引擎；从已安装的 `/Applications/ZCode.app` 自动探测 |
-| Node 20+ | ZCode CLI 的运行时；Hermes 安装器会在 `~/.hermes/tools` 提供一份 |
+| Node 22.13+ | ZCode 命令行用到了 `node:sqlite`，Node 20 起不来（实测 26 可用、20 不行）。安装器会挑第一个能启动 ZCode 的 Node，通常是 Hermes 安装器放在 `~/.hermes/tools` 的那份 |
 | Codex CLI（可选） | 没有 ZCode 时的回退引擎，`npm i -g @openai/codex` |
 | 代码快照（可选） | 只读目录，用于代码级定位；没有时 Worker 只依据日志 |
 | AgentScope 查询密钥 | 排障必需。仓库不带，每台机器导入一次，见[日志查询密钥](#日志查询密钥) |

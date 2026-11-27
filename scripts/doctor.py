@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import types
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -61,6 +62,17 @@ def query_key_status(home: Path) -> tuple[str, str]:
     except ValueError as exc:
         return "FAIL", f"{exc}; import the team key with: python3 {helper} import"
     return "PASS", f"set ({module.API_KEY_ENV} or {module.KEY_FILE})"
+
+
+def _installer() -> types.ModuleType:
+    """setup_home.py owns the engine probes; load it instead of keeping a second copy."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("hlj_setup_home", Path(__file__).resolve().parent / "setup_home.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
 
 
 def placeholder_parts(home: Path) -> list[str] | None:
@@ -142,11 +154,16 @@ def main() -> int:
     zcode = cfg.get("zcode_bin") or ""
     node = cfg.get("zcode_node_bin") or ""
     codex = cfg.get("codex_bin") or ""
-    zcode_ok = bool(zcode) and Path(zcode).expanduser().is_file()
-    node_ok = bool(node) and Path(node).expanduser().is_file()
-    codex_ok = bool(codex) and (Path(codex).expanduser().is_file() or bool(shutil_which(codex)))
-    add("PASS" if zcode_ok else "WARN", "ZCode CLI", zcode or "not installed")
+    zcode_ok = node_ok = False
+    if zcode and Path(zcode).expanduser().is_file() and node and Path(node).expanduser().is_file():
+        # The pair is what matters: the ZCode CLI needs a Node new enough for it.
+        zcode_ok, detail = _installer().zcode_starts(node, zcode)
+        node_ok = zcode_ok
+        add("PASS" if zcode_ok else "FAIL", "ZCode CLI", detail)
+    else:
+        add("WARN", "ZCode CLI", (f"{zcode} has no Node runtime" if zcode else "not installed"))
     add("PASS" if node_ok else "WARN", "ZCode node", node or "not found")
+    codex_ok = bool(codex) and (Path(codex).expanduser().is_file() or bool(shutil_which(codex)))
     add("PASS" if codex_ok else "WARN", "Codex CLI", codex or "not found")
     if not (zcode_ok and node_ok) and not codex_ok:
         add("FAIL", "worker engine", "neither ZCode nor Codex is usable")
