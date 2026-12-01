@@ -22,21 +22,13 @@ _PLUGIN_DIR = Path(__file__).resolve().parent
 _ENVIRONMENTS = {"test", "pre", "prod"}
 _AUTH_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _ROUTER_INTENT_CONTEXT = (
-    "WeCom Router 必须先为当前用户消息选择一个意图：conversation、worker_task 或 clarification。"
-    "conversation 直接在当前会话回复，不调用 hlj_team 工具。"
-    "worker_task 只有在当前消息明确要求执行工作，或明确引用一个已有任务并要求继续时，才调用 team_dispatch 或 team_followup。"
-    "clarification 用于消息不足以确定用户要做什么的情况，此时直接向用户询问缺失信息。"
+    "企业微信反馈群里的消息默认都是要处理的问题：只要消息在说某个功能用不了、结果不对、看不懂、或者想要一个改进，"
+    "就把原话原样交给 team_dispatch，由后台 Worker 去查。不要自己先判断它是故障、规则还是需求——"
+    "这由 Worker 查过日志和代码之后来定。"
+    "只有两种情况不派单：一是消息明确不是在说问题（寒暄、表情、确认收到、对上一条回复的致谢）；"
+    "二是用户在问一个已经有结论的任务的进展，这时用 team_task 查状态。"
+    "拿不准是不是问题时，按问题处理，派单。"
     "历史上下文只用于解析明确的指代，不得把新消息自动继承成上一条 Worker 任务。"
-    "路由判断必须基于用户意图和消息完整性，不能依赖固定的闲聊词表。"
-)
-# How the Router behaves when team_dispatch answers needs_info (see clues.py).
-_CLARIFY_GUIDANCE = (
-    "这是排障类请求，但还缺定位线索，任务尚未创建。请照做："
-    "1. 把 question 字段的那一句话转告用户，可以口语化，但不要增加别的问题，一次只问这一件事；"
-    "2. 用户回答后，把他几轮说的话合并成完整的一句话放进 question，重新调用 team_dispatch；"
-    "3. 最多只会被反问两次（线索、时间各一次）；用户表示不知道、没有或不方便提供时，带 allow_partial=true 重新调用，照常派单；"
-    "4. 提问的对象是顾问，只能问发生时间、客户联系方式（手机号/姓名/微信号）和订单编号，"
-    "不要索要服务名、环境、traceId、日志原文、机器或代码路径这些他们接触不到的信息。"
 )
 
 
@@ -218,8 +210,8 @@ def _worker_config(ctx) -> dict[str, Any]:
         "hplus_base_url": str(ctx.get_config("worker.hplus_base_url", "https://admin.hunliji.com") or "https://admin.hunliji.com").strip().rstrip("/"),
         "hplus_cookie_env": str(ctx.get_config("worker.hplus_cookie_env", "HLJ_HPLUS_COOKIE") or "HLJ_HPLUS_COOKIE").strip(),
         "hplus_token_env": str(ctx.get_config("worker.hplus_token_env", "HLJ_HPLUS_TOKEN") or "HLJ_HPLUS_TOKEN").strip(),
-        # Independent review before anything is published; 0 switches it off.
-        "supervisor_max_rounds": int(ctx.get_config("worker.supervisor_max_rounds", 1) if ctx.get_config("worker.supervisor_max_rounds", 1) is not None else 1),
+        # Independent review before anything is published; 0 (the default) switches it off.
+        "supervisor_max_rounds": int(ctx.get_config("worker.supervisor_max_rounds", 0) if ctx.get_config("worker.supervisor_max_rounds", 0) is not None else 0),
         # lenient (the default) only fails clear, serious problems and tidies the text the asker sees.
         "supervisor_strictness": str(ctx.get_config("worker.supervisor_strictness", "lenient") or "lenient"),
         "response_policy": _response_policy(ctx),
@@ -266,18 +258,25 @@ def _json_result(value: dict[str, Any]) -> str:
 
 
 def _normalize_task_type(value: Any, question: str) -> str:
-    """Honor an explicit task prefix so a Router omission cannot misclassify it."""
+    """The task type comes only from a bracketed prefix a person wrote, or from the caller.
+
+    Nothing here reads the question to guess whether it is an incident: that guess used to send
+    "why is X like this" questions down the consultation path, where no log is ever read. Only an
+    explicit ``[consultation]`` / ``[debug]`` / ``[requirement]`` prefix overrides the caller's value.
+    """
     requested = str(value or "").strip().lower()
     text = str(question or "").strip().lower()
     explicit = (
-        ("consultation", ("[consultation]", "[咨询]", "使用咨询")),
+        ("consultation", ("[consultation]", "[咨询]")),
         ("debug", ("[debug]", "[bugfix]", "[排障]")),
         ("requirement", ("[requirement]", "[需求]")),
     )
     for task_type, markers in explicit:
         if any(text.startswith(marker) for marker in markers):
             return task_type
-    return requested or "auto"
+    # "auto" is how the tool says "not chosen"; it is an investigation like an empty value, so
+    # that the task never carries a type the Worker has to interpret.
+    return "debug" if requested in ("", "auto") else requested
 
 
 def _parse_terminal_result(raw: Any) -> dict[str, Any]:
@@ -351,7 +350,7 @@ def _start_worker(ctx, config: dict[str, Any], task_id: str, operation_id: str, 
     if config.get("hermes_bin"):
         argv.extend(["--hermes-bin", str(config["hermes_bin"])])
     argv.extend(["--hermes-home", str(_hermes_home())])
-    argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 1)), 2)))])
+    argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 0)), 2)))])
     argv.extend(["--supervisor-strictness", "strict" if config.get("supervisor_strictness") == "strict" else "lenient"])
     for user_id in response_policy.get("full_answer_user_ids", []) or []:
         if str(user_id).strip():
@@ -422,6 +421,15 @@ def _validated_auth_env(values: Any) -> list[str]:
     return sorted(set(accepted))
 
 
+def _reporter_name() -> str:
+    """The display name of whoever sent the message, when Hermes has one."""
+    try:
+        from gateway.session_context import get_session_env
+    except Exception:
+        return ""
+    return str(get_session_env("HERMES_SESSION_USER_NAME", "") or "").strip()[:64]
+
+
 def _task_schema() -> dict[str, Any]:
     return {
         "name": "team_task",
@@ -465,16 +473,10 @@ def register(ctx) -> None:
             return _json_result({"ok": False, "error": "service 不能为空。"})
         if not question:
             return _json_result({"ok": False, "error": "question 不能为空。"})
-        # An incident the Worker cannot locate yet: ask for one clue at a time,
-        # in terms a consultant can act on, instead of running a blind search.
-        if task_type in {"auto", "debug"} and args.get("allow_partial") is not True:
-            missing = clues.needs_clarification(question, task_type)
-            if missing:
-                return _json_result({"ok": False, "needs_info": True, **clues.clarification(missing), "guidance": _CLARIFY_GUIDANCE})
         if len(service) > 200 or len(trace_id) > 512 or len(keyword) > 500 or any(
             "\x00" in value for value in (service, trace_id, keyword, question)
         ):
-            return _json_result({"ok": False, "error": "服务名最多 200 字符，trace_id 最多 512 字符，keyword 最多 500 字符，且不能包含 NUL。"})
+            return _json_result({"ok": False, "error": "服务名最多 200 字符，traceId 最多 512 字符，关键字最多 500 字符，且不能包含 NUL。"})
         if not 1 <= minutes <= 10080:
             return _json_result({"ok": False, "error": "minutes 必须在 1 到 10080（7 天）之间。"})
         if not 1 <= limit <= 50:
@@ -489,6 +491,11 @@ def register(ctx) -> None:
             "minutes": minutes,
             "limit": limit,
             "question": question[:2000],
+            # When the message arrived and who sent it, for the Worker's prompt. Hermes does not
+            # expose the message's own timestamp, so this moment stands in for it: a few seconds
+            # after the message. The Worker anchors its log search here when the words carry no time.
+            "reported_at": store.beijing_now(),
+            "reported_by": _reporter_name(),
         }
         op_id = uuid.uuid4().hex
         try:
@@ -595,19 +602,18 @@ def register(ctx) -> None:
 
     dispatch_schema = {
         "name": "team_dispatch",
-        "description": "把 Router 判断为 new_task 的 WeCom 查询、排障、分析或需求交给后台 Worker。Router 应根据当前消息和上下文判断意图，task_type 可省略。",
+        "description": "把反馈群里的问题交给后台 Worker 排查。故障、使用咨询、需求都交给它，由 Worker 查过日志和代码后给类别；不要自己先判断。",
         "parameters": {
             "type": "object",
             "properties": {
                 "environment": {"type": "string", "enum": ["test", "pre", "prod"]},
-                "service": {"type": "string", "description": "SLS 服务名或中文服务名"},
-                "task_type": {"type": "string", "enum": ["auto", "consultation", "debug", "requirement"], "default": "auto", "description": "可省略。默认 auto，由 Worker 根据问题内容判断。"},
+                "service": {"type": "string", "description": "SLS 服务名或中文服务名；不确定就填 general"},
+                "task_type": {"type": "string", "enum": ["auto", "consultation", "debug", "requirement"], "default": "auto", "description": "可省略。默认走排障；只有用户明确说了只要使用说明或只做需求分析时才填 consultation / requirement。"},
                 "trace_id": {"type": "string", "description": "traceId；与 keyword 至少提供一个"},
                 "keyword": {"type": "string", "description": "错误关键词；与 trace_id 至少提供一个"},
                 "minutes": {"type": "integer", "minimum": 1, "maximum": 10080, "default": 60},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
-                "question": {"type": "string", "description": "用户原始问题的完整描述（多轮反问时把用户几轮的回答合并进来），Worker 会据此选择排障或咨询流程"},
-                "allow_partial": {"type": "boolean", "default": False, "description": "用户明确表示没有订单号/客户联系方式，或不知道时间时为 true：不再反问，直接派单。"},
+                "question": {"type": "string", "description": "顾问原话，原样照抄、不要改写或总结；用户接着补充时把几轮原话拼在一起"},
             },
             "required": ["question"],
             "additionalProperties": False,

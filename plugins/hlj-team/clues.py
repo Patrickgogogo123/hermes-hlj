@@ -1,9 +1,9 @@
-"""What a WeCom message already says about an incident, and what to ask for when it does not.
+"""What a WeCom message already says about an incident: the order numbers and customers it names.
 
 The people this bot serves are consultants (顾问). What they can see is when
 something happened, which customer it happened to (phone number, WeChat id,
 name) and the order number. They cannot see service names, environments,
-traceIds or raw logs, so nothing here ever asks for those.
+traceIds or raw logs.
 
 Both halves of the bot import this module: the Router plugin (as a package) and
 worker.py (as a plain script).
@@ -13,9 +13,6 @@ from __future__ import annotations
 
 import re
 from typing import Any
-
-# A message with one of these is an incident report rather than a how-to question.
-INCIDENT_MARKERS = ("[debug]", "[bugfix]", "[排障]", "报错", "异常", "失败", "无法", "故障", "登录不了", "打不开")
 
 # Asking order: a way to find the logs first, then the time window that narrows them.
 _TIME = re.compile(
@@ -42,11 +39,6 @@ FINISHED_OK = frozenset({"succeeded", "completed"})
 _RECEIPT = re.compile(r"^\[HLJ-TASK\]\s+(HLJ-[A-Za-z0-9-]+)\s+(completed|failed)(?:\s+([A-Z0-9_]+))?\s*$", re.MULTILINE)
 
 
-def looks_like_incident(text: str) -> bool:
-    lowered = str(text or "").lower()
-    return any(marker in lowered for marker in INCIDENT_MARKERS)
-
-
 def find_clues(text: str) -> dict[str, list[str]]:
     """The clues a message already carries, by kind."""
     text = str(text or "")
@@ -59,40 +51,16 @@ def find_clues(text: str) -> dict[str, list[str]]:
     }
 
 
-def needs_clarification(question: str, task_type: str) -> list[str]:
-    """What is still missing before a Worker can look for the incident, in asking order.
-
-    Usage and requirement questions need nothing. For an incident, the Worker
-    needs a way to find the logs (an order number, or a customer it can look up)
-    and benefits from knowing when it happened.
-    """
-    kind = str(task_type or "auto").strip().lower()
-    if kind in {"consultation", "requirement"}:
-        return []
-    if kind == "auto" and not looks_like_incident(question):
-        return []
-    clues = find_clues(question)
-    missing = []
-    if not clues["order"] and not clues["customer"]:
-        missing.append("locator")
-    if not clues["time"]:
-        missing.append("time")
-    return missing
-
-
-def clarification(missing: list[str]) -> dict[str, Any]:
-    """The one question to ask next, in the words a consultant can act on.
-
-    One question per message, as in a brainstorm: the first missing item only.
-    """
-    kind = str(missing[0]) if missing else ""
-    if kind == "locator":
-        question = "方便给我一个线索吗：订单号（F 开头的履约单号最好），或者客户的手机号 / 姓名 / 微信号，有其中一个就行。"
-    elif kind == "time":
-        question = "大概是什么时候出现的？比如：刚刚 / 今天上午 / 今天下午 / 昨天 / 更早。"
-    else:
-        question = ""
-    return {"question": question, "missing": list(missing), "still_to_ask": len(missing)}
+def find_clues(text: str) -> dict[str, list[str]]:
+    """The clues a message already carries, by kind."""
+    text = str(text or "")
+    orders = _ORDER.findall(text) + _ORDER_LABELED.findall(text)
+    customers = _PHONE.findall(text) + _WECHAT.findall(text) + _NAME.findall(text) + _QUOTED.findall(text)
+    return {
+        "order": list(dict.fromkeys(orders))[:5],
+        "customer": list(dict.fromkeys(customers))[:5],
+        "time": _TIME.findall(text)[:5],
+    }
 
 
 def receipt(task_id: str, status: str, failure_code: str | None = None) -> str:

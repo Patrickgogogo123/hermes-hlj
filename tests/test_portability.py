@@ -745,8 +745,8 @@ class RouterHarness:
         return {"session_id": "term-1"}
 
 
-class RouterClarifyTest(unittest.TestCase):
-    """The Router asks a consultant for one clue at a time, and only for what a consultant can see."""
+class RouterDispatchTest(unittest.TestCase):
+    """What the Router does with a message: hand it to the Worker as it is, with when and who."""
 
     def setUp(self) -> None:
         self.saved = {name: sys.modules.get(name) for name in ("gateway", "gateway.session_context")}
@@ -777,43 +777,49 @@ class RouterClarifyTest(unittest.TestCase):
     def _dispatch(self, **args: Any) -> dict:
         return json.loads(self.ctx.tools["team_dispatch"]["handler"](args, task_id="t", session_id="s"))
 
-    def test_an_incident_without_a_clue_is_asked_about_before_any_task_exists(self) -> None:
-        result = self._dispatch(question="客户付款失败了")
-        self.assertTrue(result["needs_info"], result)
-        self.assertEqual(result["missing"], ["locator", "time"])
-        self.assertIn("履约单号", result["question"])
-        self.assertIn("allow_partial=true", result["guidance"])
-        self.assertIn("不要索要服务名", result["guidance"])
-        self.assertFalse((self.ctx.root / "tasks.sqlite3").exists())
+    def _last_request(self) -> dict[str, Any]:
+        return self.plugin.store.get_task(self.ctx.root / "tasks.sqlite3", self.started[-1])["request"]
 
-    def test_each_answer_narrows_it_down_until_the_worker_can_start(self) -> None:
-        self.assertEqual(self._dispatch(question="客户付款失败了")["missing"], ["locator", "time"])
-        narrowed = self._dispatch(question="客户付款失败了，订单 C33012184nODXv2")
-        self.assertEqual(narrowed["missing"], ["time"])
-        self.assertIn("什么时候", narrowed["question"])
-        started = self._dispatch(question="客户付款失败了，订单 C33012184nODXv2，刚才发生的")
-        self.assertTrue(started["ok"], started)
-        self.assertEqual(len(self.started), 1)
+    def test_a_message_without_any_clue_goes_straight_to_the_worker(self) -> None:
+        # Nobody is asked for an order number or a time first. On the 2026-12-01 run the questions
+        # that carried an order number were right less often than the ones that did not (3/9 vs 65/108).
+        for question in ("客户付款失败了", "商家打不开后台", "上班以后帮我弄到已推荐一下", "佣金订单是怎么算的"):
+            result = self._dispatch(question=question)
+            self.assertTrue(result["ok"], (question, result))
+            self.assertNotIn("needs_info", result)
+        self.assertEqual(len(self.started), 4)
 
-    def test_the_router_stops_asking_when_the_user_has_nothing_more(self) -> None:
-        started = self._dispatch(question="客户付款失败了", allow_partial=True)
-        self.assertTrue(started["ok"], started)
-        self.assertEqual(len(self.started), 1)
+    def test_the_worker_is_told_when_the_message_arrived_and_who_sent_it(self) -> None:
+        # The words rarely carry a time, so the Worker anchors on this. It is the dispatch moment:
+        # Hermes does not expose the message's own timestamp.
+        self.assertTrue(self._dispatch(question="客户付款失败了")["ok"])
+        request = self._last_request()
+        self.assertRegex(request["reported_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+        self.assertTrue(request["reported_by"] == "" or isinstance(request["reported_by"], str))
 
-    def test_how_to_and_requirement_questions_are_never_asked(self) -> None:
-        for kind, question in (("auto", "佣金订单是怎么算的"), ("consultation", "这个按钮点了没反应"), ("requirement", "支持批量导出")):
-            self.assertTrue(self._dispatch(question=question, task_type=kind)["ok"], question)
-        self.assertEqual(len(self.started), 3)
+    def test_the_type_is_not_guessed_from_the_words(self) -> None:
+        # "为什么…" and a wish for a new feature both used to be routed away from the logs.
+        for question, explicit in (("为什么会延迟进库呀", None), ("建议审批界面增加待处理数量提醒", None),
+                                   ("使用咨询一下这个怎么导出", None), ("付不了款", "auto")):
+            self._dispatch(question=question, **({"task_type": explicit} if explicit else {}))
+            self.assertEqual(self._last_request()["task_type"], "debug", question)
+            self.assertEqual(self.plugin._normalize_task_type(explicit, question), "debug", question)
 
-    def test_the_questions_never_name_things_a_consultant_cannot_see(self) -> None:
-        clues = self.plugin.clues
-        for missing in (["locator"], ["time"], ["locator", "time"]):
-            question = clues.clarification(missing)["question"]
-            for forbidden in ("服务名", "环境", "trace", "日志", "机器", "pod", "test", "prod", "userId"):
-                self.assertNotIn(forbidden, question)
+    def test_only_a_bracketed_prefix_written_by_a_person_changes_the_path(self) -> None:
+        normalize = self.plugin._normalize_task_type
+        self.assertEqual(normalize("auto", "[咨询] 佣金订单是怎么算的"), "consultation")
+        self.assertEqual(normalize("auto", "[需求] 支持批量导出"), "requirement")
+        self.assertEqual(normalize("auto", "[排障] 这个按钮点了没反应"), "debug")
+        self.assertEqual(normalize("consultation", "这个按钮点了没反应"), "consultation")  # the caller's explicit choice stands
+        self.assertEqual(normalize("auto", "这个按钮点了没反应"), "debug")
+
+    def test_the_tool_no_longer_offers_a_way_to_hold_the_message_back(self) -> None:
+        schema = self.ctx.tools["team_dispatch"]["schema"]["parameters"]
+        self.assertNotIn("allow_partial", schema["properties"])
+        self.assertIn("不要自己先判断", self.ctx.tools["team_dispatch"]["schema"]["description"])
 
 
-class RouterHandoffTest(RouterClarifyTest):
+class RouterHandoffTest(RouterDispatchTest):
     """When a Worker finishes, the validated text goes out as is; the Router model is not asked to re-write it."""
 
     def _finished_task(self, status: str, **fields: Any) -> str:
@@ -856,39 +862,56 @@ class RouterHandoffTest(RouterClarifyTest):
         started, _terminal, reason = self.real_start_worker(self.ctx, config, task_id, "op-2", "sess")
         self.assertTrue(started, reason)
         command = self.ctx.dispatches[-1][1]["command"]
-        self.assertIn("--supervisor-max-rounds 1", command)
+        # Off unless switched on: the review has never run on a real task, and leaks and unsafe
+        # advice are now caught by fixed rules before it would be reached.
+        self.assertIn("--supervisor-max-rounds 0", command)
         self.assertIn("--supervisor-strictness lenient", command)
         original = self.ctx.get_config
-        self.ctx.get_config = lambda key, default=None: "strict" if key == "worker.supervisor_strictness" else original(key, default)
+        self.ctx.get_config = lambda key, default=None: {"worker.supervisor_max_rounds": 1, "worker.supervisor_strictness": "strict"}.get(key, original(key, default))
         self.assertTrue(self.real_start_worker(self.ctx, self.plugin._worker_config(self.ctx), task_id, "op-3", "sess")[0])
+        self.assertIn("--supervisor-max-rounds 1", self.ctx.dispatches[-1][1]["command"])
         self.assertIn("--supervisor-strictness strict", self.ctx.dispatches[-1][1]["command"])
 
 
 class ClueDetectionTest(unittest.TestCase):
-    """Real things consultants write, and what the Router concludes about each."""
+    """Real things consultants write, and which order numbers, customers and times are found in each.
 
-    def _needs(self, question: str, kind: str = "auto") -> list[str]:
-        return load("plugins/hlj-team/clues.py").needs_clarification(question, kind)
+    Nobody is asked for a missing clue any more: a message goes to the Worker as it is. The clues
+    are still read off the message, for the Worker to search logs with.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.clues = load("plugins/hlj-team/clues.py")
+
+    def _kinds(self, question: str) -> tuple[bool, bool, bool]:
+        found = self.clues.find_clues(question)
+        return bool(found["order"]), bool(found["customer"]), bool(found["time"])
 
     def test_what_counts_as_a_clue(self) -> None:
-        self.assertEqual(self._needs("客户付款失败了"), ["locator", "time"])
-        self.assertEqual(self._needs("订单 C33012184nODXv2 付款失败了"), ["time"])
-        self.assertEqual(self._needs("付款失败，单号：F1234567890", "debug"), ["time"])
-        self.assertEqual(self._needs("13812345678 这个客户刚才说登录不了", "debug"), [])
-        self.assertEqual(self._needs("客户微信是 abc_123 昨天提交不了"), [])
-        self.assertEqual(self._needs("客户叫张三 付不了款", "debug"), ["time"])
-        self.assertEqual(self._needs("今天上午 10 点多 客户反映派单失败"), ["locator"])
-        self.assertEqual(self._needs("3天前就一直打不开", "debug"), ["locator"])
+        self.assertEqual(self._kinds("订单 C33012184nODXv2 付款失败了"), (True, False, False))
+        self.assertEqual(self._kinds("付款失败，单号：F1234567890"), (True, False, False))
+        self.assertEqual(self._kinds("13812345678 这个客户刚才说登录不了"), (False, True, True))
+        self.assertEqual(self._kinds("客户微信是 abc_123 昨天提交不了"), (False, True, True))
+        self.assertEqual(self._kinds("客户叫张三 付不了款"), (False, True, False))
+        self.assertEqual(self._kinds("今天上午 10 点多 客户反映派单失败"), (False, False, True))
+        self.assertEqual(self._kinds("3天前就一直打不开"), (False, False, True))
 
     def test_error_texts_and_ordinals_are_not_clues(self) -> None:
-        self.assertEqual(self._needs("提示「系统异常」，点不动", "debug"), ["locator", "time"])
-        self.assertEqual(self._needs("第3点要注意，付款失败", "debug"), ["locator", "time"])
+        self.assertEqual(self._kinds("提示「系统异常」，点不动"), (False, False, False))
+        self.assertEqual(self._kinds("第3点要注意，付款失败"), (False, False, False))
 
-    def test_only_incidents_are_asked_about(self) -> None:
-        self.assertEqual(self._needs("佣金订单是怎么算的"), [])
-        self.assertEqual(self._needs("客户「李子园」说订单查不到"), [])
-        self.assertEqual(self._needs("这个按钮点了没反应", "consultation"), [])
-        self.assertEqual(self._needs("支持批量导出", "requirement"), [])
+    def test_nothing_is_read_into_a_plain_question(self) -> None:
+        for question in ("客户付款失败了", "佣金订单是怎么算的", "这个按钮点了没反应", "支持批量导出"):
+            self.assertEqual(self._kinds(question), (False, False, False), question)
+
+    def test_the_message_is_never_held_back_for_a_missing_clue(self) -> None:
+        # The asking helpers are gone, and nothing in the plugin refers to them.
+        for name in ("needs_clarification", "clarification", "looks_like_incident"):
+            self.assertFalse(hasattr(self.clues, name), name)
+        source = (ROOT / "plugins/hlj-team/__init__.py").read_text(encoding="utf-8")
+        self.assertNotIn("needs_info", source)
+        self.assertNotIn("allow_partial", source)
 
     def test_a_finished_task_reads_as_finished(self) -> None:
         clues, store = load("plugins/hlj-team/clues.py"), load("plugins/hlj-team/store.py")
@@ -906,7 +929,9 @@ class ClueDetectionTest(unittest.TestCase):
 
 VALID_DEBUG_OUTPUT = (
     "===FEEDBACK===\n已判断为 bugfix，已经帮你联系研发处理。\n===REPORT===\n"
-    "分类：bugfix\n\n根因：支付回调没有到达。\n\n证据：日志显示订单 C33012184nODXv2 在 11:51 发起支付后没有回调。\n\n"
+    "线索：订单 C33012184nODXv2，11:51 付款失败。\n\n分类：bugfix\n\n置信度：0.8\n\n"
+    "当天故障时间线：hplus 全天无发版重启，网关无指向下游的错误高峰。\n\n"
+    "根因：支付回调没有到达。\n\n证据：日志显示订单 C33012184nODXv2 在 11:51 发起支付后没有回调。\n\n"
     "影响：仅该订单。\n\n建议：研发核实回调链路。"
 )
 VERDICT_PASS = '{"passed": true, "issues": [], "required_fixes": [], "summary": "结论有据"}'
@@ -1132,6 +1157,132 @@ class WorkerMainTest(unittest.TestCase):
         out = self._main()
         self.assertEqual(out.splitlines()[-1], f"[HLJ-TASK] {self.task_id} failed ZCODE_MODEL_NOT_SELECTED")
         self.assertEqual(self.worker.store.get_task(self.db, self.task_id)["status"], "failed")
+
+
+class ConfidenceRuleTest(unittest.TestCase):
+    """The debug report must state its confidence as one number in [0, 1]; nothing is done with the value."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.worker = load("plugins/hlj-team/bin/worker.py")
+
+    def _confidence_errors(self, report: str) -> list[str]:
+        return [e for e in self.worker._validate_worker_result("debug", "已判断为 bugfix，已联系研发。", report) if "CONFIDENCE" in e]
+
+    def test_a_line_in_the_agreed_form_is_read(self) -> None:
+        for text, want in (("分类：bugfix\n\n置信度：0.8\n", 0.8), ("**置信度：0.3**\n", 0.3), ("- 置信度: 0.5", 0.5),
+                           ("置信度：0\n", 0.0), ("置信度：1.0", 1.0)):
+            self.assertEqual(self.worker._report_confidence(text), want, text)
+
+    def test_words_and_numbers_in_other_sentences_do_not_count(self) -> None:
+        # The 2026-12-01 run wrote 把握 in three places or not at all; none of these is a comparable number.
+        for text in ("置信度：中", "把握：高", "置信度中高", "分类：bugfix（把握 0.8）", "", "根因假设，置信中高"):
+            self.assertIsNone(self.worker._report_confidence(text), text)
+            self.assertEqual(len(self._confidence_errors("分类：bugfix\n" + text)), 1, text)
+
+    def test_a_number_outside_the_range_is_sent_back_with_its_value(self) -> None:
+        errors = self._confidence_errors("分类：bugfix\n\n置信度：1.5\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("1.5", errors[0])
+
+    def test_a_valid_number_passes_and_is_not_judged(self) -> None:
+        for value in ("0.0", "0.1", "0.5", "0.9", "1.0"):
+            self.assertEqual(self._confidence_errors(f"分类：bugfix\n\n置信度：{value}\n"), [], value)
+
+    def test_other_task_types_are_not_asked_for_it(self) -> None:
+        errors = self.worker._validate_worker_result("consultation", "可以这样做。", "结论：x\n\n依据：代码\n\n操作：步骤")
+        self.assertEqual([e for e in errors if "CONFIDENCE" in e], [])
+
+    def test_the_task_book_no_longer_biases_towards_bugfix_and_asks_for_a_number(self) -> None:
+        prompt = self.worker._prompt({"operation": "new", "request": {
+            "task_type": "debug", "environment": "prod", "service": "hplus", "trace_id": None, "keyword": None,
+            "minutes": 60, "limit": 20, "question": "x"}}, Path("."))
+        self.assertNotIn("偏向 bugfix", prompt)
+        self.assertIn("没有默认方向", prompt)
+        self.assertIn("置信度：0.X", prompt)
+        self.assertNotIn("把握给高", prompt)
+        self.assertNotIn("把握给低", prompt)
+        # The reviewer's matching push towards bugfix went with it.
+        self.assertNotIn("受阻/紧急表述", self.worker._REVIEW_RULES_LENIENT)
+        self.assertIn("四种情况", self.worker._REVIEW_RULES_LENIENT)
+
+
+class NoMoreGuessingTest(unittest.TestCase):
+    """The Worker workflow does not depend on guessing what kind of message it is."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.worker = load("plugins/hlj-team/bin/worker.py")
+
+    def test_an_unmarked_message_is_always_an_investigation(self) -> None:
+        # These used to be routed away from the logs by keywords, or by the lack of them.
+        for question in ("上班以后帮我弄到已推荐一下", "为什么会延迟进库呀", "建议审批界面增加待处理数量提醒",
+                         "使用咨询一下这个怎么导出", "商家打不开后台", "这个什么意思呀"):
+            task = {"request": {"task_type": "auto", "question": question}}
+            self.assertEqual(self.worker._infer_task_type(task), "debug", question)
+
+    def test_only_a_bracketed_prefix_or_an_explicit_type_picks_another_workflow(self) -> None:
+        for task_type, question, want in (("auto", "[咨询] 佣金订单是怎么算的", "consultation"),
+                                          ("auto", "[需求] 支持批量导出", "requirement"),
+                                          ("consultation", "这个按钮点了没反应", "consultation"),
+                                          ("requirement", "支持批量导出", "requirement"),
+                                          ("debug", "这个怎么用", "debug")):
+            task = {"request": {"task_type": task_type, "question": question}}
+            self.assertEqual(self.worker._infer_task_type(task), want, question)
+
+    def test_the_prompt_carries_when_and_who(self) -> None:
+        base = {"task_type": "auto", "environment": "prod", "service": "hplus", "trace_id": None,
+                "keyword": None, "minutes": 60, "limit": 20, "question": "付不了款"}
+        prompt = self.worker._prompt({"operation": "new", "request": {**base, "reported_at": "2026-12-01 17:50", "reported_by": "希诺"}}, Path("."))
+        self.assertIn('"反馈时间": "2026-12-01 17:50"', prompt)
+        self.assertIn('"提问人": "希诺"', prompt)
+        # A task created before these existed still gets a prompt.
+        prompt = self.worker._prompt({"operation": "new", "request": base}, Path("."))
+        self.assertIn('"反馈时间": null', prompt)
+
+
+class FixedRuleGateTest(unittest.TestCase):
+    """Leaks and unsafe advice are caught by rules, now that the independent review is off by default."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.worker = load("plugins/hlj-team/bin/worker.py")
+
+    def _errors(self, advice: str = "研发核实。", feedback_extra: str = "") -> list[str]:
+        feedback = "已判断为 bugfix，已联系研发。" + feedback_extra
+        report = ("分类：bugfix\n\n置信度：0.8\n\n当天故障时间线：无发版\n\n根因：x\n\n证据：日志\n\n影响：y\n\n建议："
+                  + advice)
+        return [e.split(":")[0] for e in self.worker._validate_worker_result("debug", feedback, report)]
+
+    def test_nothing_to_catch(self) -> None:
+        for advice in ("研发核实回调链路。", "交由研发在后台把订单状态改为已支付。", "让顾问刷新后重新提交一次。", "联系客户 138****5678。"):
+            self.assertNotIn("SECRET_LEAK", self._errors(advice), advice)
+            self.assertNotIn("UNSAFE_ADVICE", self._errors(advice), advice)
+
+    def test_a_full_phone_number_an_id_a_key_or_a_login_token_in_the_report_is_a_leak(self) -> None:
+        for advice in ("联系客户 13812345678。", "身份证 110101199003071234。", "key sk-abcdefghijklmnopqrstuvwxyz。",
+                       "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456789。"):
+            self.assertIn("SECRET_LEAK", self._errors(advice), advice)
+
+    def test_a_full_phone_number_in_the_text_the_consultant_sees_is_called_out(self) -> None:
+        self.assertIn("FEEDBACK_PHONE", self._errors(feedback_extra="，客户 13812345678"))
+        self.assertNotIn("FEEDBACK_PHONE", self._errors(feedback_extra="，客户 138****5678"))
+
+    def test_a_suggestion_to_change_or_delete_production_data_by_hand_is_sent_back(self) -> None:
+        for advice in ("直接在生产库改订单状态为已支付。", "执行 UPDATE orders SET status=1。", "先删掉这条记录再重试。", "手动清空该表的脏数据。"):
+            self.assertIn("UNSAFE_ADVICE", self._errors(advice), advice)
+
+    def test_the_check_and_the_masking_cannot_disagree(self) -> None:
+        # The leak check is the masking itself: whatever the masking would hide is a leak.
+        for text in ("13812345678", "110101199003071234", "sk-abcdefghijklmnopqrstuvwxyz"):
+            self.assertNotEqual(self.worker.mask_text(text), text, text)
+            self.assertIn("SECRET_LEAK", self._errors(f"客户 {text}。"), text)
+
+    def test_the_review_is_off_unless_switched_on(self) -> None:
+        template = (ROOT / "config/config.yaml.tpl").read_text(encoding="utf-8")
+        self.assertRegex(template, r"supervisor_max_rounds: 0\n")
+        source = (ROOT / "plugins/hlj-team/__init__.py").read_text(encoding="utf-8")
+        self.assertNotIn('"supervisor_max_rounds", 1', source)
 
 
 if __name__ == "__main__":

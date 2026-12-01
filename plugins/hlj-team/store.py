@@ -7,13 +7,22 @@ import os
 import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# Eight hours ahead of UTC, with no daylight saving: the clock the consultants and the logs run on.
+BEIJING = timezone(timedelta(hours=8))
+
+
+def beijing_now() -> str:
+    """Wall-clock time in Beijing, written the way people write it: 2026-12-01 17:50."""
+    return datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M")
 
 
 def _connect(db_path: str | Path) -> sqlite3.Connection:
