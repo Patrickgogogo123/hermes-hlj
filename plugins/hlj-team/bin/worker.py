@@ -44,6 +44,9 @@ OUTPUT_REPAIR_MAX_ATTEMPTS = 2
 DEFAULT_FALLBACK_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_FALLBACK_MODEL = "deepseek-chat"
 DEFAULT_FALLBACK_AUTH_ENV = "DEEPSEEK_API_KEY"
+# Independent re-analysis by MiniMax MCode when the reviewer is not confident.
+DEFAULT_ESCALATION_THRESHOLD = 0.7
+MCODE_DEFAULT_TIMEOUT = 1800
 # Provider-level failures worth switching to the backup route. Task/protocol
 # errors (missing skill, invalid output, session missing) are not.
 FALLBACK_TRIGGER_CODES = {
@@ -252,6 +255,14 @@ def _parse_args() -> argparse.Namespace:
     # lenient: only clear, serious problems fail a result, and the reviewer may
     # tidy the short text the asker sees. strict: every criterion, no rewriting.
     parser.add_argument("--supervisor-strictness", choices=["lenient", "strict"], default="lenient")
+    # MCode escalation: a fresh, independent re-analysis when the reviewer's
+    # confidence is below the threshold. auto only runs it when a CLI is found.
+    parser.add_argument("--mcode-bin", default="")
+    parser.add_argument("--mcode-data-dir", default="")
+    parser.add_argument("--mcode-permission", choices=["smart", "full", "off"], default="smart")
+    parser.add_argument("--mcode-timeout", type=int, default=MCODE_DEFAULT_TIMEOUT)
+    parser.add_argument("--mcode-escalation", choices=["auto", "on", "off"], default="auto")
+    parser.add_argument("--escalation-threshold", type=float, default=DEFAULT_ESCALATION_THRESHOLD)
     return parser.parse_args()
 
 
@@ -830,6 +841,172 @@ def _review(
         return {**base, "summary": "复核输出不是约定的 JSON，按运行时校验的结果发布。"}
     verdict["status"] = "passed" if verdict["passed"] else "rejected"
     return verdict
+
+
+def _escalation_threshold(args: argparse.Namespace) -> float:
+    try:
+        return float(getattr(args, "escalation_threshold", DEFAULT_ESCALATION_THRESHOLD))
+    except (TypeError, ValueError):
+        return DEFAULT_ESCALATION_THRESHOLD
+
+
+def _escalation_needed(verdict: dict[str, Any], args: argparse.Namespace) -> tuple[bool, str]:
+    """Whether a low-confidence review should be handed to the MCode worker."""
+    mode = str(getattr(args, "mcode_escalation", "auto") or "auto")
+    if mode == "off":
+        return False, "disabled"
+    if str(verdict.get("status") or "") != "passed":
+        return False, "not_passed"
+    confidence = verdict.get("confidence")
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
+        return False, "no_confidence"
+    threshold = _escalation_threshold(args)
+    if threshold <= 0:
+        return False, "threshold_off"
+    if float(confidence) >= threshold:
+        return False, "confident"
+    if mode == "auto" and not _resolve_bin(getattr(args, "mcode_bin", "")):
+        return False, "mcode_not_found"
+    return True, "low_confidence"
+
+
+def _escalation_prompt(task: dict[str, Any], repository_root: Path, verdict: dict[str, Any]) -> str:
+    """The analysis prompt again, with the reason this second pass exists.
+
+    The first result is deliberately not included: the point of the pass is an
+    analysis that never saw it.
+    """
+    return (
+        "这是一次独立重分析。上一轮分析已经过独立复核，复核员对它结论的置信度偏低"
+        f"（confidence={verdict.get('confidence')}）。"
+        "你没有看过上一轮结论，也不要猜测或参考它；只依据工作目录里的原始请求、日志和代码证据，"
+        "从头独立完成分析，并按同样的两段格式输出。\n\n"
+        + _prompt(task, repository_root)
+    )
+
+
+def _mcode_env(args: argparse.Namespace) -> dict[str, str]:
+    """A minimal environment for the MCode CLI.
+
+    MCode keeps its login state and configuration in its own data directory, so
+    it cannot run with the isolated HOME the ZCode/Codex engines get. Only
+    PATH, locale and proxy settings are handed over from the Worker's
+    environment.
+    """
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+        "HOME": os.path.expanduser("~"),
+        "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "en_US.UTF-8"),
+        "TERM": "dumb",
+    }
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        value = os.environ.get(name)
+        if value:
+            env[name] = value
+    data_dir = str(getattr(args, "mcode_data_dir", "") or "").strip()
+    if data_dir:
+        env["MINIMAX_DATA_DIR"] = str(Path(data_dir).expanduser())
+    return env
+
+
+def _parse_mcode_result(text: str) -> tuple[str, str]:
+    """(status, final answer) from one `mcode exec --output-format json` stdout."""
+    stripped = str(text or "").strip()
+    start = stripped.find("{")
+    if start < 0:
+        raise WorkerError("MCODE_BAD_OUTPUT", "MCode 没有返回 JSON 结果；已保留原结果。")
+    try:
+        value, _end = json.JSONDecoder().raw_decode(stripped, start)
+    except json.JSONDecodeError as exc:
+        raise WorkerError("MCODE_BAD_OUTPUT", "MCode 返回的 JSON 无法解析；已保留原结果。") from exc
+    if not isinstance(value, dict):
+        raise WorkerError("MCODE_BAD_OUTPUT", "MCode 返回的结果不是 JSON 对象；已保留原结果。")
+    return str(value.get("status") or ""), str(value.get("output") or "")
+
+
+def _run_mcode(
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace, repository_root: Path,
+    prompt_override: str | None = None,
+) -> str:
+    """One independent MCode turn: a fresh headless run inside the task sandbox."""
+    executable = _resolve_bin(getattr(args, "mcode_bin", ""))
+    if not executable:
+        raise WorkerError("MCODE_NOT_FOUND", "找不到 MCode CLI。请检查 worker.mcode_bin 或 HLJ_MCODE_BIN。")
+    timeout = max(60, min(int(getattr(args, "mcode_timeout", MCODE_DEFAULT_TIMEOUT) or MCODE_DEFAULT_TIMEOUT), 7200))
+    argv = [
+        executable, "exec",
+        "--cwd", str(workdir),
+        "--output-format", "json",
+        "--permission", str(getattr(args, "mcode_permission", "smart") or "smart"),
+        "--prompt-mode", "work",
+        "--timeout", f"{timeout}s",
+        prompt_override or _prompt(task, repository_root),
+    ]
+    _progress(args, "mcode_started", "复核置信度偏低，正在交给 MCode 独立重分析")
+    try:
+        completed = subprocess.run(
+            argv, cwd=str(workdir), env=_mcode_env(args), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=timeout + 120, check=False,
+        )
+    except FileNotFoundError as exc:
+        raise WorkerError("MCODE_NOT_FOUND", "找不到 MCode CLI；已保留原结果。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise WorkerError("MCODE_TIMEOUT", "MCode Worker 超时；已保留原结果。") from exc
+    if completed.returncode != 0:
+        _atomic_json(workdir / "mcode-error.json", {
+            "returncode": completed.returncode,
+            "stderr_tail": mask_text(str(completed.stderr or "")[-4000:]),
+        })
+        raise WorkerError("MCODE_FAILED", f"MCode Worker 退出码为 {completed.returncode}；已保留原结果。")
+    status, output = _parse_mcode_result(completed.stdout)
+    _atomic_json(workdir / "mcode-run.json", {"status": status, "output_length": len(output)})
+    if status != "succeeded":
+        raise WorkerError("MCODE_FAILED", f"MCode 任务状态为 {status or 'unknown'}；已保留原结果。")
+    if not output.strip():
+        raise WorkerError("MCODE_EMPTY_RESPONSE", "MCode 没有生成最终分析结果；已保留原结果。")
+    return mask_text(output)
+
+
+def _escalate(
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace, repository_root: Path,
+    summary: str, report: str, verdict: dict[str, Any], corpus: str,
+) -> tuple[str, str, dict[str, Any]]:
+    """Re-analyze from the original request and evidence when the reviewer is unsure.
+
+    MCode starts a fresh run that never sees the first result. Its answer
+    replaces that result only when it passes the same deterministic checks;
+    otherwise the original stands, because a second opinion must never cost the
+    task its result.
+    """
+    record: dict[str, Any] = {
+        "status": "not_run",
+        "confidence": verdict.get("confidence"),
+        "threshold": _escalation_threshold(args),
+    }
+    try:
+        raw = _run_mcode(
+            task, workdir, args, repository_root,
+            prompt_override=_escalation_prompt(task, repository_root, verdict),
+        )
+    except WorkerError as exc:
+        record.update({"status": "failed", "reason": exc.code})
+        _progress(args, "escalation_failed", "MCode 独立重分析未能完成，保留原结果")
+        return summary, report, record
+    try:
+        new_summary, new_report = _parse_worker_result(raw)
+    except ValueError as exc:
+        record.update({"status": "rejected_output", "reason": [f"OUTPUT_PROTOCOL: {exc}"]})
+        return summary, report, record
+    task_type = str((task.get("request") or {}).get("task_type") or "debug")
+    errors = _validate_worker_result(task_type, new_summary, new_report) + _unsupported_identifiers(corpus, new_summary, new_report)
+    if errors:
+        record.update({"status": "rejected_output", "reason": errors[:5]})
+        _progress(args, "escalation_rejected", "MCode 的重分析没有通过校验，保留原结果")
+        return summary, report, record
+    record["status"] = "replaced"
+    _progress(args, "escalated", "MCode 独立重分析已通过校验，采用其结果")
+    return new_summary, new_report, record
 
 
 def _unverified_summary(task: dict[str, Any], verdict: dict[str, Any]) -> tuple[str, str]:
@@ -1657,6 +1834,11 @@ def _validate_and_repair(
             return summary, report, [f"SUPERVISOR_REJECTED: {fix}" for fix in fixes[:5]], [], verdict
         if str(getattr(args, "supervisor_strictness", "lenient") or "lenient") == "lenient":
             summary = _tidied_summary(task_type, summary, report, verdict, corpus)
+        if _escalation_needed(verdict, args)[0]:
+            summary, report, escalation = _escalate(
+                task, workdir, args, repository_root, summary, report, verdict, corpus,
+            )
+            verdict["escalation"] = escalation
         return summary, report, [], [], verdict
 
     def record(attempt: int, feedback: str, report: str, errors: list[str], verdict: dict[str, Any] | None) -> None:
@@ -1668,6 +1850,7 @@ def _validate_and_repair(
                 "feedback": mask_text(feedback)[:2000],
                 "report_length": len(report),
                 "supervisor": (verdict or {}).get("status"),
+                "escalation": ((verdict or {}).get("escalation") or {}).get("status"),
             }
         )
         _atomic_json(workdir / "verification-attempts.json", {"task_type": task_type, "attempts": attempts})

@@ -176,6 +176,25 @@ def _env_or(name: str, default: str = "") -> str:
     return str(os.environ.get(name) or "").strip() or default
 
 
+def _choice_or(value: Any, choices: tuple[str, ...], default: str) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in choices else default
+
+
+def _int_or(value: Any, default: int) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _float_or(value: Any, default: float) -> float:
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 def _configured_webhook(name: str) -> str:
     value = str(os.environ.get(name) or "").strip()
     if value:
@@ -196,6 +215,7 @@ def _worker_config(ctx) -> dict[str, Any]:
     configured_codex = str(ctx.get_config("worker.codex_bin", "") or "").strip()
     configured_zcode = str(ctx.get_config("worker.zcode_bin", "") or "").strip()
     configured_zcode_node = str(ctx.get_config("worker.zcode_node_bin", "") or "").strip()
+    configured_mcode = str(ctx.get_config("worker.mcode_bin", "") or "").strip()
     default_repository = _env_or("HLJ_REPO_ROOT", str(_hermes_home() / "repos"))
     return {
         "data_dir": data_dir,
@@ -222,6 +242,13 @@ def _worker_config(ctx) -> dict[str, Any]:
         "supervisor_max_rounds": int(ctx.get_config("worker.supervisor_max_rounds", 1) if ctx.get_config("worker.supervisor_max_rounds", 1) is not None else 1),
         # lenient (the default) only fails clear, serious problems and tidies the text the asker sees.
         "supervisor_strictness": str(ctx.get_config("worker.supervisor_strictness", "lenient") or "lenient"),
+        # MCode escalation: an independent re-analysis when the reviewer is not confident.
+        "mcode_bin": configured_mcode or _resolve_bin(_env_or("HLJ_MCODE_BIN") or shutil.which("mcode") or ""),
+        "mcode_data_dir": str(ctx.get_config("worker.mcode_data_dir", "") or _env_or("HLJ_MCODE_DATA_DIR") or "").strip(),
+        "mcode_permission": _choice_or(ctx.get_config("worker.mcode_permission", "") or _env_or("HLJ_MCODE_PERMISSION"), ("smart", "full", "off"), "smart"),
+        "mcode_timeout": _int_or(ctx.get_config("worker.mcode_timeout", "") or _env_or("HLJ_MCODE_TIMEOUT"), 1800),
+        "mcode_escalation": _choice_or(ctx.get_config("worker.mcode_escalation", "") or _env_or("HLJ_MCODE_ESCALATION"), ("auto", "on", "off"), "auto"),
+        "escalation_threshold": _float_or(ctx.get_config("worker.escalation_confidence_threshold", "") or _env_or("HLJ_ESCALATION_CONFIDENCE_THRESHOLD"), 0.7),
         "response_policy": _response_policy(ctx),
     }
 
@@ -353,6 +380,12 @@ def _start_worker(ctx, config: dict[str, Any], task_id: str, operation_id: str, 
     argv.extend(["--hermes-home", str(_hermes_home())])
     argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 1)), 2)))])
     argv.extend(["--supervisor-strictness", "strict" if config.get("supervisor_strictness") == "strict" else "lenient"])
+    argv.extend(["--mcode-bin", str(config.get("mcode_bin", "") or "")])
+    argv.extend(["--mcode-data-dir", str(config.get("mcode_data_dir", "") or "")])
+    argv.extend(["--mcode-permission", _choice_or(config.get("mcode_permission"), ("smart", "full", "off"), "smart")])
+    argv.extend(["--mcode-timeout", str(max(60, min(_int_or(config.get("mcode_timeout"), 1800), 7200)))])
+    argv.extend(["--mcode-escalation", _choice_or(config.get("mcode_escalation"), ("auto", "on", "off"), "auto")])
+    argv.extend(["--escalation-threshold", str(_float_or(config.get("escalation_threshold"), 0.7))])
     for user_id in response_policy.get("full_answer_user_ids", []) or []:
         if str(user_id).strip():
             argv.extend(["--full-answer-user-id", str(user_id).strip()])
