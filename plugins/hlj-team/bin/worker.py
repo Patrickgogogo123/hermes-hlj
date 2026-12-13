@@ -114,22 +114,50 @@ def _atomic_json(path: Path, value: Any) -> None:
         pass
 
 
+_DOTENV_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
+def _dotenv_values(hermes_home: str) -> dict[str, str]:
+    """Every key of the Hermes .env, parsed once per (mtime, size).
+
+    Several parts of a run ask for the same few keys (engine environment,
+    routes, webhooks); re-reading and re-parsing the whole file for each of
+    them is wasted work, and the stamp keeps an edited file visible.
+    """
+    home = str(hermes_home or os.environ.get("HERMES_HOME") or "").strip()
+    if not home:
+        return {}
+    path = Path(home).expanduser() / ".env"
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    key = str(path)
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _DOTENV_CACHE.get(key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for line in lines:
+        name, separator, raw = line.partition("=")
+        if separator:
+            # The first definition wins, exactly as the line-by-line scan did.
+            values.setdefault(name.strip(), raw.strip().strip('"').strip("'"))
+    if len(_DOTENV_CACHE) > 8:
+        _DOTENV_CACHE.clear()
+    _DOTENV_CACHE[key] = (stamp, values)
+    return values
+
+
 def _dotenv_value(hermes_home: str, name: str) -> str:
     value = str(os.environ.get(name) or "").strip()
     if value:
         return value
-    home = str(hermes_home or os.environ.get("HERMES_HOME") or "").strip()
-    if not home:
-        return ""
-    try:
-        lines = (Path(home).expanduser() / ".env").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return ""
-    for line in lines:
-        key, separator, raw = line.partition("=")
-        if separator and key.strip() == name:
-            return raw.strip().strip('"').strip("'")
-    return ""
+    return _dotenv_values(hermes_home).get(name, "")
 
 
 _SLS_KEY_ENV = "AGENT_SCOPE_SLS_API_KEY"
@@ -166,16 +194,53 @@ def _with_sls_key(env: dict[str, str], plugin_dir: Path, hermes_home: str) -> di
     return result
 
 
+def _split_oversized(paragraph: str, max_bytes: int) -> list[str]:
+    """One line, cut into pieces that each fit the budget.
+
+    A single line longer than the budget used to go out as one oversized
+    message, which the group webhook rejects; nothing is dropped, the line is
+    only broken across messages.
+    """
+    if len(paragraph.encode("utf-8")) <= max_bytes:
+        return [paragraph]
+    pieces: list[str] = []
+    current = ""
+    current_bytes = 0
+    for char in paragraph:
+        size = len(char.encode("utf-8"))
+        if current and current_bytes + size > max_bytes:
+            pieces.append(current)
+            current, current_bytes = char, size
+        else:
+            current += char
+            current_bytes += size
+    if current:
+        pieces.append(current)
+    return pieces or [""]
+
+
 def _webhook_chunks(text: str, max_bytes: int = 3500) -> list[str]:
+    """Split on line boundaries, keeping every chunk under the byte budget.
+
+    The size of the chunk being built is carried along instead of re-encoding
+    the whole accumulated text for every line, which made a long report cost
+    O(n²) encodes.
+    """
     chunks: list[str] = []
     current = ""
+    current_bytes = 0
     for paragraph in text.split("\n"):
-        candidate = paragraph if not current else f"{current}\n{paragraph}"
-        if current and len(candidate.encode("utf-8")) > max_bytes:
-            chunks.append(current)
-            current = paragraph
-        else:
-            current = candidate
+        for part in _split_oversized(paragraph, max_bytes):
+            size = len(part.encode("utf-8"))
+            if current:
+                if current_bytes + 1 + size > max_bytes:
+                    chunks.append(current)
+                    current, current_bytes = part, size
+                else:
+                    current = f"{current}\n{part}"
+                    current_bytes += 1 + size
+            else:
+                current, current_bytes = part, size
     if current:
         chunks.append(current)
     return chunks or [""]
@@ -489,11 +554,33 @@ def _query_hplus_customer(task: dict[str, Any], workdir: Path, env: dict[str, st
     return True
 
 
-def _install_task_skill(workdir: Path, plugin_dir: Path, hermes_home: str = "") -> Path:
-    source = plugin_dir / "skills" / "sls-log-query"
-    destination = workdir / "skills" / "sls-log-query"
-    if not (source / "SKILL.md").is_file():
-        raise WorkerError("SKILL_MISSING", "部署包中找不到 sls-log-query 技能文件。")
+def _tree_signature(root: Path) -> tuple[int, int, int] | None:
+    """(files, bytes, newest mtime) of a skill tree, or None when it is not there."""
+    if not root.is_dir():
+        return None
+    files = total = newest = 0
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        files += 1
+        total += stat.st_size
+        newest = max(newest, stat.st_mtime_ns)
+    return files, total, newest
+
+
+def _copy_skill_tree(source: Path, destination: Path) -> None:
+    """Copy a skill tree into the task sandbox and lock it down.
+
+    copytree preserves timestamps, so a destination that already matches the
+    source is left alone: a retry or a follow-up question in the same task
+    does not copy and chmod three trees again.
+    """
+    if _tree_signature(source) == _tree_signature(destination):
+        return
     shutil.copytree(source, destination, dirs_exist_ok=True)
     for path in destination.rglob("*"):
         if path.is_file():
@@ -501,6 +588,14 @@ def _install_task_skill(workdir: Path, plugin_dir: Path, hermes_home: str = "") 
                 os.chmod(path, 0o600)
             except OSError:
                 pass
+
+
+def _install_task_skill(workdir: Path, plugin_dir: Path, hermes_home: str = "") -> Path:
+    source = plugin_dir / "skills" / "sls-log-query"
+    destination = workdir / "skills" / "sls-log-query"
+    if not (source / "SKILL.md").is_file():
+        raise WorkerError("SKILL_MISSING", "部署包中找不到 sls-log-query 技能文件。")
+    _copy_skill_tree(source, destination)
     # The external writing skill is optional for portability, but when installed
     # in the Hermes profile it is copied into the task sandbox so Codex can read
     # it without reaching outside the task workdir.
@@ -511,13 +606,7 @@ def _install_task_skill(workdir: Path, plugin_dir: Path, hermes_home: str = "") 
     for style_source in style_sources:
         if (style_source / "SKILL.md").is_file():
             style_destination = workdir / "skills" / "technical-writing"
-            shutil.copytree(style_source, style_destination, dirs_exist_ok=True)
-            for path in style_destination.rglob("*"):
-                if path.is_file():
-                    try:
-                        os.chmod(path, 0o600)
-                    except OSError:
-                        pass
+            _copy_skill_tree(style_source, style_destination)
             break
     hlj_sources = []
     if hermes_home:
@@ -526,13 +615,7 @@ def _install_task_skill(workdir: Path, plugin_dir: Path, hermes_home: str = "") 
     for hlj_source in hlj_sources:
         if (hlj_source / "SKILL.md").is_file():
             hlj_destination = workdir / "skills" / "hlj-sls-troubleshooting"
-            shutil.copytree(hlj_source, hlj_destination, dirs_exist_ok=True)
-            for path in hlj_destination.rglob("*"):
-                if path.is_file():
-                    try:
-                        os.chmod(path, 0o600)
-                    except OSError:
-                        pass
+            _copy_skill_tree(hlj_source, hlj_destination)
             break
     return destination
 
@@ -675,13 +758,42 @@ _EVIDENCE_FILES = ("request.json", "sls-query-result.json", "hplus-query-result.
 _EVIDENCE_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".txt", ".py"}
 
 
+_TEXT_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
+
+
+def _read_text_cached(path: Path) -> str:
+    """Read a work-directory file once per (mtime, size).
+
+    The identifier check and the reviewer's material read the same evidence
+    files, and every repair round reads them again; the stamp keeps a file
+    that changed in between visible.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    key = str(path)
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _TEXT_CACHE.get(key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    if len(_TEXT_CACHE) > 64:
+        _TEXT_CACHE.clear()
+    _TEXT_CACHE[key] = (stamp, text)
+    return text
+
+
 def _evidence_corpus(workdir: Path) -> str:
     """Everything the Worker was given to work from: request, query results, installed skills."""
     parts: list[str] = []
     for name in _EVIDENCE_FILES:
         path = workdir / name
         if path.is_file():
-            parts.append(path.read_text(encoding="utf-8", errors="replace"))
+            parts.append(_read_text_cached(path))
     skills = workdir / "skills"
     if skills.is_dir():
         for path in sorted(skills.rglob("*")):
@@ -715,7 +827,7 @@ def _review_material(workdir: Path) -> str:
     for name in ("request.json", "sls-query-result.json", "hplus-query-result.json"):
         path = workdir / name
         if path.is_file():
-            parts.append(f"### {name}\n{path.read_text(encoding='utf-8', errors='replace')}")
+            parts.append(f"### {name}\n{_read_text_cached(path)}")
     text = "\n\n".join(parts) or "（本次任务没有取得日志证据）"
     if len(text) > _REVIEW_EVIDENCE_CHARS:
         text = text[:_REVIEW_EVIDENCE_CHARS] + f"\n…(材料过长已截断，完整内容在工作目录的同名文件里)"
@@ -1128,15 +1240,48 @@ def _read_tail(path: Path, max_bytes: int = 65536) -> str:
         return ""
 
 
-def _provider_failure(events_path: Path) -> WorkerError | None:
-    tail = _read_tail(events_path)
-    lower = tail.lower()
-    if lower.count("502 bad gateway") >= 2 or lower.count("unexpected status 502") >= 2:
+# The last part of the stream that counts as "recent" for provider outages.
+_PROVIDER_WINDOW = 65536
+_PROVIDER_MARKERS = ("502 bad gateway", "unexpected status 502", "empty stream")
+
+
+def _provider_marks(line: str, offset: int, state: dict[str, Any]) -> None:
+    """Remember where in the stream a provider error appeared.
+
+    The poll loop runs every two seconds for the whole run; reading and
+    lower-casing the last 64 KiB of a growing file each time is what this
+    replaces, without changing what the window means.
+    """
+    lower = line.lower()
+    marks: list[tuple[int, str]] = state.setdefault("marks", [])
+    for marker in _PROVIDER_MARKERS:
+        marks.extend([(offset, marker)] * lower.count(marker))
+    if len(marks) > 256:
+        state["marks"] = [item for item in marks if item[0] >= offset - _PROVIDER_WINDOW]
+
+
+def _provider_failure(events_path: Path, state: dict[str, Any] | None = None) -> WorkerError | None:
+    """A provider outage visible in the recent event stream, or None."""
+    if state is not None and "marks" in state:
+        window = int(state.get("offset", 0)) - _PROVIDER_WINDOW
+        counts: dict[str, int] = {}
+        for offset, marker in state["marks"]:
+            if offset >= window:
+                counts[marker] = counts.get(marker, 0) + 1
+        bad_gateway = counts.get("502 bad gateway", 0)
+        unexpected_502 = counts.get("unexpected status 502", 0)
+        empty_stream = counts.get("empty stream", 0)
+    else:
+        lower = _read_tail(events_path).lower()
+        bad_gateway = lower.count("502 bad gateway")
+        unexpected_502 = lower.count("unexpected status 502")
+        empty_stream = lower.count("empty stream")
+    if bad_gateway >= 2 or unexpected_502 >= 2:
         return WorkerError(
             "PROVIDER_UPSTREAM_UNAVAILABLE",
             "模型中转站返回 HTTP 502；日志与代码查询环境正常，但模型未能生成分析。中转站恢复后可用 team_followup 重试。",
         )
-    if lower.count("empty stream") >= 3:
+    if empty_stream >= 3:
         return WorkerError(
             "PROVIDER_EMPTY_STREAM",
             "模型中转站返回空流，未产生分析结果。日志与代码查询环境正常；中转站恢复后可用 team_followup 重试。",
@@ -1393,7 +1538,11 @@ def _zcode_event_status(event: dict[str, Any]) -> tuple[str, str] | None:
 
 
 def _consume_zcode_events(path: Path, args: argparse.Namespace, state: dict[str, Any], *, final: bool = False) -> None:
-    """Read newly appended stream-json lines and update the task progress."""
+    """Read newly appended stream-json lines: progress, session, result and provider marks.
+
+    One incremental pass collects everything the run needs from the stream, so
+    the file is never parsed again from the start once the engine exits.
+    """
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             handle.seek(int(state.get("offset", 0)))
@@ -1401,13 +1550,25 @@ def _consume_zcode_events(path: Path, args: argparse.Namespace, state: dict[str,
                 line = handle.readline()
                 if not line:
                     break
+                # A line the engine is still writing stays for the next pass:
+                # consuming half of it now would make the rest unreadable.
+                if not line.endswith("\n") and not final:
+                    break
                 state["offset"] = handle.tell()
+                _provider_marks(line, int(state["offset"]), state)
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(event, dict):
                     continue
+                payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                state["session_id"] = str(event.get("sessionId") or state.get("session_id") or "")
+                state["session_id"] = str(payload.get("sessionId") or state["session_id"] or "")
+                if event.get("type") == "result":
+                    state["response"] = str(event.get("response") or "")
+                elif event.get("type") == "turn.completed":
+                    state["response"] = str(payload.get("response") or state.get("response") or "")
                 status = _zcode_event_status(event)
                 if status:
                     stage, message = status
@@ -1532,7 +1693,7 @@ def _run_zcode(
         ]
         if session_to_resume:
             argv.extend(["--resume", str(session_to_resume)])
-        state: dict[str, Any] = {"offset": 0}
+        state: dict[str, Any] = {"offset": 0, "session_id": "", "response": "", "marks": []}
         try:
             with events_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
                 os.chmod(events_path, 0o600)
@@ -1556,7 +1717,7 @@ def _run_zcode(
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         _stop_process(process)
-                        failure = _provider_failure(events_path)
+                        failure = _provider_failure(events_path, state)
                         if failure:
                             raise failure
                         raise WorkerError("ZCODE_TIMEOUT", "ZCode Worker 超时，任务已标记失败。")
@@ -1564,21 +1725,26 @@ def _run_zcode(
                         returncode = process.wait(timeout=min(2.0, remaining))
                         break
                     except subprocess.TimeoutExpired:
-                        failure = _provider_failure(events_path)
+                        failure = _provider_failure(events_path, state)
                         if failure:
                             _stop_process(process)
                             raise failure
                 _consume_zcode_events(events_path, args, state, final=True)
         except FileNotFoundError:
             raise WorkerError("ZCODE_NOT_FOUND", "找不到 ZCode CLI。请检查 worker.zcode_bin。")
-        session_id, final_text = _zcode_session_and_result(events_path)
+        session_id = str(state.get("session_id") or "")
+        final_text = str(state.get("response") or "")
+        if not final_text:
+            # Nothing was collected from the stream; read it once in full before
+            # calling the run empty.
+            session_id, final_text = _zcode_session_and_result(events_path)
         session_id = session_id or (str(session_to_resume) if session_to_resume else "")
         # A reviewer's session is never the one follow-up questions resume.
         if session_id and not review:
             store.set_codex_session(args.db, args.task_id, args.operation_id, session_id)
-        stderr_text = _read_tail(stderr_path)
-        stdout_tail = _read_tail(events_path)
         if returncode != 0:
+            stderr_text = _read_tail(stderr_path)
+            stdout_tail = _read_tail(events_path)
             code, message = _classify_zcode_error(stderr_text, stdout_tail, returncode)
             _atomic_json(workdir / "zcode-error.json", {
                 "returncode": returncode,
@@ -1692,9 +1858,9 @@ def _run_codex(
         session_id = _session_from_events(events_path) or (str(session_to_resume) if session_to_resume else None)
         if session_id:
             store.set_codex_session(args.db, args.task_id, args.operation_id, session_id)
-        stderr_text = _read_tail(stderr_path)
-        stdout_tail = _read_tail(events_path)
         if returncode != 0:
+            stderr_text = _read_tail(stderr_path)
+            stdout_tail = _read_tail(events_path)
             code, message = _classify_codex_error(stderr_text, stdout_tail, returncode)
             _atomic_json(
                 workdir / "codex-error.json",
@@ -1966,7 +2132,18 @@ def _finish(args: argparse.Namespace, code: int) -> int:
     return code
 
 
+# A stream event repeats its stage and message many times; each repeat used to
+# cost a new connection, a history read and a write.
+_PROGRESS_REPEAT_SECONDS = 15.0
+_LAST_PROGRESS: dict[str, Any] = {"stage": "", "message": "", "at": 0.0}
+
+
 def _progress(args: argparse.Namespace, stage: str, message: str) -> None:
+    now = time.monotonic()
+    last = _LAST_PROGRESS
+    if last["stage"] == stage and last["message"] == message and now - float(last["at"]) < _PROGRESS_REPEAT_SECONDS:
+        return
+    last["stage"], last["message"], last["at"] = stage, message, now
     try:
         store.update_progress(args.db, args.task_id, args.operation_id, stage, message)
     except Exception:

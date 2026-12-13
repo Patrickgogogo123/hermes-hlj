@@ -195,19 +195,41 @@ def _float_or(value: Any, default: float) -> float:
         return default
 
 
+_ENV_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
+def _env_values() -> dict[str, str]:
+    """Every key of the Hermes .env, parsed once per (mtime, size)."""
+    path = _hermes_home() / ".env"
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    key = str(path)
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _ENV_CACHE.get(key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for line in lines:
+        name, separator, raw = line.partition("=")
+        if separator:
+            values.setdefault(name.strip(), raw.strip().strip('"').strip("'"))
+    if len(_ENV_CACHE) > 4:
+        _ENV_CACHE.clear()
+    _ENV_CACHE[key] = (stamp, values)
+    return values
+
+
 def _configured_webhook(name: str) -> str:
     value = str(os.environ.get(name) or "").strip()
     if value:
         return value
-    try:
-        lines = (_hermes_home() / ".env").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return ""
-    for line in lines:
-        key, separator, raw = line.partition("=")
-        if separator and key.strip() == name:
-            return raw.strip().strip('"').strip("'")
-    return ""
+    return _env_values().get(name, "")
 
 
 def _worker_config(ctx) -> dict[str, Any]:

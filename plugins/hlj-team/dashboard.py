@@ -35,6 +35,34 @@ def _alive(pid: int | None) -> bool:
     return True
 
 
+_ARTIFACT_CACHE: dict[str, tuple[tuple[int, int], object]] = {}
+
+
+def _artifact(path: Path) -> object | None:
+    """A task artifact, parsed once per (mtime, size).
+
+    The page polls every two seconds and lists up to a hundred tasks, which
+    meant re-reading and re-parsing three JSON files per task per poll.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _ARTIFACT_CACHE.get(key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        value: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        value = None
+    if len(_ARTIFACT_CACHE) >= 512:
+        _ARTIFACT_CACHE.clear()
+    _ARTIFACT_CACHE[key] = (stamp, value)
+    return value
+
+
 def _task(row: sqlite3.Row) -> dict:
     value = dict(row)
     try:
@@ -49,10 +77,7 @@ def _task(row: sqlite3.Row) -> dict:
     value["worker_stale"] = value.get("status") == "running" and not value["worker_alive"]
     workdir = HOME / "hlj-team" / "work" / str(value.get("id") or "")
     for name, key in (("verification-attempts.json", "verification"), ("validation-error.json", "validation_error"), ("final-result.json", "final_result")):
-        try:
-            value[key] = json.loads((workdir / name).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            value[key] = None
+        value[key] = _artifact(workdir / name)
     return value
 
 
