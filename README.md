@@ -198,6 +198,36 @@ Worker 的结论在发给任何群之前依次过三道关，都在 worker 里�
 
 Worker 结束时会在输出末尾打一行任务回执。Router 认出这是完成通知后，直接把任务库里已校验的摘要原样回复，不再让 Router 的模型重新组织语言。
 
+## 复核置信度低时：MCode 独立重分析
+
+复核员的裁决里带一个 `confidence`（0 到 1）。低于阈值时，Worker 在发布前把这次任务交给 MiniMax MCode
+做一次**独立重分析**：新开一个无头会话（`mcode exec`），只给原始请求、日志和代码证据，不给上一轮结论。
+MCode 的结果要过同样的运行时规则和标识符核对，才会顶替原结果。
+
+任何一步不成立都保留原结果，不会因为第二意见把任务卡住：
+
+| 情况 | 行为 |
+|---|---|
+| MCode 结果通过校验 | 采用 MCode 的结果，`final-result.json` 里 `supervisor.escalation.status` 记为 `replaced` |
+| MCode 输出不合协议或没过校验 | 保留原结果，记为 `rejected_output` |
+| MCode 找不到、超时、退出码非 0，或任务状态不是 `succeeded` | 保留原结果，记为 `failed`，原因写失败代码 |
+| 复核被关掉，或裁决里没有 `confidence` | 不介入 |
+
+配置都在 `$HERMES_HOME/.env`：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HLJ_ESCALATION_CONFIDENCE_THRESHOLD` | `0.7` | 低于它才介入；`0` 关闭 |
+| `HLJ_MCODE_ESCALATION` | `auto` | `auto` 只在找得到 MCode CLI 时介入；`on` 找不到也尝试；`off` 关闭 |
+| `HLJ_MCODE_BIN` | 空 | MCode CLI 路径，留空用 PATH 里的 `mcode` |
+| `HLJ_MCODE_DATA_DIR` | 空 | MCode 数据目录（登录态），留空用 `~/.minimax` |
+| `HLJ_MCODE_PERMISSION` | `smart` | 传给 `mcode exec --permission`：`smart` / `full` / `off` |
+| `HLJ_MCODE_TIMEOUT` | `1800` | 单次重分析超时（秒） |
+
+前提是跑 Hermes 的那台机器上装了 MCode CLI 并登录过（`mcode login`）。MCode 用自己的数据目录保存登录态，
+所以它不像 ZCode/Codex 那样跑在隔离的 HOME 里，只继承 PATH、语言和代理设置；它的工作目录仍然是任务沙箱，
+提示词要求只读、不写代码仓库。`./doctor.sh` 不检查 MCode，没装时 `auto` 模式只是不介入。
+
 ## Router 会反问
 
 这个机器人面向顾问，所以 Router 只问他们手上有的信息。排障类请求如果还没有可用的线索，`team_dispatch` 不建任务，而是返回一句要问的话：

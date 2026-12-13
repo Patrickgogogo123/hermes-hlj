@@ -16,6 +16,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# Bumped when the schema below changes; stored in the database itself so a
+# process that opens an already-initialized file skips the DDL entirely.
+_SCHEMA_VERSION = 1
+
+
 def _connect(db_path: str | Path) -> sqlite3.Connection:
     path = Path(db_path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -25,8 +30,16 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
         pass
     conn = sqlite3.connect(str(path), timeout=15, isolation_level="IMMEDIATE")
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=15000")
+    # Every task writes progress many times; running the schema and the WAL
+    # switch on each of those connections is pure overhead once the file exists.
+    if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+        _initialize(conn, path)
+    return conn
+
+
+def _initialize(conn: sqlite3.Connection, path: Path) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS tasks (
@@ -62,7 +75,7 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
     )
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
     if "result_summary" not in columns:
-        conn.execute("ALTER TABLE tasks ADD COLUMN result_summary TEXT")
+        _add_column(conn, "result_summary", "TEXT")
     for name, definition in (
         ("progress_stage", "TEXT"),
         ("progress_message", "TEXT"),
@@ -73,12 +86,23 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
         ("worker_restart_count", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in columns:
-            conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+            _add_column(conn, name, definition)
+    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+    conn.commit()
     try:
         os.chmod(path, 0o600)
     except OSError:
         pass
-    return conn
+
+
+def _add_column(conn: sqlite3.Connection, name: str, definition: str) -> None:
+    # Two processes may migrate the same file at once; the loser sees the
+    # column it was about to add and can stop there.
+    try:
+        conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
 
 
 @contextmanager

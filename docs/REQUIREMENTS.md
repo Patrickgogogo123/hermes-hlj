@@ -76,6 +76,18 @@ Debian / Ubuntu：`sudo apt-get install -y git curl`。
 一个都没找到时，安装结束时打印 `[engine] none: neither ZCode nor Codex was detected`，
 `./doctor.sh` 报 `FAIL worker engine`。
 
+## MCode CLI（可选）
+
+复核置信度低于阈值时，Worker 会调用 MCode 做一次独立重分析（见 README 的对应一节）。不装也能跑：
+默认的 `HLJ_MCODE_ESCALATION=auto` 只在找得到 `mcode` 时才介入。
+
+- 在这台机器上装好 MiniMax Code CLI，并执行一次 `mcode login`。登录态保存在 MCode 自己的数据目录
+  （默认 `~/.minimax`，可用 `HLJ_MCODE_DATA_DIR` 指向别处）。
+- `mcode` 不在 PATH 里时，用 `HLJ_MCODE_BIN` 指向可执行文件。
+- MCode 要读自己的登录态，所以它不继承 Worker 的隔离 HOME，只继承 PATH、语言和代理设置；
+  工作目录仍然是任务沙箱。
+- `./doctor.sh` 不检查 MCode。
+
 ## 磁盘
 
 本机实测：`~/.hermes` 下 `hermes-agent` 1.0GB、`tools` 0.9GB、`installs` 0.4GB、`cache` 0.3GB。
