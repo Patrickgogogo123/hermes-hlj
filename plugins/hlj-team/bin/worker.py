@@ -25,6 +25,7 @@ if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
 import clues
+import gitlab_mr
 import store
 
 
@@ -1430,11 +1431,12 @@ def _compact_deep_report(task: dict[str, Any], result: str) -> str:
     return "\n".join(lines)
 
 
-def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: str, workdir: Path, notice: str = "") -> None:
+def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: str, workdir: Path, notice: str = "", extra: str = "") -> None:
     """Publish a concise result to研发群; the full report remains private.
 
     ``notice`` is the reviewer's doubts when a result is published unverified. It
-    goes above the compacted report; the full text already carries it.
+    goes above the compacted report; the full text already carries it. ``extra``
+    is anything that must survive the compaction, such as a merge request link.
     """
     target = str(args.deep_report_target or "").strip()
     source_chat = str(task.get("chat_id") or "").strip()
@@ -1446,7 +1448,8 @@ def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: st
     labels = {"consultation": "使用咨询", "debug": "Bug 排障", "requirement": "需求分析"}
     full_report_path.write_text(
         f"## HLJ {labels.get(task_type, '后台任务')}完整报告\n\n任务：{args.task_id}\n\n原始提问：{task.get('request', {}).get('question') or '未单独填写'}\n"
-        f"\n任务参数：{json.dumps(task.get('request', {}), ensure_ascii=False)}\n\n{result}\n",
+        f"\n任务参数：{json.dumps(task.get('request', {}), ensure_ascii=False)}\n\n{result}\n"
+        + (f"\n{extra}\n" if extra else ""),
         encoding="utf-8",
     )
     try:
@@ -1457,6 +1460,8 @@ def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: st
     report_text = _compact_deep_report(task, body)
     if notice:
         report_text = notice + "\n\n" + report_text
+    if extra:
+        report_text = report_text + "\n\n" + extra
     report_path.write_text(report_text + "\n", encoding="utf-8")
     try:
         os.chmod(report_path, 0o600)
@@ -2150,6 +2155,149 @@ def _progress(args: argparse.Namespace, stage: str, message: str) -> None:
         pass
 
 
+GITLAB_ENV_NAMES = (
+    gitlab_mr.URL_ENV,
+    gitlab_mr.TOKEN_ENV,
+    gitlab_mr.PROJECT_ENV,
+    gitlab_mr.TARGET_BRANCH_ENV,
+    gitlab_mr.REVIEWERS_ENV,
+    gitlab_mr.BRANCH_PREFIX_ENV,
+    gitlab_mr.TIMEOUT_ENV,
+    gitlab_mr.MODE_ENV,
+)
+# A skipped merge request is only worth telling the engineers about when the
+# reason is about this task. "GitLab is not configured on this machine" is not.
+_MERGE_REQUEST_SILENT_CODES = {"GITLAB_NOT_CONFIGURED", "GITLAB_MR_OFF", "NOT_A_BUGFIX"}
+
+
+def _gitlab_settings(args: argparse.Namespace) -> dict[str, Any]:
+    values = {name: _dotenv_value(args.hermes_home, name) for name in GITLAB_ENV_NAMES}
+    return gitlab_mr.settings(values)
+
+
+def _patch_prompt(task: dict[str, Any], config: dict[str, Any]) -> str:
+    """Ask the same session for a patch a human can review on GitLab."""
+    request = task.get("request", {})
+    summary = {
+        "service": request.get("service"),
+        "environment": request.get("environment"),
+        "question": request.get("question") or None,
+    }
+    return (
+        "你是 HLJ 的后台 Worker。上一轮已经给出根因和修复建议，现在把它写成一个可人工审核的补丁。"
+        "不要修改任何本地文件，不要提交、推送或部署；只输出一个 JSON 对象。\n"
+        f"第一行写 {gitlab_mr.PATCH_MARKER}，最后一行写 {gitlab_mr.PATCH_END}，中间只放 JSON，不要其它文字。\n"
+        "JSON 结构：\n"
+        '{"commit_message": "一句话说明改了什么", "mr_title": "合并请求标题", "mr_description": "改动说明和验证方式",'
+        ' "files": [{"path": "仓库内相对路径", "action": "update", "edits": [{"old": "目标分支上逐字存在的片段", "new": "替换后的片段"}]},'
+        ' {"path": "新文件的相对路径", "action": "create", "content": "完整文件内容"}]}\n'
+        "规则：\n"
+        "- 只允许 update（给出逐字的 old 和 new）和 create（给出完整内容）；不允许删除或重命名文件。\n"
+        "- 不允许改动 .env、密钥、证书、.git 目录，以及任何与本次 bug 无关的文件。\n"
+        f"- 改动会以 GitLab 目标分支 {config['target_branch']} 上现在的内容为准逐字比对：对不上的替换不会提交，也不会开合并请求。\n"
+        "- old 必须在目标分支上恰好出现一次；必要时多带几行上下文，保证唯一。\n"
+        "- 改动最小化：只修这个 bug，不做无关重构、格式化或依赖升级。\n"
+        "- 没有把握、证据不足或改动有风险时，输出 {\"skip\": true, \"reason\": \"原因\"}，不要硬写补丁。\n"
+        f"\n任务请求：{json.dumps(summary, ensure_ascii=False)}"
+    )
+
+
+def _merge_request_stage(
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace,
+    worker_home: Path, codex_home: Path, repository_root: Path,
+    session_id: str, route: dict[str, Any], report: str, verdict: dict[str, Any],
+) -> dict[str, Any]:
+    """A reviewed bugfix becomes a branch, one commit and a merge request for a human.
+
+    Nothing here can fail the task: the analysis is already validated, so every
+    problem with the merge request is recorded and reported instead of raised.
+    """
+    request = task.get("request", {})
+    if str(request.get("task_type") or "") != "debug":
+        return {"status": "skipped", "code": "NOT_A_BUGFIX", "detail": "只有 bugfix 任务才开合并请求。"}
+    if str(verdict.get("status") or "") not in {"passed", "disabled"}:
+        return {"status": "skipped", "code": "REVIEW_NOT_PASSED", "detail": "结论没有通过独立复核，不开合并请求。"}
+    config = _gitlab_settings(args)
+    if not config.get("enabled"):
+        return {"status": "skipped", "code": str(config.get("code") or ""), "detail": str(config.get("detail") or "")}
+    _progress(args, "patching", "正在生成修复补丁（只提交到独立分支，不碰主干）")
+    try:
+        raw, _patch_session = _run_codex(
+            task, workdir, args, worker_home, codex_home, repository_root,
+            prompt_override=_patch_prompt(task, config), resume_session=session_id, route=route,
+        )
+    except WorkerError as exc:
+        return {"status": "failed", "stage": "patch", "code": exc.code, "detail": "生成补丁的模型调用失败。"}
+    except Exception:
+        return {"status": "failed", "stage": "patch", "code": "PATCH_ENGINE_ERROR", "detail": "生成补丁时出现未预期错误。"}
+    try:
+        patch = gitlab_mr.parse_patch(raw)
+    except gitlab_mr.PatchError as exc:
+        return {"status": "failed", "stage": "patch", "code": exc.code, "detail": exc.detail}
+    for field in ("commit_message", "mr_title", "mr_description"):
+        if isinstance(patch.get(field), str):
+            patch[field] = mask_text(patch[field])
+    files = patch.get("files") if isinstance(patch.get("files"), list) else []
+    # Only the shape of the patch is kept: the code itself goes to GitLab, not to
+    # the task sandbox, and a patch is not something to mask after the fact.
+    _atomic_json(
+        workdir / "patch-summary.json",
+        {
+            "task_id": args.task_id,
+            "files": [
+                {
+                    "path": str(item.get("path") or ""),
+                    "action": str(item.get("action") or "update"),
+                    "edits": len(item.get("edits")) if isinstance(item.get("edits"), list) else 0,
+                }
+                for item in files if isinstance(item, dict)
+            ],
+            "declined_by_model": bool(patch.get("skip")),
+            "commit_message": patch.get("commit_message", ""),
+            "mr_title": patch.get("mr_title", ""),
+        },
+    )
+    _progress(args, "merge_request", "正在 GitLab 上建分支、提交并开合并请求")
+    try:
+        result = gitlab_mr.open_merge_request(
+            config, args.task_id, patch,
+            context={
+                "task_id": args.task_id,
+                "question": str(request.get("question") or ""),
+                "report": mask_text(report)[:3000],
+            },
+        )
+    except Exception as exc:
+        # No exception text: a transport error can carry a URL with credentials.
+        result = {"status": "failed", "stage": "merge_request", "code": "GITLAB_ERROR", "detail": f"GitLab 调用出现 {type(exc).__name__}。"}
+    _atomic_json(workdir / "merge-request.json", result)
+    return result
+
+
+def _merge_request_note(result: dict[str, Any]) -> str:
+    """What the engineers are told about the merge request, or nothing."""
+    status = str(result.get("status") or "")
+    if status in {"opened", "exists"}:
+        reviewers = "、".join(str(name) for name in result.get("reviewers") or []) or "未指定"
+        files = result.get("files") or []
+        return (
+            "### 合并请求（待人工审核）\n\n"
+            f"- 链接：{result.get('mr_url')}\n"
+            f"- 分支：{result.get('branch')} → {result.get('target_branch')}\n"
+            f"- 审核人：{reviewers}\n"
+            f"- 改动文件：{len(files)} 个"
+        )
+    if status == "failed":
+        return (
+            "### 合并请求没有开出\n\n"
+            f"- 阶段：{result.get('stage')}（{result.get('code')}）\n"
+            f"- 说明：{result.get('detail')}"
+        )
+    if status == "skipped" and str(result.get("code") or "") not in _MERGE_REQUEST_SILENT_CODES:
+        return f"### 本次没有开合并请求\n\n- 原因：{result.get('code')}：{result.get('detail')}"
+    return ""
+
+
 def main() -> int:
     args = _parse_args()
     db_path = Path(args.db).expanduser().resolve()
@@ -2207,9 +2355,13 @@ def main() -> int:
             summary, notice = _unverified_summary(task, verdict)
             result = notice + "\n\n" + result
             _progress(args, "review_failed", "复核仍有疑点：结果不作为结论发布，已附复核意见转研发确认")
+        merge_request = _merge_request_stage(
+            task, workdir, args, worker_home, codex_home, repository_root,
+            session_id, used_route, result, verdict,
+        )
         _progress(args, "reporting", "分析完成，正在发送反馈摘要和研发报告")
         _send_feedback_summary(args, task, summary, workdir)
-        _send_deep_report(args, task, result, workdir, notice=notice)
+        _send_deep_report(args, task, result, workdir, notice=notice, extra=_merge_request_note(merge_request))
         store.complete_task(db_path, args.task_id, args.operation_id, result, summary, session_id)
         print(summary)
         return _finish(args, 0)

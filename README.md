@@ -117,6 +117,7 @@ $HERMES_HOME/
 | `HLJ_HPLUS_COOKIE` / `HLJ_HPLUS_TOKEN` | 否 | H+ 客资实时查询 |
 | `HLJ_FEEDBACK_WEBHOOK_URL` / `HLJ_DEEP_WEBHOOK_URL` | 否 | 反馈群/研发群群机器人 |
 | `HLJ_WORKER_DASHBOARD_PORT` | 否 | 默认 `9120` |
+| `HLJ_GITLAB_URL` 等 | 否 | bugfix 自动开合并请求；见下文 |
 
 ## 日志查询密钥
 
@@ -227,6 +228,36 @@ MCode 的结果要过同样的运行时规则和标识符核对，才会顶替�
 前提是跑 Hermes 的那台机器上装了 MCode CLI 并登录过（`mcode login`）。MCode 用自己的数据目录保存登录态，
 所以它不像 ZCode/Codex 那样跑在隔离的 HOME 里，只继承 PATH、语言和代理设置；它的工作目录仍然是任务沙箱，
 提示词要求只读、不写代码仓库。`./doctor.sh` 不检查 MCode，没装时 `auto` 模式只是不介入。
+
+## bugfix 自动开 GitLab 合并请求：只提分支，等人审
+
+排障任务在结论通过独立复核之后，可以让 Worker 直接把修复做成一个合并请求，交给人审。这一步**不碰主干、不自动合并**：
+
+1. 同一个引擎会话再跑一轮，只输出一个补丁（JSON）：每个文件要么是逐字替换片段（`old` / `new`），要么是新建文件的完整内容。
+2. 补丁逐个文件与 GitLab 目标分支上**现在的内容**比对：`old` 必须恰好出现一次，对不上、出现多次、文件不存在或已存在，就不开合并请求。
+3. 建一个独立分支（默认 `hlj-fix/<任务号>-<随机后缀>`）→ 在该分支上提交一次 → 开合并请求 → 在合并请求上指定审核人。
+
+GitLab 是通过 REST API 访问的，不需要本地 clone，令牌只出现在请求头里。审核人必须是项目成员，写用户名时按用户名或姓名精确匹配，匹配不到就不开——把审核挂到错的人身上等于没人审。
+
+| 配置 | 说明 |
+|---|---|
+| `HLJ_GITLAB_URL` | 自建 GitLab 网址。留空则整个功能不启用 |
+| `HLJ_GITLAB_TOKEN` | 访问令牌（api 权限） |
+| `HLJ_GITLAB_PROJECT` | `group/project` 或数字项目 ID |
+| `HLJ_GITLAB_REVIEWERS` | 审核人，用户名或数字 ID，逗号分隔；留空不开 |
+| `HLJ_GITLAB_TARGET_BRANCH` | 目标分支，默认 `main` |
+| `HLJ_GITLAB_BRANCH_PREFIX` | 分支前缀，默认 `hlj-fix/` |
+| `HLJ_GITLAB_MR` | `auto`（默认）或 `off` |
+
+边界：
+
+- 只有 **bugfix 任务**、且结论**通过独立复核**才会走这一步；使用咨询、需求分析、被复核打回的结果都不会开。
+- 不允许删除或重命名文件，不允许改 `.env`、密钥、证书和 `.git`。
+- 模型自己没把握时会输出「跳过」，这时不开合并请求，研发群会看到原因。
+- 这一步失败**不会让任务失败**：分析结论照常发布，研发群报告里会写明卡在哪一步、错误码是什么。
+- 补丁内容只进 GitLab；任务沙箱里只留一份 `patch-summary.json`（路径和改动处数），`merge-request.json` 记录分支、链接和审核人。
+
+常见的错误码：`GITLAB_NOT_CONFIGURED`（没配网址/令牌/项目）、`GITLAB_REVIEWERS_MISSING`、`GITLAB_REVIEWER_NOT_FOUND`、`GITLAB_UNAUTHORIZED`、`PATCH_EDIT_NOT_FOUND`（补丁与目标分支对不上）、`PATCH_DECLINED`（模型主动放弃）、`REVIEW_NOT_PASSED`。
 
 ## Router 会反问
 
