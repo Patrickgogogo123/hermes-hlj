@@ -757,6 +757,153 @@ _IDENTIFIERS = (
 _EVIDENCE_FILES = ("request.json", "sls-query-result.json", "hplus-query-result.json", "hplus-query-error.json")
 _EVIDENCE_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".txt", ".py"}
 
+# The AgentScope response shape belongs to that API, not to us: only a list
+# under a known key or an explicit counter is trusted as "how many logs came
+# back". Anything else is unknown, and unknown is never read as empty.
+_SLS_LIST_KEYS = ("logs", "items", "records", "rows", "entries", "hits", "list", "results")
+_SLS_COUNT_KEYS = ("total", "totalCount", "count", "totalHits")
+_SLS_NESTED_KEYS = ("data", "result", "payload", "body")
+
+
+def _sls_entry_count(payload: Any, depth: int = 0) -> int | None:
+    """How many log entries an SLS response carries, or None when the shape is unknown."""
+    if not isinstance(payload, dict) or depth > 2:
+        return None
+    for key in _SLS_LIST_KEYS:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return len(value)
+    for key in _SLS_COUNT_KEYS:
+        value = payload.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    for key in _SLS_NESTED_KEYS:
+        nested = payload.get(key)
+        if isinstance(nested, list):
+            return len(nested)
+        if isinstance(nested, dict):
+            found = _sls_entry_count(nested, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _evidence_assessment(task: dict[str, Any], workdir: Path, repository_root: Path) -> dict[str, Any]:
+    """What the Worker actually has to reason from, checked before any model runs.
+
+    The model is the last step, not the first. With nothing to reason from it
+    does not answer less, it answers with more confidence, which is exactly the
+    failure this gate exists to stop.
+    """
+    request = task.get("request") or {}
+    task_type = str(request.get("task_type") or "debug")
+
+    sls: dict[str, Any]
+    result_path = workdir / "sls-query-result.json"
+    if result_path.is_file():
+        try:
+            payload = json.loads(result_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            payload = None
+        entries = _sls_entry_count(payload) if isinstance(payload, dict) and payload.get("ok") else None
+        if entries is None:
+            sls = {"status": "unknown", "entries": None, "detail": "SLS 返回内容无法判断日志条数"}
+        elif entries > 0:
+            sls = {"status": "ok", "entries": entries, "detail": f"SLS 返回 {entries} 条日志"}
+        else:
+            sls = {"status": "empty", "entries": 0, "detail": "按当前条件没有查到任何日志"}
+    elif (workdir / "sls-query-error.json").is_file():
+        sls = {"status": "failed", "entries": None, "detail": "SLS 查询失败"}
+    elif task_type != "debug":
+        # A usage or requirement question is answered from code, not from logs:
+        # telling it that no logs were queried would be noise, not a gap.
+        sls = {"status": "skipped", "entries": None, "detail": "该任务类型不查日志"}
+    else:
+        locator = str(request.get("trace_id") or "").strip() or str(request.get("keyword") or "").strip()
+        sls = {
+            "status": "skipped",
+            "entries": None,
+            "detail": "没有订单号、traceId 或关键词，未查询日志" if not locator else "本次没有查询日志",
+        }
+
+    hplus = {"status": "skipped", "detail": "本次不需要客资"}
+    if (workdir / "hplus-query-result.json").is_file():
+        hplus = {"status": "ok", "detail": "H+ 客资已取得"}
+    elif (workdir / "hplus-query-error.json").is_file():
+        hplus = {"status": "failed", "detail": "H+ 客资未取得"}
+
+    code_root = Path(repository_root).expanduser()
+    code_ok = code_root.is_dir()
+    code = {
+        "status": "ok" if code_ok else "missing",
+        "detail": "代码快照可检索" if code_ok else "没有挂载代码快照，无法检索实现",
+    }
+
+    missing: list[str] = []
+    if task_type == "debug" and sls["status"] != "ok":
+        missing.append("日志：" + str(sls["detail"]))
+    if not code_ok:
+        missing.append("代码：" + str(code["detail"]))
+    if hplus["status"] == "failed":
+        missing.append("客资：" + str(hplus["detail"]))
+
+    if sls["status"] == "ok":
+        level = "sufficient"
+    elif code_ok or hplus["status"] == "ok":
+        level = "partial"
+    elif sls["status"] == "unknown":
+        level = "unknown"
+    else:
+        level = "missing"
+    return {
+        "task_type": task_type,
+        "level": level,
+        "sls": sls,
+        "hplus": hplus,
+        "code": code,
+        "missing": missing,
+    }
+
+
+def _evidence_gate(task: dict[str, Any], workdir: Path, repository_root: Path) -> dict[str, Any]:
+    """Refuse a run that has nothing to reason from; hand the rest its evidence limits.
+
+    Only a debug task with no logs, no customer data and no code is refused.
+    Anything less certain — an unreadable response shape, a missing code
+    snapshot — still runs, with the gap stated in the prompt.
+    """
+    assessment = _evidence_assessment(task, workdir, repository_root)
+    _atomic_json(workdir / "evidence-assessment.json", assessment)
+    task_type = str((task.get("request") or {}).get("task_type") or "debug")
+    if task_type == "debug" and assessment["level"] == "missing":
+        raise WorkerError(
+            "EVIDENCE_INSUFFICIENT",
+            "没有可用的日志、客资或代码证据，继续分析只会得到猜测。缺少：" + "；".join(assessment["missing"]),
+        )
+    return assessment
+
+
+def _evidence_boundary(assessment: dict[str, Any]) -> str:
+    """The evidence limits, in the words the analyst and the reviewer must respect.
+
+    Driven by the gaps, not by the level: a run with plenty of logs and no code
+    snapshot still has to be told that code evidence is missing, or it invents
+    file paths that nothing can check afterwards.
+    """
+    if not assessment:
+        return ""
+    gaps = assessment.get("missing") or []
+    if not gaps:
+        return ""
+    lines = ["\n\n## 本次任务的证据边界（后台已核对，不得臆测）"]
+    for item in gaps:
+        lines.append(f"- {item}")
+    lines.append(
+        "结论只能建立在实际拿到的证据上。缺失的部分必须明确写成「证据缺失」，"
+        "不得用推测冒充事实，也不得编造订单号、traceId、用户编号或代码位置。"
+    )
+    return "\n".join(lines)
+
 
 _TEXT_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
 
@@ -876,6 +1023,7 @@ def _review_prompt(task: dict[str, Any], workdir: Path, summary: str, report: st
         f"## 材料（已脱敏）\n{_review_material(workdir)}\n\n"
         f"## 待复核的反馈群摘要\n{summary}\n\n"
         f"## 待复核的研发群报告\n{report}"
+        + _evidence_boundary(task.get("evidence") or {})
     )
 
 
@@ -1224,6 +1372,7 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
         + "不要恢复、猜测或输出任何脱敏前的凭据、个人信息或秘密。"
         "不要修改任何文件，不要尝试修复、部署、写入 SLS 或执行其他外部操作。"
         + output_contract
+        + _evidence_boundary(task.get("evidence") or {})
         + f"\n\n任务请求：{json.dumps(request_summary, ensure_ascii=False)}"
         + (f"\n\n同一会话的后续问题：{followup}" if followup else "")
     )
@@ -2186,6 +2335,8 @@ def main() -> int:
             _progress(args, "sls_ready", "SLS 日志已取得，准备交给 Codex")
         else:
             _progress(args, "context_ready", "任务上下文已准备，跳过 SLS 查询")
+        task["evidence"] = _evidence_gate(task, workdir, repository_root)
+        _progress(args, "evidence_checked", "已核对本次任务的证据范围")
         routes = _available_routes(args)
         _progress(
             args,
@@ -2218,12 +2369,14 @@ def main() -> int:
             store.set_codex_session(db_path, args.task_id, args.operation_id, exc.session_id)
         store.fail_task(db_path, args.task_id, args.operation_id, exc.code, str(exc))
         _send_feedback_summary(args, task, _failure_feedback(task.get("request", {}).get("task_type", "debug"), exc.code), workdir)
-        _send_deep_report(
-            args,
-            task,
-            f"排障任务未完成。失败代码：{exc.code}\n\n失败原因：{exc}",
-            workdir,
-        )
+        if exc.code != "EVIDENCE_INSUFFICIENT":
+            # Nothing for the engineers to do here: the asker is told what to supply instead.
+            _send_deep_report(
+                args,
+                task,
+                f"排障任务未完成。失败代码：{exc.code}\n\n失败原因：{exc}",
+                workdir,
+            )
         print(_failure_feedback(task.get("request", {}).get("task_type", "debug"), exc.code))
         return _finish(args, 1)
     except subprocess.TimeoutExpired:

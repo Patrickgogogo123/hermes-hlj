@@ -113,6 +113,11 @@ def parse_receipt(text: str) -> tuple[str, str, str] | None:
 
 def failure_feedback(task_type: str, code: str) -> str:
     """What the person who asked is told when a task fails."""
+    if code == "EVIDENCE_INSUFFICIENT":
+        return (
+            "这次没有查到可用的日志或代码证据，给不出可靠结论，就不猜了。"
+            "请补充订单号（F 开头的履约单号最好），或客户的手机号 / 姓名 / 微信号，以及大概发生时间，我再查一次。"
+        )
     if task_type == "consultation":
         return f"这次咨询查询没有完成，已经同步研发跟进（错误码：{code}）。"
     if task_type == "requirement":

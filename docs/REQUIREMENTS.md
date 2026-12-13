@@ -202,6 +202,7 @@ python3 plugins/hlj-team/skills/sls-log-query/scripts/agent_scope_sls_key.py imp
 | 启动日志里 `No env user allowlists configured` | `.env` 里没有 `WECOM_DM_POLICY`、`GATEWAY_ALLOW_ALL_USERS` 这几行，机器人会拒绝陌生发送者 | 重跑 `./install.sh`，它会把缺的变量补进 `.env` |
 | 安装 Hermes 时连不上、超时 | 网络，尤其是 GitHub | 见[网络](#网络) |
 | `cannot listen on http://127.0.0.1:9120` | 任务面板的端口被占用 | 换一个 `HLJ_WORKER_DASHBOARD_PORT` |
+| 任务失败码 `EVIDENCE_INSUFFICIENT` | 这次没查到日志、客资和代码中的任何一样 | 让顾问补充订单号或客户联系方式和发生时间后重新派单；见 README 的「证据质量门」 |
 
 ## 这份清单验证到什么程度
 
