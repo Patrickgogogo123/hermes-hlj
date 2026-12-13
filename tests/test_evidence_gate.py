@@ -107,6 +107,12 @@ class EvidenceGateTest(unittest.TestCase):
         assessment = self.worker._evidence_gate(self._task("consultation"), self.work, self.code)
         self.assertEqual(assessment["level"], "missing")
 
+    def test_a_consultation_task_is_not_told_it_lacks_logs(self) -> None:
+        # It never queries logs, so "no logs" is not a gap in its evidence.
+        assessment = self.worker._evidence_assessment(self._task("consultation"), self.work, self.code)
+        self.assertEqual(assessment["missing"], ["代码：没有挂载代码快照，无法检索实现"])
+        self.assertEqual(assessment["sls"]["detail"], "该任务类型不查日志")
+
     def test_the_assessment_is_written_to_the_work_directory(self) -> None:
         self._write("sls-query-result.json", {"ok": True, "logs": [{"line": "a"}]})
         self.worker._evidence_gate(self._task(), self.work, self.code)

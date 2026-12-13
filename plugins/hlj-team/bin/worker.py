@@ -814,6 +814,10 @@ def _evidence_assessment(task: dict[str, Any], workdir: Path, repository_root: P
             sls = {"status": "empty", "entries": 0, "detail": "按当前条件没有查到任何日志"}
     elif (workdir / "sls-query-error.json").is_file():
         sls = {"status": "failed", "entries": None, "detail": "SLS 查询失败"}
+    elif task_type != "debug":
+        # A usage or requirement question is answered from code, not from logs:
+        # telling it that no logs were queried would be noise, not a gap.
+        sls = {"status": "skipped", "entries": None, "detail": "该任务类型不查日志"}
     else:
         locator = str(request.get("trace_id") or "").strip() or str(request.get("keyword") or "").strip()
         sls = {
@@ -836,7 +840,7 @@ def _evidence_assessment(task: dict[str, Any], workdir: Path, repository_root: P
     }
 
     missing: list[str] = []
-    if sls["status"] != "ok":
+    if task_type == "debug" and sls["status"] != "ok":
         missing.append("日志：" + str(sls["detail"]))
     if not code_ok:
         missing.append("代码：" + str(code["detail"]))
