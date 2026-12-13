@@ -107,6 +107,7 @@ hermes-hlj 装进一个全新的 profile 后，Hermes 首次运行还要在里�
 | `openws.work.weixin.qq.com`、`work.weixin.qq.com`、`ilinkai.weixin.qq.com`、`wwcdn.weixin.qq.com` | 企业微信机器人的长连接和接口 | 一直 |
 | `https://api.deepseek.com` | 备用线路 | 配了 `DEEPSEEK_API_KEY` 时 |
 | `https://admin.hunliji.com` | H+ 客资查询 | 配了 cookie 或 token 时 |
+| `HLJ_GITLAB_URL` | 自建 GitLab，建分支、提交、开合并请求 | 配了 GitLab 合并请求时 |
 
 GitHub 在有些网络下不走代理会连不上。2026-11-27 在一个这样的网络里实测：官方安装器的地址直连正常，
 `github.com` 直连超时。遇到这种情况，运行 `./install.sh` 前先给终端设好代理，
@@ -158,6 +159,15 @@ Router 用到的部门花名名单、完整回复白名单、反馈群、研发�
 真实的这两个文件不进仓库，仓库里只有同名的 `.example.yaml`。第一次 `./install.sh` 时缺的那个会从示例复制一份。
 这时机器人能启动，但消息不会发到真实的群和人。把原来的机器上的这两个文件拷过来，再跑一次 `./install.sh`。
 `./doctor.sh` 的 `roster and WeCom IDs` 一行会说明现在用的是真实值还是示例值。
+
+## GitLab 合并请求（可选）
+
+排障结论通过复核后，Worker 可以把修复做成合并请求交给人审（见 README 的对应一节）。不配也能跑：网址留空时这一步整个不启用。
+
+- 在 `.env` 里填 `HLJ_GITLAB_URL`、`HLJ_GITLAB_TOKEN`（api 权限）、`HLJ_GITLAB_PROJECT` 和 `HLJ_GITLAB_REVIEWERS`。
+- 审核人写项目成员的用户名或数字 ID；用户名会在项目成员里精确匹配，匹配不到就不开合并请求。
+- 令牌只需要 `api` 权限；它只在 Worker 进程内用作请求头，不写进任务库、报告或日志。
+- 机器要能出站访问这个 GitLab 网址。`./doctor.sh` 不检查这一项。
 
 ## 可选的准备
 
