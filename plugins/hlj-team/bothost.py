@@ -199,7 +199,9 @@ def answer(config: dict[str, Any], ask_id: str, choice: int | None = None, text:
     if row is None or row["status"] != "open":
         return {"ok": False, "error": "这个问题已经答过了，或者已被新的问题替代。"}
     if row["kind"] != "question":
-        return {"ok": False, "error": "这类确认不在这里处理。"}
+        # A push confirmation is answered by the flow that made it: it sends both drafts, or drops both.
+        import botflow  # imported here, because botflow starts its turns through this module
+        return botflow.answer_push(config, ask_id, choice, text)
     words = str(text or "").strip()
     picked = None
     if choice is not None:
