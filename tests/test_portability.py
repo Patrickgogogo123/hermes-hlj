@@ -91,18 +91,6 @@ class PortabilityTest(unittest.TestCase):
         self.assertIsNone(re.search(r"\bsk-[A-Za-z0-9]{16,}", text))
         self.assertIsNone(re.search(r"\b[0-9a-f]{64}\b", text))
 
-    def test_config_template_keeps_placeholders(self) -> None:
-        text = (ROOT / "config" / "config.yaml.tpl").read_text(encoding="utf-8")
-        for placeholder in (
-            "@HLJ_REPO_ROOT@",
-            "@HLJ_CODEX_BIN@",
-            "@HLJ_ZCODE_BIN@",
-            "@HLJ_ZCODE_NODE_BIN@",
-            "@HLJ_HERMES_BIN@",
-        ):
-            self.assertIn(placeholder, text)
-        self.assertNotIn("43." + "98." + "178." + "166", text)
-
     def test_dry_run_does_not_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
@@ -113,15 +101,28 @@ class PortabilityTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("[write]", result.stdout)
-            # Nothing at all. Probing a hermes binary used to make Hermes
-            # provision the target profile here (hundreds of MB), which is why
-            # this test took 95 seconds and raced its own cleanup on a Mac
-            # that has Hermes.
+            # Nothing at all, not even the home directory.
             self.assertFalse(home.exists(), sorted(p.name for p in home.iterdir()) if home.exists() else "")
+
+    def test_no_chat_framework_is_left_in_the_code(self) -> None:
+        # The old entry was a chat-framework plugin. Code must not grow a dependency on it again;
+        # documentation may still name it when it tells readers how to migrate.
+        token = "her" + "mes"
+        offenders = []
+        for path in files():
+            if path.suffix in {".py", ".sh", ".yaml", ".yml"} or path.name == ".env.example":
+                if token in path.read_text(encoding="utf-8", errors="ignore").lower():
+                    offenders.append(str(path.relative_to(ROOT)))
+        self.assertEqual(offenders, [])
+
+    def test_the_repository_holds_no_wecom_ids(self) -> None:
+        id_pattern = re.compile(r"\b[wr]o[A-Za-z0-9]{18,}\b")
+        for path in files():
+            self.assertIsNone(id_pattern.search(path.read_text(encoding="utf-8", errors="ignore")), f"WeCom ID in {path.relative_to(ROOT)}")
 
 
 class InstallerProbeTest(unittest.TestCase):
-    """Probing a hermes binary must stay cheap and must not outlive its timeout."""
+    """Probing an engine binary must stay cheap and must not outlive its timeout."""
 
     def test_timed_out_probe_kills_its_children(self) -> None:
         module = load("scripts/setup_home.py")
@@ -129,7 +130,7 @@ class InstallerProbeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             pid_file = root / "grandchild.pid"
-            stub = root / "hermes"
+            stub = root / "slow"
             # A launcher that starts a long-lived child of its own, then hangs.
             stub.write_text(
                 "#!/bin/sh\nsleep 60 &\necho $! > \"" + str(pid_file) + "\"\nsleep 60\n",
@@ -137,7 +138,7 @@ class InstallerProbeTest(unittest.TestCase):
             )
             stub.chmod(0o755)
             started = time.monotonic()
-            self.assertFalse(module.works(str(stub), ["plugins", "list"], None))
+            self.assertFalse(module.works(str(stub), ["--version"]))
             self.assertLess(time.monotonic() - started, 30)
             pid = int(pid_file.read_text(encoding="utf-8").strip())
             try:
@@ -150,28 +151,6 @@ class InstallerProbeTest(unittest.TestCase):
                     with suppress(ProcessLookupError):
                         os.kill(pid, signal.SIGKILL)
 
-    def test_only_an_install_probes_hermes_and_it_does_so_in_the_target(self) -> None:
-        module = load("scripts/setup_home.py")
-        calls = []
-        module.first_working = lambda candidates, args, home=None: calls.append((tuple(args), home)) or ""
-        env = {"HLJ_HERMES_BIN": "/nonexistent/hermes"}
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            target = root / "target"
-            stub = root / "hermes"
-            stub.write_text("", encoding="utf-8")
-            env = {"HLJ_HERMES_BIN": str(stub)}
-            # A dry run executes nothing for hermes: `plugins list` makes
-            # Hermes provision the profile it is given.
-            detected = module.detect(root, target, env, dry_run=True)
-            self.assertEqual(detected["HLJ_HERMES_BIN"], str(stub))
-            self.assertEqual({args for args, _ in calls}, {("--version",)})
-            # An install has to probe in the profile being installed: the pm
-            # launcher refuses a profile it has not provisioned, the venv
-            # binary works in any, so only the target tells them apart.
-            module.detect(root, target, env)
-            self.assertEqual(calls[-1], (("plugins", "list"), target))
-
     def test_engine_line_says_none_when_nothing_was_detected(self) -> None:
         module = load("scripts/setup_home.py")
         self.assertIn("[engine] none", module.engine_line("codex", ""))
@@ -180,45 +159,16 @@ class InstallerProbeTest(unittest.TestCase):
 
 
 class DoctorTest(unittest.TestCase):
-    def test_empty_config_values_do_not_read_the_next_line(self) -> None:
-        module = load("scripts/doctor.py")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "config.yaml"
-            path.write_text(
-                "        worker:\n"
-                "          codex_bin: \n"
-                "          # a comment between empty values\n"
-                "          zcode_bin: \n"
-                "          zcode_node_bin: \n"
-                "          zcode_data_dir: /x/zcode-data\n"
-                "          hermes_bin: \n"
-                "        response_policy: {}\n",
-                encoding="utf-8",
-            )
-            values = module.config_values(path)
-        self.assertEqual(values["codex_bin"], "")
-        self.assertEqual(values["zcode_bin"], "")
-        self.assertEqual(values["zcode_node_bin"], "")
-        self.assertEqual(values["hermes_bin"], "")
-        # Not a key doctor reads; it must not leak into a neighbouring value.
-        self.assertNotIn("zcode_data_dir", values)
-        self.assertNotIn("/x/zcode-data", values.values())
-        self.assertNotIn("repository_root", values)
-
     def test_query_key_check_follows_the_key_file(self) -> None:
         module = load("scripts/doctor.py")
-        helper_name = Path("plugins") / "hlj-team" / "skills" / "sls-log-query" / "scripts" / "agent_scope_sls_key.py"
         fake_key = "ab" * 32  # the right shape, not a real key
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp).resolve()
-            helper = fake_home / "plugins" / "hlj-team" / "skills" / "sls-log-query" / "scripts" / "agent_scope_sls_key.py"
-            helper.parent.mkdir(parents=True)
-            shutil.copyfile(ROOT / helper_name, helper)
             previous_home = os.environ.get("HOME")
             previous_key = os.environ.pop("AGENT_SCOPE_SLS_API_KEY", None)
             os.environ["HOME"] = str(fake_home)
             try:
-                status, detail = module.query_key_status(fake_home)
+                status, detail = module.query_key_status()
                 self.assertEqual(status, "FAIL")
                 self.assertIn("import", detail)
                 self.assertNotIn(fake_key, detail)
@@ -228,7 +178,7 @@ class DoctorTest(unittest.TestCase):
                 key_file = key_dir / "agent-scope-sls-key"
                 key_file.write_text(fake_key + "\n", encoding="ascii")
                 key_file.chmod(0o600)
-                status, detail = module.query_key_status(fake_home)
+                status, detail = module.query_key_status()
                 self.assertEqual(status, "PASS")
                 self.assertNotIn(fake_key, detail)
             finally:
@@ -239,19 +189,62 @@ class DoctorTest(unittest.TestCase):
                 if previous_key is not None:
                     os.environ["AGENT_SCOPE_SLS_API_KEY"] = previous_key
 
-    def test_roster_check_reads_the_install_manifest(self) -> None:
-        module = load("scripts/doctor.py")
+    @staticmethod
+    def _clean_env(home: Path) -> dict[str, str]:
+        # A stock PATH and a throwaway HOME, so nothing installed on this machine can answer for the home.
+        (home / "userhome").mkdir(parents=True, exist_ok=True)
+        return {"HOME": str(home / "userhome"), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}
+
+    def test_a_bare_home_fails_and_says_what_to_do(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp).resolve()
-            self.assertIsNone(module.placeholder_parts(home))  # nothing installed
-            (home / "hlj-team").mkdir()
-            manifest = home / "hlj-team" / "install-manifest.json"
-            manifest.write_text("{}", encoding="utf-8")
-            self.assertIsNone(module.placeholder_parts(home))  # install predates the check
-            manifest.write_text('{"placeholder_parts": ["response_policy"]}', encoding="utf-8")
-            self.assertEqual(module.placeholder_parts(home), ["response_policy"])
-            manifest.write_text('{"placeholder_parts": []}', encoding="utf-8")
-            self.assertEqual(module.placeholder_parts(home), [])
+            root = Path(tmp).resolve()
+            home = root / "home"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "doctor.py"), "--home", str(home)],
+                capture_output=True, text=True, timeout=120, env=self._clean_env(root),
+            )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("FAIL  .env", result.stdout)
+        self.assertIn("FAIL  install manifest", result.stdout)
+        self.assertIn("run ./install.sh", result.stdout)
+        self.assertIn("也没有可用的 Codex", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_an_installed_home_with_a_working_engine_has_no_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            (home / "hlj-team" / "repos").mkdir(parents=True)
+            (home / "hlj-team" / "codex-home").mkdir(parents=True)
+            stubs = root / "bin"
+            stubs.mkdir()
+            # Answers "--version" for both the Node and the ZCode CLI it starts.
+            for name in ("node", "zcode.cjs", "codex"):
+                (stubs / name).write_text('#!/bin/sh\necho "v26.0.0 CLI 0.18"\n', encoding="utf-8")
+                (stubs / name).chmod(0o755)
+            (home / "hlj-team" / "zcode-data").mkdir()
+            (home / "hlj-team" / "zcode-data" / "provider_config.json").write_text("{}", encoding="utf-8")
+            detected = {
+                "HLJ_REPO_ROOT": str(home / "hlj-team" / "repos"), "HLJ_CODEX_BIN": str(stubs / "codex"),
+                "HLJ_ZCODE_BIN": str(stubs / "zcode.cjs"), "HLJ_ZCODE_NODE_BIN": str(stubs / "node"),
+            }
+            (home / "hlj-team" / "install-manifest.json").write_text(json.dumps({"detected": detected}), encoding="utf-8")
+            (home / ".env").write_text("HLJ_DWS_HOST=h\nHLJ_DWS_PORT=9030\nHLJ_DWS_USER=u\nHLJ_DWS_PASSWORD=p\n", encoding="utf-8")
+            key_dir = root / "userhome" / ".config" / "hlj-ai-agents"
+            key_dir.mkdir(parents=True, mode=0o700)
+            key_dir.chmod(0o700)
+            key_file = key_dir / "agent-scope-sls-key"
+            key_file.write_text("ab" * 32 + "\n", encoding="ascii")
+            key_file.chmod(0o600)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "doctor.py"), "--home", str(home)],
+                capture_output=True, text=True, timeout=120, env=self._clean_env(root),
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"PASS\s+worker engine\s+zcode")
+        self.assertIn("PASS  warehouse lookup", result.stdout)
+        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("FAIL")], [], result.stdout)
+        self.assertNotIn("ab" * 32, result.stdout)
 
 
 class WorkerSlsKeyTest(unittest.TestCase):
@@ -333,7 +326,7 @@ class WorkerSlsKeyTest(unittest.TestCase):
     def test_only_provider_credentials_are_passed_to_the_engine(self) -> None:
         module = self._worker()
         self.assertEqual(
-            module._validated_auth_env(["GLM_API_KEY", "deepseek_api_key", "PATH", "HERMES_HOME", "HLJ_HPLUS_TOKEN", "GLM_API_KEY", "NOT_A_NAME "]),
+            module._validated_auth_env(["GLM_API_KEY", "deepseek_api_key", "PATH", "SOME_OTHER_KEY", "HLJ_HPLUS_TOKEN", "GLM_API_KEY", "NOT_A_NAME "]),
             ["GLM_API_KEY", "HLJ_HPLUS_TOKEN"],
         )
         self.assertEqual(module._validated_auth_env("GLM_API_KEY"), [])
@@ -523,83 +516,12 @@ class DbQueryGuardTest(unittest.TestCase):
             self.assertTrue((Path(tmp) / ".dws-usage.json").is_file())
 
 
-class PrivatePartsTest(unittest.TestCase):
-    """The roster and WeCom IDs are not in the repository; the installer splices them back in."""
-
-    @staticmethod
-    def _repo(root: Path) -> tuple[Path, Path, types.ModuleType]:
-        module = load("scripts/setup_home.py")
-        repo = root / "repo"
-        parts = repo / "config" / "private"
-        parts.mkdir(parents=True)
-        template = repo / "config" / "config.yaml.tpl"
-        template.write_text(
-            "plugins:\n  entries:\n    hlj-team:\n      settings:\n        response_policy:\n"
-            "          @HLJ_INCLUDE response_policy@\n"
-            "platforms:\n  wecom:\n    home_channel:\n"
-            "      @HLJ_INCLUDE home_channel@\n",
-            encoding="utf-8",
-        )
-        (parts / "response_policy.example.yaml").write_text("# example\nfull_answer_user_ids:\n  - wo-EXAMPLE\n", encoding="utf-8")
-        (parts / "home_channel.example.yaml").write_text("platform: wecom\nchat_id: wr-EXAMPLE\n", encoding="utf-8")
-        return repo, template, module
-
-    def test_parts_land_under_their_marker(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, template, module = self._repo(Path(tmp).resolve())
-            text, leftovers = module.render_template(template, repo, {})
-            self.assertEqual(leftovers, [])
-            self.assertIn("        response_policy:\n          # example\n          full_answer_user_ids:\n            - wo-EXAMPLE\n", text)
-            self.assertIn("    home_channel:\n      platform: wecom\n      chat_id: wr-EXAMPLE\n", text)
-
-    def test_a_fresh_clone_previews_from_the_examples_and_writes_nothing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, template, module = self._repo(Path(tmp).resolve())
-            names = module.include_names(template)
-            self.assertEqual(names, ["response_policy", "home_channel"])
-            # Rendering is a preview: it falls back to the examples and creates no file.
-            module.render_template(template, repo, {})
-            self.assertEqual(
-                sorted(p.name for p in (repo / "config" / "private").iterdir()),
-                ["home_channel.example.yaml", "response_policy.example.yaml"],
-            )
-            module.ensure_private_parts(repo, names)
-            self.assertEqual(module.placeholder_parts(repo, names), ["response_policy", "home_channel"])
-
-    def test_private_values_win_and_editing_them_changes_the_fingerprint(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, template, module = self._repo(Path(tmp).resolve())
-            names = module.include_names(template)
-            module.ensure_private_parts(repo, names)
-            before = module.config_fingerprint(repo, template, names)
-            (repo / "config" / "private" / "response_policy.yaml").write_text(
-                "full_answer_user_ids:\n  - wo-SOMEONE-ELSE\n", encoding="utf-8")
-            text, _ = module.render_template(template, repo, {})
-            self.assertIn("            - wo-SOMEONE-ELSE\n", text)
-            self.assertNotIn("wo-EXAMPLE", text.split("home_channel:")[0])
-            self.assertEqual(module.placeholder_parts(repo, names), ["home_channel"])
-            self.assertNotEqual(module.config_fingerprint(repo, template, names), before)
-
-    def test_the_repository_holds_no_wecom_ids(self) -> None:
-        module = load("scripts/setup_home.py")
-        for name in module.include_names(ROOT / "config" / "config.yaml.tpl"):
-            self.assertTrue((ROOT / "config" / "private" / f"{name}.example.yaml").is_file(), f"config/private/{name}.example.yaml is missing")
-        # config/private/<name>.yaml is gitignored and may sit in a checkout with
-        # the real values; everything else must be free of WeCom IDs.
-        id_pattern = re.compile(r"\b[wr]o[A-Za-z0-9]{18,}\b")
-        for path in files():
-            if path.parent == ROOT / "config" / "private" and path.name.endswith(".yaml"):
-                continue
-            self.assertIsNone(id_pattern.search(path.read_text(encoding="utf-8", errors="ignore")), f"WeCom ID in {path.relative_to(ROOT)}")
-
-
 class EnvSeedTest(unittest.TestCase):
-    """A .env written by the Hermes installer must still receive this project's keys."""
+    """An existing .env, whoever wrote it, still receives this project's keys."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        # The installer writes into its --repo (config/private/*.yaml), so the tests
-        # run it against a copy and leave the checkout alone.
+        # The tests run the installer against a copy of the checkout and leave the checkout alone.
         cls.repo = Path(tempfile.mkdtemp()) / "repo"
         shutil.copytree(ROOT, cls.repo, ignore=shutil.ignore_patterns(".git", "tests", "__pycache__"))
 
@@ -609,42 +531,16 @@ class EnvSeedTest(unittest.TestCase):
 
     @classmethod
     def _install(cls, root: Path, *extra: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-        # Stock PATH and a throwaway HOME: no hermes binary is visible, so the
-        # installer cannot start provisioning the profile.
-        fake_home = root / "userhome"
-        fake_home.mkdir(exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_") and k not in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}
-        env.update(HOME=str(fake_home), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        # Stock PATH and a throwaway HOME: nothing installed on this machine answers for the install.
+        (root / "userhome").mkdir(exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_") and k not in {"GLM_API_KEY", "DEEPSEEK_API_KEY", "ZCODE_PROVIDER_SOURCE"}}
+        env.update(DoctorTest._clean_env(root))
         env.update(env_extra or {})
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "setup_home.py"),
              "--repo", str(cls.repo), "--home", str(root / "home"), *extra],
             capture_output=True, text=True, timeout=120, env=env,
         )
-
-    def test_a_changed_binary_reaches_the_config(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            for name in ("node-a", "node-b"):
-                (root / name).write_text("#!/bin/sh\necho v26.0.0\n", encoding="utf-8")
-                (root / name).chmod(0o755)
-            config = root / "home" / "config.yaml"
-
-            def backups() -> list[Path]:
-                return sorted(config.parent.glob("config.yaml.bak.*"))
-
-            first = self._install(root, env_extra={"HLJ_ZCODE_NODE_BIN": str(root / "node-a")})
-            self.assertEqual(first.returncode, 0, first.stderr)
-            self.assertIn(f"zcode_node_bin: {root / 'node-a'}\n", config.read_text(encoding="utf-8"))
-            # Same detection again: the rendered config is left alone.
-            self.assertEqual(self._install(root, env_extra={"HLJ_ZCODE_NODE_BIN": str(root / "node-a")}).returncode, 0)
-            self.assertEqual(backups(), [])
-            # A different Node: re-rendered, previous copy kept.
-            second = self._install(root, env_extra={"HLJ_ZCODE_NODE_BIN": str(root / "node-b")})
-            self.assertEqual(second.returncode, 0, second.stderr)
-            self.assertIn(f"zcode_node_bin: {root / 'node-b'}\n", config.read_text(encoding="utf-8"))
-            self.assertEqual(len(backups()), 1)
-            self.assertIn("[update]", second.stdout)
 
     @staticmethod
     def _module() -> types.ModuleType:
@@ -656,19 +552,19 @@ class EnvSeedTest(unittest.TestCase):
             root = Path(tmp).resolve()
             env_file = root / "home" / ".env"
             env_file.parent.mkdir()
-            # What the Hermes installer leaves behind: its own keys, none of ours.
-            env_file.write_text("# written by the hermes installer\nOPENAI_API_KEY=\nHLJ_ROUTER_MODEL=my-own-model\n", encoding="utf-8")
+            # What some other tool leaves behind: its own keys, none of ours.
+            env_file.write_text("# written by someone else\nOPENAI_API_KEY=\nHLJ_SOMETHING_ELSE=my-own-value\n", encoding="utf-8")
             result = self._install(root)
             self.assertEqual(result.returncode, 0, result.stderr)
             # What was there stays, byte for byte, at the top.
             self.assertTrue(env_file.read_text(encoding="utf-8").startswith(
-                "# written by the hermes installer\nOPENAI_API_KEY=\nHLJ_ROUTER_MODEL=my-own-model\n"))
+                "# written by someone else\nOPENAI_API_KEY=\nHLJ_SOMETHING_ELSE=my-own-value\n"))
             values = module.load_dotenv(env_file)
-            self.assertEqual(values["HLJ_ROUTER_MODEL"], "my-own-model")
+            self.assertEqual(values["HLJ_SOMETHING_ELSE"], "my-own-value")
             self.assertEqual(values["OPENAI_API_KEY"], "")
-            for key in ("HLJ_RELAY_BASE_URL", "GLM_API_KEY", "WECOM_BOT_ID", "WECOM_SECRET", "WECOM_DM_POLICY", "GATEWAY_ALLOW_ALL_USERS"):
+            for key in ("HLJ_RELAY_BASE_URL", "GLM_API_KEY", "DEEPSEEK_API_KEY", "HLJ_PANEL_HOST", "HLJ_PANEL_PORT", "HLJ_MCODE_ESCALATION"):
                 self.assertIn(key, values)
-            self.assertEqual(values["WECOM_DM_POLICY"], "open")
+            self.assertEqual(values["HLJ_PANEL_HOST"], "127.0.0.1")
             self.assertEqual(values["HLJ_WORKER_TIMEOUT"], "2700")
             self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
             self.assertIn("[update]", result.stdout)
@@ -698,86 +594,158 @@ class EnvSeedTest(unittest.TestCase):
             self.assertIn(f"[skip] {env_file} exists", result.stdout)
 
 
-class InstallerLinkTest(unittest.TestCase):
-    """setup_home.py must stop before writing when a managed path is a link."""
+DESKTOP_SETTINGS = {
+    "schemaVersion": 1,
+    "config": {
+        "providerOrder": ["bigmodel-api", "bigmodel-api-3"],
+        "providerConfigRules": {"providerRules": [
+            {"providerId": "bigmodel-api", "providerName": "Coding Plan", "config": {"access": {"type": "api-key", "apiKey": "k-live"}, "personalModelIds": ["glm-5.4", "glm-5.3-flash"]}},
+            {"providerId": "bigmodel-api-3", "providerName": "Expired", "config": {"access": {"type": "api-key", "apiKey": "k-expired"}, "personalModelIds": ["glm-5.3"]}},
+        ]},
+        "modelConfigRules": {
+            "providerModelRules": [{"providerId": "bigmodel-api", "modelId": "glm-5.4"}, {"providerId": "bigmodel-api-3", "modelId": "glm-5.3"}],
+            "manualProviderModelRules": [{"providerId": "bigmodel-api", "modelId": "glm-5.3-flash"}],
+        },
+        "defaultModelSelection": {"providerId": "bigmodel-api", "modelId": "glm-5.4", "options": {"reasoningLevel": "max"}},
+    },
+}
 
-    @staticmethod
-    def _module() -> types.ModuleType:
-        import importlib.util
-        import types
 
-        spec = importlib.util.spec_from_file_location("hlj_setup_home_test", ROOT / "scripts" / "setup_home.py")
-        module = importlib.util.module_from_spec(spec)
-        assert spec.loader is not None
-        spec.loader.exec_module(module)
-        return module
+class AdoptProviderTest(unittest.TestCase):
+    """With no relay of its own, the Worker answers with the desktop ZCode's model settings."""
 
-    @staticmethod
-    def _layout(tmp: str) -> tuple[Path, Path, Path]:
-        root = Path(tmp).resolve()
-        repo, home, old = root / "repo", root / "home", root / "old-plugin"
-        (repo / "plugins" / "hlj-team" / "skills" / "sls-log-query").mkdir(parents=True)
-        (repo / "plugins" / "hlj-team" / "plugin.yaml").write_text("name: hlj-team\n", encoding="utf-8")
-        (repo / "skills" / "technical-writing").mkdir(parents=True)
-        old.mkdir()
-        (old / "old.txt").write_text("old plugin", encoding="utf-8")
-        return repo, home, old
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load("scripts/setup_home.py")
 
-    def _blocked(self, repo: Path, home: Path) -> list[Path]:
-        module = self._module()
-        return module.blocked_links(module.sync_plan(repo, home), home)
+    def test_one_provider_is_kept_with_its_own_models_and_rules(self) -> None:
+        slim = self.module.slim_provider(DESKTOP_SETTINGS, "bigmodel-api", "", "")
+        config = slim["config"]
+        self.assertEqual([rule["providerId"] for rule in config["providerConfigRules"]["providerRules"]], ["bigmodel-api"])
+        self.assertEqual([rule["modelId"] for rule in config["modelConfigRules"]["manualProviderModelRules"]], ["glm-5.3-flash"])
+        self.assertEqual(config["defaultModelSelection"], {"providerId": "bigmodel-api", "modelId": "glm-5.4", "options": {"reasoningLevel": "max"}})
 
-    def test_link_to_elsewhere_is_blocked(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, home, old = self._layout(tmp)
-            (home / "plugins").mkdir(parents=True)
-            (home / "plugins" / "hlj-team").symlink_to(old, target_is_directory=True)
-            self.assertEqual(self._blocked(repo, home), [home / "plugins" / "hlj-team"])
+    def test_a_model_the_provider_does_not_offer_falls_back_to_the_desktop_choice(self) -> None:
+        selection = self.module.slim_provider(DESKTOP_SETTINGS, "bigmodel-api", "glm-9", "low")["config"]["defaultModelSelection"]
+        self.assertEqual(selection, {"providerId": "bigmodel-api", "modelId": "glm-5.4", "options": {"reasoningLevel": "low"}})
 
-    def test_link_in_a_parent_directory_is_blocked(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, home, old = self._layout(tmp)
-            home.mkdir()
-            (home / "plugins").symlink_to(old, target_is_directory=True)
-            self.assertEqual(self._blocked(repo, home), [home / "plugins"])
+    def test_an_offered_model_and_level_are_honoured(self) -> None:
+        selection = self.module.slim_provider(DESKTOP_SETTINGS, "bigmodel-api", "glm-5.3-flash", "low")["config"]["defaultModelSelection"]
+        self.assertEqual(selection, {"providerId": "bigmodel-api", "modelId": "glm-5.3-flash", "options": {"reasoningLevel": "low"}})
 
-    def test_link_to_the_repository_copy_is_kept(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, home, _ = self._layout(tmp)
-            (home / "plugins").mkdir(parents=True)
-            (home / "plugins" / "hlj-team").symlink_to(repo / "plugins" / "hlj-team", target_is_directory=True)
-            module = self._module()
-            plan = module.sync_plan(repo, home)
-            self.assertEqual(module.blocked_links(plan, home), [])
-            for source, destination in plan:
-                module.sync_tree(source, destination, False)
-            self.assertTrue((home / "plugins" / "hlj-team").is_symlink())
-            self.assertTrue((repo / "plugins" / "hlj-team" / "plugin.yaml").is_file())
-            self.assertTrue((home / "skills" / "technical-writing").is_dir())
+    def test_a_provider_the_settings_do_not_have_is_refused_rather_than_guessed(self) -> None:
+        self.assertIsNone(self.module.slim_provider(DESKTOP_SETTINGS, "nope", "", ""))
+        self.assertIsNone(self.module.slim_provider({"config": "broken"}, "bigmodel-api", "", ""))
 
-    def test_install_stops_before_writing(self) -> None:
+    def test_the_adopted_file_holds_one_key_is_private_and_an_existing_one_is_kept(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            home, old = root / "home", root / "old-plugin"
+            source = root / "desktop.json"
+            source.write_text(json.dumps(DESKTOP_SETTINGS), encoding="utf-8")
+            destination = root / "zcode-data" / "provider_config.json"
+            detail = self.module.adopt_zcode_provider(source, destination, "bigmodel-api", "", "", False, False)
+            self.assertIn("model glm-5.4", detail)
+            text = destination.read_text(encoding="utf-8")
+            self.assertEqual(text.count("k-live"), 1)
+            self.assertNotIn("k-expired", text)
+            self.assertNotIn("k-live", detail)
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            destination.write_text("{}\n", encoding="utf-8")
+            self.assertEqual(self.module.adopt_zcode_provider(source, destination, "bigmodel-api", "", "", False, False), "kept")
+            self.assertEqual(destination.read_text(encoding="utf-8"), "{}\n")
+            other = root / "elsewhere.json"
+            self.module.adopt_zcode_provider(source, other, "bigmodel-api", "", "", False, True)
+            self.assertFalse(other.exists())
+
+    def test_without_a_source_file_nothing_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp).resolve() / "provider_config.json"
+            self.assertEqual(self.module.adopt_zcode_provider(Path(tmp) / "missing.json", destination, "bigmodel-api", "", "", False, False), "")
+            self.assertFalse(destination.exists())
+
+
+class AdoptHomeTest(unittest.TestCase):
+    """--adopt-from moves an older home's settings and task history; it never changes the old home."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load("scripts/setup_home.py")
+
+    def test_values_travel_only_for_keys_the_new_env_leaves_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            example = root / ".env.example"
+            example.write_text("A=\n# a comment\nB=\nC=\n", encoding="utf-8")
+            old = root / "old"
             old.mkdir()
-            (old / "old.txt").write_text("old plugin", encoding="utf-8")
-            (home / "plugins").mkdir(parents=True)
-            (home / "config.yaml").write_text("someone's own config", encoding="utf-8")
-            (home / "plugins" / "hlj-team").symlink_to(old, target_is_directory=True)
-            result = subprocess.run(
-                [sys.executable, str(ROOT / "scripts" / "setup_home.py"),
-                 "--repo", str(ROOT), "--home", str(home)],
-                capture_output=True, text=True, timeout=120,
+            (old / ".env").write_text("A=old-a\nB=old-b\nD=old-d\n", encoding="utf-8")
+            home = root / "home"
+            home.mkdir()
+            (home / ".env").write_text("B=new-b\n", encoding="utf-8")
+            self.assertEqual(self.module.adopt_env(example, old, home, False), ["A"])
+            values = self.module.load_dotenv(home / ".env")
+            self.assertEqual(values, {"B": "new-b", "A": "old-a"})
+            self.assertEqual((old / ".env").read_text(encoding="utf-8"), "A=old-a\nB=old-b\nD=old-d\n")
+            self.assertEqual((home / ".env").stat().st_mode & 0o777, 0o600)
+
+    def test_a_dry_run_names_what_would_travel_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            example = root / ".env.example"
+            example.write_text("A=\n", encoding="utf-8")
+            old = root / "old"
+            old.mkdir()
+            (old / ".env").write_text("A=old-a\n", encoding="utf-8")
+            home = root / "home"
+            home.mkdir()
+            (home / ".env").write_text("", encoding="utf-8")
+            self.assertEqual(self.module.adopt_env(example, old, home, True), ["A"])
+            self.assertEqual((home / ".env").read_text(encoding="utf-8"), "")
+
+    def test_task_history_is_copied_and_never_overwrites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            old, home = root / "old", root / "home"
+            (old / "hlj-team" / "work" / "HLJ-1").mkdir(parents=True)
+            (old / "hlj-team" / "work" / "HLJ-1" / "request.json").write_text("{}", encoding="utf-8")
+            (old / "hlj-team" / "tasks.sqlite3").write_bytes(b"db")
+            (home / "hlj-team" / "work" / "HLJ-1").mkdir(parents=True)
+            (home / "hlj-team" / "work" / "HLJ-1" / "request.json").write_text('{"kept": true}', encoding="utf-8")
+            self.module.adopt_history(old, home, False)
+            self.assertEqual((home / "hlj-team" / "tasks.sqlite3").read_bytes(), b"db")
+            self.assertEqual((home / "hlj-team" / "work" / "HLJ-1" / "request.json").read_text(encoding="utf-8"), '{"kept": true}')
+            self.assertTrue((old / "hlj-team" / "work" / "HLJ-1" / "request.json").is_file())
+
+    def test_the_installer_adopts_and_refuses_a_bad_source(self) -> None:
+        module = self.module
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "userhome").mkdir()
+            old, home = root / "old", root / "home"
+            old.mkdir()
+            # A key the template leaves empty is adopted; the template's own defaults are kept.
+            (old / ".env").write_text("DEEPSEEK_API_KEY=old-fallback-key\nHLJ_WORKER_TIMEOUT=1234\nNOT_IN_TEMPLATE=x\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_") and k not in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}
+            env.update(HOME=str(root / "userhome"), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+            same = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "setup_home.py"), "--repo", str(ROOT), "--home", str(old), "--adopt-from", str(old)],
+                capture_output=True, text=True, timeout=120, env=env,
             )
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("[refuse]", result.stdout)
-            self.assertIn("--home", result.stdout)
-            self.assertNotIn("Traceback", result.stderr)
-            self.assertFalse((home / ".env").exists())
-            self.assertFalse((home / "hlj-team").exists())
-            self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), "someone's own config")
-            self.assertTrue((home / "plugins" / "hlj-team").is_symlink())
-            self.assertTrue((old / "old.txt").is_file())
+            self.assertEqual(same.returncode, 1)
+            self.assertIn("[refuse]", same.stdout)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "setup_home.py"), "--repo", str(ROOT), "--home", str(home), "--adopt-from", str(old)],
+                capture_output=True, text=True, timeout=120, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("adopted DEEPSEEK_API_KEY from", result.stdout)
+            values = module.load_dotenv(home / ".env")
+            self.assertEqual(values["DEEPSEEK_API_KEY"], "old-fallback-key")
+            self.assertEqual(values["HLJ_WORKER_TIMEOUT"], "2700")
+            self.assertNotIn("NOT_IN_TEMPLATE", values)
+            self.assertTrue((home / "hlj-team" / "install-manifest.json").is_file())
+            self.assertNotIn("old-fallback-key", result.stdout + result.stderr)
+            self.assertEqual((old / ".env").read_text(encoding="utf-8"), "DEEPSEEK_API_KEY=old-fallback-key\nHLJ_WORKER_TIMEOUT=1234\nNOT_IN_TEMPLATE=x\n")
 
 
 class InstallScriptTest(unittest.TestCase):
@@ -827,7 +795,7 @@ class FallbackTest(unittest.TestCase):
                 fallback_base_url="https://api.deepseek.com/v1",
                 fallback_model="deepseek-chat",
                 fallback_auth_env="DEEPSEEK_API_KEY",
-                hermes_home=str(root),
+                home=str(root),
                 zcode_data_dir=str(root / "zcode-data"),
                 zcode_bin="",
                 db=str(root / "tasks.sqlite3"),
@@ -856,180 +824,6 @@ class FallbackTest(unittest.TestCase):
             self.assertEqual(route["name"], "deepseek")
             self.assertEqual(calls, ["primary", "deepseek"])
             self.assertTrue((workdir / "provider-fallback.json").is_file())
-
-
-def load_package() -> types.ModuleType:
-    """The Router plugin the way Hermes loads it: as a package, so its relative imports work."""
-    import importlib.util
-
-    name = "hlj_team_under_test"
-    if name not in sys.modules:
-        location = ROOT / "plugins" / "hlj-team"
-        spec = importlib.util.spec_from_file_location(name, location / "__init__.py", submodule_search_locations=[str(location)])
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    return sys.modules[name]
-
-
-class RouterHarness:
-    """A minimal Hermes plugin context plus a fake WeCom session: enough to drive the tool handlers."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.tools: dict[str, dict] = {}
-        self.hooks: dict[str, object] = {}
-        self.dispatches: list[tuple[str, dict]] = []
-        self.session = {
-            "HERMES_SESSION_PLATFORM": "wecom", "HERMES_SESSION_CHAT_ID": "chat-1",
-            "HERMES_SESSION_CHAT_TYPE": "group", "HERMES_SESSION_USER_ID": "user-1",
-        }
-
-    def get_config(self, key: str, default: Any = None) -> Any:
-        values = {
-            "worker.database": self.root / "tasks.sqlite3", "worker.workspace_root": self.root / "work",
-            "worker.home": self.root / "worker-home", "worker.codex_home": self.root / "codex-home",
-            "worker.zcode_data_dir": self.root / "zcode-data",
-        }
-        return values.get(key, default)
-
-    def register_hook(self, name: str, handler: object, **_: Any) -> None:
-        self.hooks[name] = handler
-
-    def register_tool(self, **kwargs: Any) -> None:
-        self.tools[kwargs["name"]] = kwargs
-
-    def dispatch_tool(self, name: str, args: dict, **_: Any) -> dict:
-        self.dispatches.append((name, args))
-        return {"session_id": "term-1"}
-
-
-class RouterDispatchTest(unittest.TestCase):
-    """What the Router does with a message: hand it to the Worker as it is, with when and who."""
-
-    def setUp(self) -> None:
-        self.saved = {name: sys.modules.get(name) for name in ("gateway", "gateway.session_context")}
-        gateway, session = types.ModuleType("gateway"), types.ModuleType("gateway.session_context")
-        session.get_session_env = lambda key, _default=None: self.ctx.session.get(key, "")
-        session.async_delivery_supported = lambda: True
-        gateway.session_context = session
-        sys.modules["gateway"], sys.modules["gateway.session_context"] = gateway, session
-        self.tmp = tempfile.TemporaryDirectory()
-        self.ctx = RouterHarness(Path(self.tmp.name).resolve())
-        self.plugin = load_package()
-        self.plugin.register(self.ctx)
-        self.started: list[str] = []
-        # The plugin module is shared across tests; keep the real launcher from the first load.
-        if not hasattr(self.plugin, "_real_start_worker"):
-            self.plugin._real_start_worker = self.plugin._start_worker
-        self.real_start_worker = self.plugin._real_start_worker
-        self.plugin._start_worker = lambda ctx, config, task_id, operation_id, session_id: self.started.append(task_id) or (True, "term-1", "")
-
-    def tearDown(self) -> None:
-        for name, module in self.saved.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
-        self.tmp.cleanup()
-
-    def _dispatch(self, **args: Any) -> dict:
-        return json.loads(self.ctx.tools["team_dispatch"]["handler"](args, task_id="t", session_id="s"))
-
-    def _last_request(self) -> dict[str, Any]:
-        return self.plugin.store.get_task(self.ctx.root / "tasks.sqlite3", self.started[-1])["request"]
-
-    def test_a_message_without_any_clue_goes_straight_to_the_worker(self) -> None:
-        # Nobody is asked for an order number or a time first. On the 2026-12-01 run the questions
-        # that carried an order number were right less often than the ones that did not (3/9 vs 65/108).
-        for question in ("客户付款失败了", "商家打不开后台", "上班以后帮我弄到已推荐一下", "佣金订单是怎么算的"):
-            result = self._dispatch(question=question)
-            self.assertTrue(result["ok"], (question, result))
-            self.assertNotIn("needs_info", result)
-        self.assertEqual(len(self.started), 4)
-
-    def test_the_worker_is_told_when_the_message_arrived_and_who_sent_it(self) -> None:
-        # The words rarely carry a time, so the Worker anchors on this. It is the dispatch moment:
-        # Hermes does not expose the message's own timestamp.
-        self.assertTrue(self._dispatch(question="客户付款失败了")["ok"])
-        request = self._last_request()
-        self.assertRegex(request["reported_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
-        self.assertTrue(request["reported_by"] == "" or isinstance(request["reported_by"], str))
-
-    def test_the_type_is_not_guessed_from_the_words(self) -> None:
-        # "为什么…" and a wish for a new feature both used to be routed away from the logs.
-        for question, explicit in (("为什么会延迟进库呀", None), ("建议审批界面增加待处理数量提醒", None),
-                                   ("使用咨询一下这个怎么导出", None), ("付不了款", "auto")):
-            self._dispatch(question=question, **({"task_type": explicit} if explicit else {}))
-            self.assertEqual(self._last_request()["task_type"], "debug", question)
-            self.assertEqual(self.plugin._normalize_task_type(explicit, question), "debug", question)
-
-    def test_only_a_bracketed_prefix_written_by_a_person_changes_the_path(self) -> None:
-        normalize = self.plugin._normalize_task_type
-        self.assertEqual(normalize("auto", "[咨询] 佣金订单是怎么算的"), "consultation")
-        self.assertEqual(normalize("auto", "[需求] 支持批量导出"), "requirement")
-        self.assertEqual(normalize("auto", "[排障] 这个按钮点了没反应"), "debug")
-        self.assertEqual(normalize("consultation", "这个按钮点了没反应"), "consultation")  # the caller's explicit choice stands
-        self.assertEqual(normalize("auto", "这个按钮点了没反应"), "debug")
-
-    def test_the_tool_no_longer_offers_a_way_to_hold_the_message_back(self) -> None:
-        schema = self.ctx.tools["team_dispatch"]["schema"]["parameters"]
-        self.assertNotIn("allow_partial", schema["properties"])
-        self.assertIn("不要自己先判断", self.ctx.tools["team_dispatch"]["schema"]["description"])
-
-
-class RouterHandoffTest(RouterDispatchTest):
-    """When a Worker finishes, the validated text goes out as is; the Router model is not asked to re-write it."""
-
-    def _finished_task(self, status: str, **fields: Any) -> str:
-        store = self.plugin.store
-        identity = {"platform": "wecom", "chat_id": "chat-1", "chat_type": "group", "user_id": "user-1"}
-        task_id = store.create_task(self.ctx.root / "tasks.sqlite3", identity, {"task_type": "debug", "question": "付款失败"}, "op-1")["id"]
-        store.claim_task(self.ctx.root / "tasks.sqlite3", task_id, "op-1")
-        if status == "succeeded":
-            store.complete_task(self.ctx.root / "tasks.sqlite3", task_id, "op-1", "完整报告", fields["summary"], "session-1")
-        else:
-            store.fail_task(self.ctx.root / "tasks.sqlite3", task_id, "op-1", fields["code"], "原始错误")
-        return task_id
-
-    def _notice(self, task_id: str) -> str:
-        # The shape Hermes injects: the Worker's last output lines as a new user message.
-        return "[IMPORTANT: Background process term-1 exited with code 0.]\nCommand: python worker.py\nOutput:\n" + self.plugin.clues.receipt(task_id, "succeeded")
-
-    def test_a_finished_task_is_answered_with_its_stored_summary_and_no_model_turn(self) -> None:
-        task_id = self._finished_task("succeeded", summary="已判断为 bugfix，已经帮你联系研发处理。")
-        decision = self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=self._notice(task_id), session_id="s")
-        self.assertEqual(decision, {"action": "block", "message": "已判断为 bugfix，已经帮你联系研发处理。"})
-
-    def test_a_failed_task_is_answered_with_its_failure_text(self) -> None:
-        task_id = self._finished_task("failed", code="SLS_QUERY_FAILED")
-        decision = self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=self._notice(task_id), session_id="s")
-        self.assertEqual(decision, {"action": "block", "message": "这次排障没有完成，已经同步研发跟进（错误码：SLS_QUERY_FAILED）。"})
-
-    def test_ordinary_turns_and_other_chats_tasks_still_go_to_the_model(self) -> None:
-        task_id = self._finished_task("succeeded", summary="摘要")
-        self.ctx.session["HERMES_SESSION_CHAT_ID"] = "chat-2"
-        self.assertNotIn("action", self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=self._notice(task_id), session_id="s") or {})
-        self.ctx.session["HERMES_SESSION_CHAT_ID"] = "chat-1"
-        plain = self.ctx.hooks["pre_llm_call"](platform="wecom", user_message="派单失败了怎么办", session_id="s")
-        self.assertIn("context", plain)
-        self.assertNotIn("action", plain)
-
-    def test_the_worker_is_told_which_review_mode_to_run(self) -> None:
-        task_id = self._finished_task("failed", code="X")  # any task in the store will do
-        config = self.plugin._worker_config(self.ctx)
-        started, _terminal, reason = self.real_start_worker(self.ctx, config, task_id, "op-2", "sess")
-        self.assertTrue(started, reason)
-        command = self.ctx.dispatches[-1][1]["command"]
-        # Off unless switched on: the review has never run on a real task, and leaks and unsafe
-        # advice are now caught by fixed rules before it would be reached.
-        self.assertIn("--supervisor-max-rounds 0", command)
-        self.assertIn("--supervisor-strictness lenient", command)
-        original = self.ctx.get_config
-        self.ctx.get_config = lambda key, default=None: {"worker.supervisor_max_rounds": 1, "worker.supervisor_strictness": "strict"}.get(key, original(key, default))
-        self.assertTrue(self.real_start_worker(self.ctx, self.plugin._worker_config(self.ctx), task_id, "op-3", "sess")[0])
-        self.assertIn("--supervisor-max-rounds 1", self.ctx.dispatches[-1][1]["command"])
-        self.assertIn("--supervisor-strictness strict", self.ctx.dispatches[-1][1]["command"])
 
 
 class ClueDetectionTest(unittest.TestCase):
@@ -1068,15 +862,16 @@ class ClueDetectionTest(unittest.TestCase):
         # The asking helpers are gone, and nothing in the plugin refers to them.
         for name in ("needs_clarification", "clarification", "looks_like_incident"):
             self.assertFalse(hasattr(self.clues, name), name)
-        source = (ROOT / "plugins/hlj-team/__init__.py").read_text(encoding="utf-8")
-        self.assertNotIn("needs_info", source)
-        self.assertNotIn("allow_partial", source)
+        launcher = load("plugins/hlj-team/launcher.py")
+        value, error = launcher.validate_request(launcher.worker_config(ROOT / "tests" / "nowhere", environ={}), {"question": "付不了款"})
+        self.assertIsNone(error)
+        self.assertTrue(value["question"])
 
     def test_a_finished_task_reads_as_finished(self) -> None:
         clues, store = load("plugins/hlj-team/clues.py"), load("plugins/hlj-team/store.py")
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "tasks.sqlite3"
-            identity = {"platform": "wecom", "chat_id": "c", "chat_type": "dm", "user_id": "u"}
+            identity = {"platform": "panel", "chat_id": "panel", "chat_type": "dm", "user_id": "u"}
             task_id = store.create_task(db, identity, {"task_type": "debug"}, "op")["id"]
             self.assertEqual(clues.user_facing_result(store.get_task(db, task_id)), "")  # still queued
             store.claim_task(db, task_id, "op")
@@ -1304,7 +1099,7 @@ class WorkerMainTest(unittest.TestCase):
             "--codex-home", str(self.root / "codex-home"), "--zcode-data-dir", str(self.root / "zcode-data"),
             "--plugin-dir", str(plugin), "--repository-root", str(self.root / "repos"),
             "--codex-bin", "codex", "--zcode-bin", "", "--zcode-node-bin", "", "--model", "glm-5.3",
-            "--timeout", "600", "--hermes-home", str(self.root / "profile"), "--supervisor-max-rounds", "1",
+            "--timeout", "600", "--home", str(self.root / "profile"), "--supervisor-max-rounds", "1",
         ]
         # No network, no engine: the query writes a small result, the analysis and the review answer from scripts.
         self.worker._query = lambda task, workdir, plugin_dir, env: (workdir / "sls-query-result.json").write_text(
@@ -1470,109 +1265,76 @@ class FixedRuleGateTest(unittest.TestCase):
             self.assertIn("SECRET_LEAK", self._errors(f"客户 {text}。"), text)
 
     def test_the_review_is_off_unless_switched_on(self) -> None:
-        template = (ROOT / "config/config.yaml.tpl").read_text(encoding="utf-8")
-        self.assertRegex(template, r"supervisor_max_rounds: 0\n")
-        source = (ROOT / "plugins/hlj-team/__init__.py").read_text(encoding="utf-8")
-        self.assertNotIn('"supervisor_max_rounds", 1', source)
+        example = (ROOT / ".env.example").read_text(encoding="utf-8")
+        self.assertRegex(example, r"HLJ_SUPERVISOR_MAX_ROUNDS=0\n")
+        launcher = load("plugins/hlj-team/launcher.py")
+        self.assertEqual(launcher.worker_config(ROOT / "tests" / "nowhere", environ={})["supervisor_max_rounds"], 0)
 
 
-class ImageAttachmentTest(RouterDispatchTest):
-    """Screenshots attached in WeCom travel from Hermes's cache to the Worker's --attach / -i flags."""
+class AttachmentStagingTest(unittest.TestCase):
+    """A screenshot travels from the panel's upload directory to the Worker's --attach flag."""
 
     def setUp(self) -> None:
-        super().setUp()
-        self.saved_home = self.plugin._hermes_home
-        self.hermes_home = self.ctx.root / "hermes-home"
-        self.cache_dir = self.hermes_home / "cache" / "images"
-        self.cache_dir.mkdir(parents=True)
-        self.plugin._hermes_home = lambda: self.hermes_home
-        self.plugin._TURN_IMAGES.clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.home = self.root / "home"
+        self.upload = self.home / "hlj-team" / "attachments" / "a1"
+        self.upload.mkdir(parents=True)
+        self.worker = load("plugins/hlj-team/bin/worker.py")
 
-    def tearDown(self) -> None:
-        self.plugin._hermes_home = self.saved_home
-        self.plugin._TURN_IMAGES.clear()
-        super().tearDown()
-
-    def _make_cached_image(self, name: str = "img_1.png") -> Path:
-        path = self.cache_dir / name
-        path.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-bytes")
-        return path
-
-    def test_cached_image_from_pre_llm_call_reaches_request_and_clears_next_turn(self) -> None:
-        img = self._make_cached_image("shot.png")
-        multimodal_msg = [
-            {"type": "text", "text": f"付不了款\n\n[Image attached at: {img}]"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-        ]
-        self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=multimodal_msg, session_id="s")
-        self.assertTrue(self._dispatch(question="付不了款")["ok"])
-        self.assertEqual(self._last_request().get("image_paths"), [str(img.resolve())])
-
-        # Next text-only turn must not inherit the earlier screenshot.
-        self.ctx.hooks["pre_llm_call"](platform="wecom", user_message="另一个问题", session_id="s")
-        self.assertTrue(self._dispatch(question="另一个问题")["ok"])
-        self.assertNotIn("image_paths", self._last_request())
-
-    def test_screenshot_only_message_dispatches_with_default_question(self) -> None:
-        img = self._make_cached_image("only.jpeg")
-        self.ctx.hooks["pre_llm_call"](
-            platform="wecom",
-            user_message=f"What do you see in this image?\n\n[Image attached at: {img}]",
-            session_id="s",
-        )
-        result = self._dispatch(question="")
-        self.assertTrue(result["ok"], result)
-        req = self._last_request()
-        self.assertEqual(req["question"], "（仅截图，无文字）")
-        self.assertEqual(req["image_paths"], [str(img.resolve())])
-
-    def test_paths_outside_hermes_image_cache_are_rejected(self) -> None:
-        secret = self.hermes_home / ".env"
-        secret.write_text("GLM_API_KEY=secret\n", encoding="utf-8")
-        outside_img = self.ctx.root / "outside.png"
-        outside_img.write_bytes(b"\x89PNG\r\n\x1a\noutside")
-        escaped_link = self.cache_dir / "link.png"
-        escaped_link.symlink_to(outside_img)
-
-        self.assertTrue(self._dispatch(
-            question="看图",
-            image_paths=[str(secret), str(outside_img), str(escaped_link)],
-        )["ok"])
-        self.assertNotIn("image_paths", self._last_request())
-
-    def test_worker_stages_attachments_and_passes_attach_flag_on_initial_turn_only(self) -> None:
-        worker = load("plugins/hlj-team/bin/worker.py")
-        img = self._make_cached_image("cashier.jpeg")
-        outside = self.ctx.root / "bad.jpeg"
+    def test_only_images_from_the_upload_directory_are_staged(self) -> None:
+        inside = self.upload / "cashier.jpeg"
+        inside.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-bytes")
+        outside = self.root / "bad.jpeg"
         outside.write_bytes(b"outside")
-        workdir = self.ctx.root / "work" / "t1"
+        secret = self.home / ".env"
+        secret.write_text("GLM_API_KEY=secret\n", encoding="utf-8")
+        escaped_link = self.upload / "link.png"
+        escaped_link.symlink_to(outside)
+        workdir = self.root / "work" / "t1"
         workdir.mkdir(parents=True)
         task = {
             "operation": "new",
             "request": {
                 "task_type": "debug", "environment": "prod", "service": "hplus",
                 "minutes": 60, "limit": 20, "question": "（仅截图，无文字）",
-                "image_paths": [str(img), str(outside)],
+                "image_paths": [str(inside), str(outside), str(secret), str(escaped_link)],
             },
         }
-        staged = worker._stage_attachments(task, workdir, str(self.hermes_home))
-        self.assertEqual(len(staged), 1)
+        staged = self.worker._stage_attachments(task, workdir, str(self.home))
+        self.assertEqual([path.name for path in staged], ["screenshot.jpeg"])
         self.assertEqual(staged[0].parent.resolve(), (workdir / "attachments").resolve())
         self.assertEqual(task["request"]["attachments"], ["attachments/screenshot.jpeg"])
 
-        prompt = worker._prompt(task, self.ctx.root)
+        prompt = self.worker._prompt(task, self.root)
         self.assertIn("附件截图", prompt)
         self.assertIn("先看附件截图", prompt)
 
+    def test_the_attach_flag_is_passed_on_the_first_turn_only(self) -> None:
+        img = self.upload / "cashier.jpeg"
+        img.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-bytes")
+        workdir = self.root / "work" / "t1"
+        workdir.mkdir(parents=True)
+        task = {
+            "operation": "new",
+            "request": {
+                "task_type": "debug", "environment": "prod", "service": "hplus",
+                "minutes": 60, "limit": 20, "question": "（仅截图，无文字）",
+                "image_paths": [str(img)],
+            },
+        }
+        staged = self.worker._stage_attachments(task, workdir, str(self.home))
+
         seen_argvs: list[list[str]] = []
-        fake_node = self.ctx.root / "node"
-        fake_zcode = self.ctx.root / "zcode.cjs"
+        fake_node = self.root / "node"
+        fake_zcode = self.root / "zcode.cjs"
         fake_node.write_text("#!/bin/sh\n", encoding="utf-8")
         fake_zcode.write_text("", encoding="utf-8")
         args = types.SimpleNamespace(
-            auth_env=[], codex_home=str(self.ctx.root / "codex"), zcode_data_dir=str(self.ctx.root / "zcode"),
-            hermes_home=str(self.hermes_home), model="glm-5.3", zcode_node_bin=str(fake_node),
-            zcode_bin=str(fake_zcode), timeout=120, db=str(self.ctx.root / "tasks.sqlite3"),
+            auth_env=[], codex_home=str(self.root / "codex"), zcode_data_dir=str(self.root / "zcode"),
+            home=str(self.home), model="glm-5.3", zcode_node_bin=str(fake_node),
+            zcode_bin=str(fake_zcode), timeout=120, db=str(self.root / "tasks.sqlite3"),
             task_id="t1", operation_id="op1", fallback_base_url="", fallback_model="", fallback_auth_env="",
         )
 
@@ -1585,20 +1347,20 @@ class ImageAttachmentTest(RouterDispatchTest):
             def wait(self, timeout=None):
                 return 0
 
-        orig_popen = worker.subprocess.Popen
-        orig_set_sess = worker.store.set_codex_session
-        orig_prog = worker._progress
-        worker.subprocess.Popen = FakeProc
-        worker.store.set_codex_session = lambda *a, **k: None
-        worker._progress = lambda *a, **k: None
+        orig_popen = self.worker.subprocess.Popen
+        orig_set_sess = self.worker.store.set_codex_session
+        orig_prog = self.worker._progress
+        self.worker.subprocess.Popen = FakeProc
+        self.worker.store.set_codex_session = lambda *a, **k: None
+        self.worker._progress = lambda *a, **k: None
         try:
-            worker._run_zcode(task, workdir, args, self.ctx.root / "wh", self.ctx.root / "codex", self.ctx.root)
-            worker._run_zcode(task, workdir, args, self.ctx.root / "wh", self.ctx.root / "codex", self.ctx.root, resume_session="s1")
-            worker._run_zcode(task, workdir, args, self.ctx.root / "wh", self.ctx.root / "codex", self.ctx.root, prompt_override="review", review=True)
+            self.worker._run_zcode(task, workdir, args, self.root / "wh", self.root / "codex", self.root)
+            self.worker._run_zcode(task, workdir, args, self.root / "wh", self.root / "codex", self.root, resume_session="s1")
+            self.worker._run_zcode(task, workdir, args, self.root / "wh", self.root / "codex", self.root, prompt_override="review", review=True)
         finally:
-            worker.subprocess.Popen = orig_popen
-            worker.store.set_codex_session = orig_set_sess
-            worker._progress = orig_prog
+            self.worker.subprocess.Popen = orig_popen
+            self.worker.store.set_codex_session = orig_set_sess
+            self.worker._progress = orig_prog
 
         self.assertIn("--attach", seen_argvs[0])
         self.assertIn(str(staged[0]), seen_argvs[0])

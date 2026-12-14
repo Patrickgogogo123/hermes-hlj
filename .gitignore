@@ -12,11 +12,3 @@ repos/*
 *.sqlite3-*
 *.db
 *.db-*
-
-# Generated at install time
-config/config.yaml
-
-# Real names and WeCom IDs are deployment-specific and never committed; only the
-# *.example.yaml files are.
-config/private/*.yaml
-!config/private/*.example.yaml

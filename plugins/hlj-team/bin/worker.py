@@ -121,14 +121,14 @@ def _atomic_json(path: Path, value: Any) -> None:
 _DOTENV_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
 
 
-def _dotenv_values(hermes_home: str) -> dict[str, str]:
-    """Every key of the Hermes .env, parsed once per (mtime, size).
+def _dotenv_values(hlj_home: str) -> dict[str, str]:
+    """Every key of the home's .env, parsed once per (mtime, size).
 
     Several parts of a run ask for the same few keys (engine environment,
     routes, webhooks); re-reading and re-parsing the whole file for each of
     them is wasted work, and the stamp keeps an edited file visible.
     """
-    home = str(hermes_home or os.environ.get("HERMES_HOME") or "").strip()
+    home = str(hlj_home or "").strip()
     if not home:
         return {}
     path = Path(home).expanduser() / ".env"
@@ -157,24 +157,24 @@ def _dotenv_values(hermes_home: str) -> dict[str, str]:
     return values
 
 
-def _dotenv_value(hermes_home: str, name: str) -> str:
+def _dotenv_value(hlj_home: str, name: str) -> str:
     value = str(os.environ.get(name) or "").strip()
     if value:
         return value
-    return _dotenv_values(hermes_home).get(name, "")
+    return _dotenv_values(hlj_home).get(name, "")
 
 
 _SLS_KEY_ENV = "AGENT_SCOPE_SLS_API_KEY"
 
 
-def _sls_query_key(plugin_dir: Path, hermes_home: str) -> str:
+def _sls_query_key(plugin_dir: Path, hlj_home: str) -> str:
     """The shared AgentScope query key, or "" when this machine has none.
 
     The query runs with HOME pointed at the isolated worker home, where the key
     file under ~/.config does not exist. So it is read here, with the Worker's
     own HOME, and handed over in memory only.
     """
-    configured = (os.environ.get(_SLS_KEY_ENV) or _dotenv_value(hermes_home, _SLS_KEY_ENV)).strip()
+    configured = (os.environ.get(_SLS_KEY_ENV) or _dotenv_value(hlj_home, _SLS_KEY_ENV)).strip()
     if configured:
         return configured
     helper = Path(plugin_dir) / "skills" / "sls-log-query" / "scripts" / "agent_scope_sls_key.py"
@@ -189,10 +189,10 @@ def _sls_query_key(plugin_dir: Path, hermes_home: str) -> str:
         return ""
 
 
-def _with_sls_key(env: dict[str, str], plugin_dir: Path, hermes_home: str) -> dict[str, str]:
+def _with_sls_key(env: dict[str, str], plugin_dir: Path, hlj_home: str) -> dict[str, str]:
     result = dict(env)
     if not result.get(_SLS_KEY_ENV):
-        key = _sls_query_key(plugin_dir, hermes_home)
+        key = _sls_query_key(plugin_dir, hlj_home)
         if key:
             result[_SLS_KEY_ENV] = key
     return result
@@ -226,7 +226,7 @@ def _split_oversized(paragraph: str, max_bytes: int) -> list[str]:
 _DWS_ENV_NAMES = ("HLJ_DWS_HOST", "HLJ_DWS_PORT", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")
 
 
-def _with_dws_creds(env: dict[str, str], hermes_home: str) -> dict[str, str]:
+def _with_dws_creds(env: dict[str, str], hlj_home: str) -> dict[str, str]:
     """The read-only warehouse connection for the Worker's own table lookups, in memory only.
 
     Read with the Worker's own HOME for the same reason as the log-query key.
@@ -234,7 +234,7 @@ def _with_dws_creds(env: dict[str, str], hermes_home: str) -> dict[str, str]:
     reports "未配置" instead of connecting halfway.
     """
     result = dict(env)
-    values = {name: _dotenv_value(hermes_home, name).strip() for name in _DWS_ENV_NAMES}
+    values = {name: _dotenv_value(hlj_home, name).strip() for name in _DWS_ENV_NAMES}
     if all(values[name] for name in ("HLJ_DWS_HOST", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")):
         for name, value in values.items():
             if value:
@@ -335,8 +335,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--deep-report-target", default="")
     parser.add_argument("--feedback-group-id", default="")
     parser.add_argument("--full-answer-user-id", action="append", default=[])
-    parser.add_argument("--hermes-bin", default="")
-    parser.add_argument("--hermes-home", default="")
+    # The home whose .env holds the query key, the warehouse account and any webhooks.
+    parser.add_argument("--home", required=True)
     # Independent review before publishing. 0 switches it off; N is how many
     # review-then-repair rounds a result gets before it is published as unverified.
     parser.add_argument("--supervisor-max-rounds", type=int, default=0)
@@ -401,7 +401,6 @@ def _validated_auth_env(values: Any) -> list[str]:
         if (
             _AUTH_ENV_NAME.fullmatch(name)
             and name in provider_auth_names
-            and not name.startswith("HERMES_")
             and name not in {"PATH", "HOME", "CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
         ):
             accepted.append(name)
@@ -412,7 +411,7 @@ def _safe_env(
     home: Path,
     codex_home: Path,
     auth_env_names: list[str],
-    hermes_home: str = "",
+    hlj_home: str = "",
     zcode_data_dir: Path | None = None,
 ) -> dict[str, str]:
     tempdir = home / "tmp"
@@ -437,7 +436,7 @@ def _safe_env(
     for name in auth_env_names:
         if name not in allowed_auth_names:
             continue
-        value = os.environ.get(name) or _dotenv_value(hermes_home, name)
+        value = os.environ.get(name) or _dotenv_value(hlj_home, name)
         if value:
             # Provider auth is passed in memory only. Values are never written to files or logs.
             env[name] = value
@@ -553,7 +552,7 @@ def _query_hplus_customer(task: dict[str, Any], workdir: Path, env: dict[str, st
         return False
     query = urlencode({"pageNum": 1, "pageSize": 20, "keyword": keyword, "searchMode": "FUZZY"})
     url = f"{args.hplus_base_url.rstrip('/')}/hms/hplus/managerApi/customer/list?{query}"
-    headers = {"Accept": "application/json", "User-Agent": "HLJ-Hermes-Worker/1.0"}
+    headers = {"Accept": "application/json", "User-Agent": "HLJ-Worker/1.0"}
     if cookie:
         headers["Cookie"] = cookie
     if token:
@@ -627,28 +626,30 @@ def _copy_skill_tree(source: Path, destination: Path) -> None:
                 pass
 
 
-def _install_task_skill(workdir: Path, plugin_dir: Path, hermes_home: str = "") -> Path:
+def _install_task_skill(workdir: Path, plugin_dir: Path, hlj_home: str = "") -> Path:
     source = plugin_dir / "skills" / "sls-log-query"
     destination = workdir / "skills" / "sls-log-query"
     if not (source / "SKILL.md").is_file():
         raise WorkerError("SKILL_MISSING", "部署包中找不到 sls-log-query 技能文件。")
     _copy_skill_tree(source, destination)
-    # The external writing skill is optional for portability, but when installed
-    # in the Hermes profile it is copied into the task sandbox so Codex can read
-    # it without reaching outside the task workdir.
+    # The writing skill and the troubleshooting skill are optional for portability;
+    # whichever is found is copied into the task sandbox so the engine can read it
+    # without reaching outside the task workdir. A skill under the home overrides the
+    # repository's own copy.
+    repository_skills = plugin_dir.resolve().parents[1] / "skills"
     style_sources = []
-    if hermes_home:
-        style_sources.append(Path(hermes_home).expanduser() / "skills" / "technical-writing")
-    style_sources.append(plugin_dir / "skills" / "technical-writing")
+    if hlj_home:
+        style_sources.append(Path(hlj_home).expanduser() / "skills" / "technical-writing")
+    style_sources.extend((repository_skills / "technical-writing", plugin_dir / "skills" / "technical-writing"))
     for style_source in style_sources:
         if (style_source / "SKILL.md").is_file():
             style_destination = workdir / "skills" / "technical-writing"
             _copy_skill_tree(style_source, style_destination)
             break
     hlj_sources = []
-    if hermes_home:
-        hlj_sources.append(Path(hermes_home).expanduser() / "skills" / "hlj-sls-troubleshooting")
-    hlj_sources.append(plugin_dir / "skills" / "hlj-sls-troubleshooting")
+    if hlj_home:
+        hlj_sources.append(Path(hlj_home).expanduser() / "skills" / "hlj-sls-troubleshooting")
+    hlj_sources.extend((repository_skills / "hlj-sls-troubleshooting", plugin_dir / "skills" / "hlj-sls-troubleshooting"))
     for hlj_source in hlj_sources:
         if (hlj_source / "SKILL.md").is_file():
             hlj_destination = workdir / "skills" / "hlj-sls-troubleshooting"
@@ -991,7 +992,7 @@ def _model_credential(args: argparse.Namespace, name: Any) -> str:
     variable = str(name or "").strip()
     if not _AUTH_ENV_NAME.fullmatch(variable):
         return ""
-    return _dotenv_value(getattr(args, "hermes_home", ""), variable)
+    return _dotenv_value(args.home, variable)
 
 
 def _providers(args: argparse.Namespace) -> dict[str, dict[str, str]]:
@@ -1516,7 +1517,7 @@ def _mcode_data_dir(args: argparse.Namespace) -> Path:
     return Path(configured or (Path.home() / ".minimax")).expanduser().resolve()
 
 
-def _mcode_env(args: argparse.Namespace, worker_home: Path, hermes_home: str) -> dict[str, str]:
+def _mcode_env(args: argparse.Namespace, worker_home: Path, hlj_home: str) -> dict[str, str]:
     """The isolated environment the ZCode/Codex engines get, with room for MCode's own state.
 
     MCode reads its login state from MINIMAX_DATA_DIR when that is set and only
@@ -1547,7 +1548,7 @@ def _mcode_env(args: argparse.Namespace, worker_home: Path, hermes_home: str) ->
         value = os.environ.get(name)
         if value:
             env[name] = value
-    return _with_sls_key(env, PLUGIN_DIR, hermes_home)
+    return _with_sls_key(env, PLUGIN_DIR, hlj_home)
 
 
 def _parse_mcode_result(text: str) -> tuple[str, str]:
@@ -1598,7 +1599,7 @@ def _run_mcode(
     executable = _resolve_bin(getattr(args, "mcode_bin", ""))
     if not executable:
         raise WorkerError("MCODE_NOT_FOUND", "找不到 MCode CLI。请检查 worker.mcode_bin 或 HLJ_MCODE_BIN。")
-    env = _mcode_env(args, worker_home, str(getattr(args, "hermes_home", "") or ""))
+    env = _mcode_env(args, worker_home, str(args.home or ""))
     timeout = max(60, min(int(getattr(args, "mcode_timeout", MCODE_DEFAULT_TIMEOUT) or MCODE_DEFAULT_TIMEOUT), 7200))
     sandbox = _escalation_workspace(workdir)
     argv = [
@@ -1967,12 +1968,12 @@ def _provider_failure(events_path: Path, state: dict[str, Any] | None = None) ->
     if bad_gateway >= 2 or unexpected_502 >= 2:
         return WorkerError(
             "PROVIDER_UPSTREAM_UNAVAILABLE",
-            "模型中转站返回 HTTP 502；日志与代码查询环境正常，但模型未能生成分析。中转站恢复后可用 team_followup 重试。",
+            "模型中转站返回 HTTP 502；日志与代码查询环境正常，但模型未能生成分析。中转站恢复后可在面板里追问重试。",
         )
     if empty_stream >= 3:
         return WorkerError(
             "PROVIDER_EMPTY_STREAM",
-            "模型中转站返回空流，未产生分析结果。日志与代码查询环境正常；中转站恢复后可用 team_followup 重试。",
+            "模型中转站返回空流，未产生分析结果。日志与代码查询环境正常；中转站恢复后可在面板里追问重试。",
         )
     return None
 
@@ -2019,13 +2020,13 @@ def _classify_codex_error(stderr: str, stdout: str, returncode: int) -> tuple[st
     message = f"{stderr}\n{stdout}"
     lower = message.lower()
     if "missing environment variable" in lower:
-        return "CODEX_AUTH_ENV_MISSING", "Codex Worker 缺少模型认证环境变量；请检查 Hermes .env 中对应密钥是否存在。"
+        return "CODEX_AUTH_ENV_MISSING", "Codex Worker 缺少模型认证环境变量；请检查 $HLJ_HOME/.env 中对应密钥是否存在。"
     if re.search(r"(?:http\s*)?502|bad gateway", message, re.IGNORECASE):
-        return "PROVIDER_UPSTREAM_UNAVAILABLE", "模型中转站返回 HTTP 502；日志与代码查询环境正常，但模型未能生成分析。中转站恢复后可用 team_followup 重试。"
+        return "PROVIDER_UPSTREAM_UNAVAILABLE", "模型中转站返回 HTTP 502；日志与代码查询环境正常，但模型未能生成分析。中转站恢复后可在面板里追问重试。"
     if "empty stream" in lower and "finish_reason" in lower:
-        return "PROVIDER_EMPTY_STREAM", "模型中转站返回空流，未产生分析结果。日志与代码查询环境正常；中转站恢复后可用 team_followup 重试。"
+        return "PROVIDER_EMPTY_STREAM", "模型中转站返回空流，未产生分析结果。日志与代码查询环境正常；中转站恢复后可在面板里追问重试。"
     if re.search(r"http\s*402|\"?status\"?\s*[:=]\s*402|\b402\s+payment", message, re.IGNORECASE):
-        return "PROVIDER_PAYMENT_REQUIRED", "模型服务返回 HTTP 402（额度/余额不足）。检查该模型账户额度后，可用 team_followup 重试。"
+        return "PROVIDER_PAYMENT_REQUIRED", "模型服务返回 HTTP 402（额度/余额不足）。检查该模型账户额度后，可在面板里追问重试。"
     if re.search(r"http\s*401|invalid api key|unauthorized|authentication required", lower):
         return "CODEX_AUTH_FAILED", "Codex 模型认证失败。请在隔离的 CODEX_HOME 中完成登录或检查 provider 环境变量。"
     if "model" in lower and any(word in lower for word in ("not found", "unknown", "unsupported")):
@@ -2039,7 +2040,7 @@ def _send_feedback_summary(args: argparse.Namespace, task: dict[str, Any], summa
     feedback_group = str(getattr(args, "feedback_group_id", "") or "").strip()
     if not feedback_group or str(task.get("chat_id") or "").strip() != feedback_group:
         return False
-    webhook = _dotenv_value(args.hermes_home, _FEEDBACK_WEBHOOK_ENV)
+    webhook = _dotenv_value(args.home, _FEEDBACK_WEBHOOK_ENV)
     if not webhook:
         return False
     message = f"### HLJ 处理结果\n\n任务：{args.task_id}\n\n{summary}"
@@ -2050,7 +2051,7 @@ def _send_feedback_acceptance(args: argparse.Namespace, task: dict[str, Any], wo
     feedback_group = str(getattr(args, "feedback_group_id", "") or "").strip()
     if not feedback_group or str(task.get("chat_id") or "").strip() != feedback_group:
         return
-    webhook = _dotenv_value(args.hermes_home, _FEEDBACK_WEBHOOK_ENV)
+    webhook = _dotenv_value(args.home, _FEEDBACK_WEBHOOK_ENV)
     if not webhook:
         return
     message = f"已收到任务 {args.task_id}，正在后台处理，完整分析会同步到研发群。"
@@ -2150,55 +2151,9 @@ def _send_deep_report(args: argparse.Namespace, task: dict[str, Any], result: st
         os.chmod(report_path, 0o600)
     except OSError:
         pass
-    webhook = _dotenv_value(args.hermes_home, _DEEP_WEBHOOK_ENV)
+    webhook = _dotenv_value(args.home, _DEEP_WEBHOOK_ENV)
     if webhook:
         _send_webhook(webhook, report_text, workdir, "deep-report-delivery.json", "deep_analysis_group")
-        return
-    hermes_bin = str(args.hermes_bin or "").strip() or shutil.which("hermes") or str(Path(os.environ.get("HERMES_HOME", "")) / "bin" / "hermes")
-    if not hermes_bin or not Path(hermes_bin).is_file():
-        return
-    env = dict(os.environ)
-    if args.hermes_home:
-        env["HERMES_HOME"] = str(args.hermes_home)
-    delivery: dict[str, Any] = {"success": False, "attempts": 0}
-    for attempt in range(2):
-        delivery["attempts"] = attempt + 1
-        try:
-            completed = subprocess.run(
-                [
-                    hermes_bin,
-                    "send",
-                    "--to",
-                    f"wecom:{target}",
-                    "--file",
-                    str(report_path),
-                    "--json",
-                ],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            delivery["error"] = mask_text(str(exc))[:500]
-            continue
-        try:
-            payload = json.loads(completed.stdout)
-        except json.JSONDecodeError:
-            payload = {}
-        delivery.update(
-            {
-                "returncode": completed.returncode,
-                "response": mask_json(payload),
-                "stderr": mask_text(completed.stderr[-500:]),
-            }
-        )
-        if completed.returncode == 0 and payload.get("success") is True:
-            delivery["success"] = True
-            break
-    _atomic_json(workdir / "deep-report-delivery.json", delivery)
 
 
 def _zcode_event_status(event: dict[str, Any]) -> tuple[str, str] | None:
@@ -2320,7 +2275,7 @@ def _available_routes(args: argparse.Namespace) -> list[dict[str, Any]]:
     routes = [_primary_route(args)]
     base_url = str(getattr(args, "fallback_base_url", "") or "").strip()
     auth_env = str(getattr(args, "fallback_auth_env", "") or "").strip()
-    key = (os.environ.get(auth_env) or _dotenv_value(args.hermes_home, auth_env)).strip() if auth_env else ""
+    key = (os.environ.get(auth_env) or _dotenv_value(args.home, auth_env)).strip() if auth_env else ""
     if base_url and auth_env and key:
         routes.append({
             "name": "deepseek",
@@ -2332,10 +2287,10 @@ def _available_routes(args: argparse.Namespace) -> list[dict[str, Any]]:
     return routes
 
 
-def _stage_attachments(task: dict[str, Any], workdir: Path, hermes_home: str) -> list[Path]:
-    """Copy validated cached screenshots into ``workdir/attachments`` and return their paths.
+def _stage_attachments(task: dict[str, Any], workdir: Path, hlj_home: str) -> list[Path]:
+    """Copy validated screenshots into ``workdir/attachments`` and return their paths.
 
-    Only regular image files inside Hermes's image cache directories are accepted from
+    Only regular image files inside the home's upload directory are accepted from
     ``request.image_paths``, so an untrusted path in a task record cannot pull arbitrary files
     into the Worker prompt.
     """
@@ -2359,8 +2314,7 @@ def _stage_attachments(task: dict[str, Any], workdir: Path, hermes_home: str) ->
 
     raw_paths = request.get("image_paths") or []
     if isinstance(raw_paths, list) and raw_paths and len(staged) < _MAX_IMAGES:
-        base = Path(hermes_home).expanduser().resolve() if hermes_home else (Path.home() / ".hermes").resolve()
-        roots = ((base / "cache" / "images").resolve(), (base / "image_cache").resolve())
+        roots = ((Path(hlj_home).expanduser().resolve() / "hlj-team" / "attachments").resolve(),)
         valid_sources: list[Path] = []
         for raw in raw_paths:
             text = str(raw or "").strip()
@@ -2431,12 +2385,12 @@ def _run_zcode(
     del codex_home
     route = route or _primary_route(args)
     auth_names = _validated_auth_env([*args.auth_env, str(route.get("auth_env") or "")])
-    env = _safe_env(worker_home, Path(args.codex_home).expanduser().resolve(), auth_names, args.hermes_home, Path(args.zcode_data_dir).expanduser().resolve())
+    env = _safe_env(worker_home, Path(args.codex_home).expanduser().resolve(), auth_names, args.home, Path(args.zcode_data_dir).expanduser().resolve())
     if not review:
         # The Worker runs its own log-query round with the skill's script; the key travels in memory only.
-        env = _with_sls_key(env, PLUGIN_DIR, args.hermes_home)
+        env = _with_sls_key(env, PLUGIN_DIR, args.home)
         # Same route for the read-only warehouse lookup.
-        env = _with_dws_creds(env, args.hermes_home)
+        env = _with_dws_creds(env, args.home)
     if route.get("provider_config"):
         provider_config = Path(str(route["provider_config"])).expanduser()
         if not provider_config.is_file():
@@ -2560,7 +2514,7 @@ def _run_codex(
         )
     auth_names = _validated_auth_env([*args.auth_env, str(route.get("auth_env") or "")])
     model_auth_env = [name for name in auth_names if name not in {args.hplus_cookie_env, args.hplus_token_env}]
-    env = _safe_env(worker_home, codex_home, model_auth_env, args.hermes_home, Path(args.zcode_data_dir).expanduser().resolve())
+    env = _safe_env(worker_home, codex_home, model_auth_env, args.home, Path(args.zcode_data_dir).expanduser().resolve())
     model = str(route.get("model") or args.model)
     if route.get("name") != "primary" and not env.get(str(route.get("auth_env") or "")):
         raise WorkerError("FALLBACK_AUTH_ENV_MISSING", f"备用线路缺少 {route.get('auth_env')}；请检查 .env。")
@@ -2998,12 +2952,12 @@ def main() -> int:
     _progress(args, "preparing", "准备技能和代码仓库上下文")
 
     try:
-        _stage_attachments(task, workdir, args.hermes_home)
+        _stage_attachments(task, workdir, args.home)
         _atomic_json(workdir / "request.json", task["request"])
-        _install_task_skill(workdir, plugin_dir, args.hermes_home)
+        _install_task_skill(workdir, plugin_dir, args.home)
         _install_code_context(workdir, repository_root)
-        query_env = _safe_env(worker_home, codex_home, args.auth_env, args.hermes_home, Path(args.zcode_data_dir).expanduser().resolve())
-        query_env = _with_sls_key(query_env, plugin_dir, args.hermes_home)
+        query_env = _safe_env(worker_home, codex_home, args.auth_env, args.home, Path(args.zcode_data_dir).expanduser().resolve())
+        query_env = _with_sls_key(query_env, plugin_dir, args.home)
         _query_hplus_customer(task, workdir, query_env, args)
         request = task.get("request", {})
         should_query_sls = (

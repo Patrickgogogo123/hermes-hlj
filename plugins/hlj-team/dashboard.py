@@ -7,16 +7,20 @@ import html
 import json
 import os
 import sqlite3
+import sys
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-HOME = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser().resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import launcher  # noqa: E402
+
+HOME = launcher.default_home()
 DB = HOME / "hlj-team" / "tasks.sqlite3"
-HOST = os.environ.get("HLJ_WORKER_DASHBOARD_HOST", "127.0.0.1")
-PORT = int(os.environ.get("HLJ_WORKER_DASHBOARD_PORT", "9120"))
+HOST = os.environ.get("HLJ_PANEL_HOST", "127.0.0.1")
+PORT = int(os.environ.get("HLJ_PANEL_PORT", "9120"))
 
 
 def _connect() -> sqlite3.Connection:

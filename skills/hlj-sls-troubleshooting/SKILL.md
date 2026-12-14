@@ -35,8 +35,8 @@ team_dispatch 的 service 不是中文业务名，是 k8s 容器名/logstore 名
 ## Worker 故障绕过
 Codex worker 处理大体积 SLS 响应（>200KB）时挂：SLS_BAD_RESPONSE「返回内容不是有效 JSON」。另一失败码 CODEX_EXIT_NONZERO：秒级退出（<5s）说明是 codex CLI/模型后端问题，与查询大小无关，重试大概率仍挂。两种情况都：直接 POST 网关自查（脚本模板见插件 skills/sls-log-query/scripts/agent_scope_sls_query.py）：
 
-## Worker 挂了怎么把完整报告送到研发群
-worker 的 deep-report 通道 = `hermes send --to wecom:<研发群chat_id> --file <报告路径> --json`（HERMES_HOME 指向容器数据卷，默认 `/opt/data`；chat_id 见派发参数 --deep-report-target）。worker 反复失败时：自查得到结论 → 写 markdown 报告 → 用该命令直发研发群 → 验证返回 JSON 的 success/message_id。work-root 下任务目录里有 sls-query-result.json/deep-report-delivery.json 可确认 worker 死在哪一步。
+## Worker 挂了结论去哪
+结论写回任务记录，由面板展示。只有任务带了研发群收件参数（--deep-report-target）且 `$HLJ_HOME/.env` 里有 `HLJ_DEEP_WEBHOOK_URL` 时，worker 才把精简报告发到研发群；面板建的任务不带收件群，什么都不往外发。排查 worker 死在哪一步：work-root 下任务目录里有 sls-query-result.json、validation-error.json、deep-report-delivery.json（发过才有）。
 
 ```python
 POST https://dev-api.hunliji.com/hms/agentScope/appApi/sls/logs/query
@@ -47,7 +47,7 @@ POST https://dev-api.hunliji.com/hms/agentScope/appApi/sls/logs/query
 日志格式：`reqRes` 行为 `耗时ms|请求JSON|响应JSON`；但 user-order 部分接口只落请求行——按 userId 关键字只命中请求，看响应/追订单生命周期改用订单号当 keyword。手机号一律打码且粒度不一：有的接口 mobileMask 形如 `1xx****xxxx`（3+4+4），有的（如 customer detail）把 mobile/registerMobile 整段打成 `***`，连尾号都没有。按手机号后缀搜日志必空；用户手打的半遮号码不匹配任何后端掩码格式，直接要 userId 或完整手机号；响应里是整段 `***` 时给不出号码，让用户拿客户ID/userId 在 CRM 档案页查。from/to 按「当前时刻」锚定：把 to 设成当天 23:59 会在日中调用时窗口超过 7 天上限直接报错。SLS 只能回溯 7 天。
 
 ## Worker 模型/effort 配置
-worker 不是 OpenAI 模型：Codex CLI 只是壳，模型由 `$HERMES_HOME/hlj-team/codex-home/config.toml` 决定（容器内默认 `/opt/data/hlj-team/codex-home/config.toml`）（`model` + `model_reasoning_effort`）。改模型前先确认 slug 已在同目录 `models.json`（现有 glm-5.3 / glm-5.3-flash，effort 支持 low/high/max）。改动对下一次派发生效，在跑任务不受影响。被问 worker 用什么模型/effort 时读 config.toml，别凭 CLI 名字猜。
+worker 不是 OpenAI 模型。ZCode 引擎的模型由 `$HLJ_HOME/hlj-team/zcode-data/provider_config.json` 里的默认选择决定（含思考档位）；Codex 引擎只是壳，模型由 `$HLJ_HOME/hlj-team/codex-home/config.toml` 决定（`model` + `model_reasoning_effort`）。改模型前先确认 slug 已在同目录 `models.json`（现有 glm-5.3 / glm-5.3-flash，effort 支持 low/high/max）。改动对下一次派发生效，在跑任务不受影响。被问 worker 用什么模型/effort 时读 config.toml，别凭 CLI 名字猜。
 
 ## 网关 query 接口的 trace_id 参数无效（2026-11-18 验证）
 直接 POST `/hms/agentScope/appApi/sls/logs/query` 时，传 `trace_id` 字段会被网关忽略（仍返回全库随机日志）；按 trace 还原请求链要用 `keyword=<traceId>` 当全文关键字（traceId 是字段值，全文搜索能命中）。另外 keyword 与 trace_id 都缺省时网关直接 HTTP 500。reqRes 日志里没有 URI/方法名，按接口名（如 cancelOrder）搜全文是 0 命中是正常的——改搜请求体里的业务标识或异常文案。

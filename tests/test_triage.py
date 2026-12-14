@@ -345,7 +345,7 @@ class WorkerSignalTest(unittest.TestCase):
         self.worker = load("plugins/hlj-team/bin/worker.py")
         self.args = argparse.Namespace(
             db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op",
-            hermes_home="", supervisor_max_rounds=0, supervisor_strictness="lenient",
+            home="", supervisor_max_rounds=0, supervisor_strictness="lenient",
             triage_mode="auto", triage_base_url="", triage_auth_env="",
             triage_workers="", triage_judge_model="", triage_timeout=60,
             triage_providers=json.dumps(PROVIDERS, ensure_ascii=False),

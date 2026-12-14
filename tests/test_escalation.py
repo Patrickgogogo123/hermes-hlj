@@ -270,7 +270,7 @@ class McodeSandboxTest(unittest.TestCase):
         self.args = argparse.Namespace(
             db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op",
             mcode_bin="", mcode_data_dir=str(self.data_dir), mcode_permission="smart", mcode_timeout=300,
-            hermes_home=str(self.root / "hermes"), auth_env=[],
+            home=str(self.root / "home"), auth_env=[],
         )
         os.environ["AGENT_SCOPE_SLS_API_KEY"] = self.FAKE_KEY
 
@@ -296,7 +296,7 @@ class McodeSandboxTest(unittest.TestCase):
             (self.work / name).write_text(body, encoding="utf-8")
 
     def test_mcode_runs_with_the_isolated_home_and_its_own_data_dir(self) -> None:
-        env = self.worker._mcode_env(self.args, self.worker_home, self.args.hermes_home)
+        env = self.worker._mcode_env(self.args, self.worker_home, self.args.home)
         self.assertEqual(env["HOME"], str(self.worker_home))
         self.assertNotEqual(env["HOME"], str(Path.home()))
         self.assertEqual(env["MINIMAX_DATA_DIR"], str(self.data_dir))
@@ -312,7 +312,7 @@ class McodeSandboxTest(unittest.TestCase):
     def test_a_missing_data_directory_is_named_before_mcode_starts(self) -> None:
         self.args.mcode_data_dir = str(self.root / "nowhere")
         with self.assertRaises(self.worker.WorkerError) as caught:
-            self.worker._mcode_env(self.args, self.worker_home, self.args.hermes_home)
+            self.worker._mcode_env(self.args, self.worker_home, self.args.home)
         self.assertEqual(caught.exception.code, "MCODE_DATA_DIR_MISSING")
 
     def test_the_second_analysis_is_given_the_inputs_and_nothing_else(self) -> None:

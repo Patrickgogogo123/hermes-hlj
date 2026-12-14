@@ -29,21 +29,6 @@ def load(relative: str) -> types.ModuleType:
     return module
 
 
-def load_package() -> types.ModuleType:
-    """The Router plugin the way Hermes loads it: as a package, so its relative imports work."""
-    name = "hlj_team_hot_under_test"
-    if name not in sys.modules:
-        location = ROOT / "plugins" / "hlj-team"
-        spec = importlib.util.spec_from_file_location(
-            name, location / "__init__.py", submodule_search_locations=[str(location)],
-        )
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        assert spec.loader is not None
-        spec.loader.exec_module(module)
-    return sys.modules[name]
-
-
 class WebhookChunksTest(unittest.TestCase):
     def setUp(self) -> None:
         self.worker = load("plugins/hlj-team/bin/worker.py")
@@ -441,32 +426,6 @@ class DashboardArtifactTest(unittest.TestCase):
         self.assertIsNone(self.dashboard._artifact(self.root / "missing.json"))
         self.path.write_text("not json at all", encoding="utf-8")
         self.assertIsNone(self.dashboard._artifact(self.path))
-
-
-class PluginEnvCacheTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name).resolve()
-        self.plugin = load_package()
-        self.env = self.home / ".env"
-        self.env.write_text('HLJ_FEEDBACK_WEBHOOK_URL="https://example.invalid/hook"\n', encoding="utf-8")
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def test_the_webhook_comes_from_the_file_and_follows_an_edit(self) -> None:
-        with mock.patch.object(self.plugin, "_hermes_home", lambda: self.home):
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("HLJ_FEEDBACK_WEBHOOK_URL", None)
-                self.assertEqual(self.plugin._configured_webhook("HLJ_FEEDBACK_WEBHOOK_URL"), "https://example.invalid/hook")
-                self.env.write_text('HLJ_FEEDBACK_WEBHOOK_URL="https://example.invalid/other"\n', encoding="utf-8")
-                self.assertEqual(self.plugin._configured_webhook("HLJ_FEEDBACK_WEBHOOK_URL"), "https://example.invalid/other")
-                self.assertEqual(self.plugin._configured_webhook("HLJ_DEEP_WEBHOOK_URL"), "")
-
-    def test_the_process_environment_wins(self) -> None:
-        with mock.patch.object(self.plugin, "_hermes_home", lambda: self.home):
-            with mock.patch.dict(os.environ, {"HLJ_FEEDBACK_WEBHOOK_URL": "https://example.invalid/env"}):
-                self.assertEqual(self.plugin._configured_webhook("HLJ_FEEDBACK_WEBHOOK_URL"), "https://example.invalid/env")
 
 
 if __name__ == "__main__":

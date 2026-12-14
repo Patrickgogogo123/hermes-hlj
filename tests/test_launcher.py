@@ -126,7 +126,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.value(argv, "--supervisor-max-rounds"), "2")
 
     def test_only_provider_credentials_are_passed_to_the_engine(self) -> None:
-        names = launcher.validated_auth_env(["GLM_API_KEY", "DEEPSEEK_API_KEY", "PATH", "HOME", "HERMES_HOME", "AWS_SECRET_KEY", "bad name", "GLM_API_KEY"])
+        names = launcher.validated_auth_env(["GLM_API_KEY", "DEEPSEEK_API_KEY", "PATH", "HOME", "SOME_OTHER_KEY", "AWS_SECRET_KEY", "bad name", "GLM_API_KEY"])
         self.assertEqual(names, ["DEEPSEEK_API_KEY", "GLM_API_KEY"])
         argv = launcher.worker_command(self.config, "HLJ-1", "op-1")
         self.assertEqual([arg for arg in argv if arg in ("--auth-env",)], ["--auth-env"] * 4)

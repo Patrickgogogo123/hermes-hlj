@@ -251,22 +251,8 @@ def worker_command(config: dict[str, Any], task_id: str, operation_id: str) -> l
     argv.extend(["--hplus-base-url", config["hplus_base_url"]])
     argv.extend(["--hplus-cookie-env", config["hplus_cookie_env"]])
     argv.extend(["--hplus-token-env", config["hplus_token_env"]])
-    # A recipient group, when the caller has one, is the difference between a
-    # private result and a published one.
-    policy = config.get("response_policy") or {}
-    deep_target = str(policy.get("deep_analysis_group_id") or "").strip()
-    if deep_target:
-        argv.extend(["--deep-report-target", deep_target])
-    feedback_targets = policy.get("feedback_group_ids") or []
-    feedback_target = str(feedback_targets[0] if feedback_targets else "").strip()
-    if feedback_target:
-        argv.extend(["--feedback-group-id", feedback_target])
-    for user_id in policy.get("full_answer_user_ids", []) or []:
-        if str(user_id).strip():
-            argv.extend(["--full-answer-user-id", str(user_id).strip()])
-    if config.get("hermes_bin"):
-        argv.extend(["--hermes-bin", str(config["hermes_bin"])])
-    argv.extend(["--hermes-home", str(Path(config["home"]).expanduser().resolve())])
+    # No recipient group is ever named: the Worker keeps its result in the task record.
+    argv.extend(["--home", str(Path(config["home"]).expanduser().resolve())])
     argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 0)), 2)))])
     argv.extend(["--supervisor-strictness", "strict" if config.get("supervisor_strictness") == "strict" else "lenient"])
     argv.extend(["--mcode-bin", str(config.get("mcode_bin", "") or "")])

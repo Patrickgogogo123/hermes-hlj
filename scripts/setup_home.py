@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""Install/refresh the HLJ Hermes profile into a HERMES_HOME.
+"""Prepare a home directory for the pipeline: .env, engine configuration, install manifest.
 
 Idempotent and safe to re-run:
 
-* plugin and skill code is refreshed from this repository; a symlink to
-  somewhere else stops the install before anything is written;
-* config.yaml is rendered once (use --force to regenerate, a .bak is kept);
+* .env is created from .env.example, or completed with the keys it lacks. Existing
+  lines are never touched;
 * machine-specific binary paths are detected and verified here, never committed;
-* worker engine files (codex config / zcode provider) are generated from .env;
+* Worker engine files (ZCode provider configuration, Codex config) are generated;
 * no secret is printed.
+
+The code always runs from this repository, so nothing is copied out of it. What
+lives under the home is data: settings, the engines' own state, tasks and logs.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from contextlib import suppress
@@ -35,11 +34,11 @@ PLACEHOLDERS = (
     "HLJ_ZCODE_BIN",
     "HLJ_ZCODE_NODE_BIN",
     "HLJ_ZCODE_DATA_DIR",
-    "HLJ_HERMES_BIN",
 )
-
-# A line of the template that is replaced by config/private/<name>.yaml, indented to the marker.
-INCLUDE = re.compile(r"^([ \t]*)@HLJ_INCLUDE ([A-Za-z0-9_-]+)@[ \t]*$")
+ENGINE_KEYS = ("HLJ_ZCODE_BIN", "HLJ_ZCODE_NODE_BIN", "HLJ_CODEX_BIN")
+# The desktop ZCode keeps its model settings here; the Worker runs its own isolated copy.
+DESKTOP_PROVIDER_FILE = Path.home() / ".zcode" / "v2" / "provider_config.json"
+DEFAULT_PROVIDER_ID = "bigmodel-api"
 
 
 def load_dotenv(path: Path) -> dict[str, str]:
@@ -72,12 +71,7 @@ def env_key(raw: str) -> str:
 
 
 def add_missing_env(example: Path, env_file: Path, dry_run: bool) -> list[str]:
-    """Append every key of .env.example that .env does not define yet. Existing lines are never touched.
-
-    On a machine where Hermes installed itself first, its installer has already
-    written a .env of its own (542 lines, none of them this project's), so "the
-    file exists" must not mean "nothing left to seed".
-    """
+    """Append every key of .env.example that .env does not define yet. Existing lines are never touched."""
     known = load_dotenv(env_file)
     lines = example.read_text(encoding="utf-8", errors="replace").splitlines()
     missing = {key for key in map(env_key, lines) if key and key not in known}
@@ -101,11 +95,57 @@ def add_missing_env(example: Path, env_file: Path, dry_run: bool) -> list[str]:
         print(f"[dry-run] add to {env_file}: {', '.join(added)}")
     else:
         with env_file.open("a", encoding="utf-8") as handle:
-            handle.write("\n# ---- hermes-hlj (from .env.example; fill in the empty values) ----\n")
+            handle.write("\n# ---- HLJ Worker (from .env.example; fill in the empty values) ----\n")
             handle.write("\n".join(block).rstrip() + "\n")
         os.chmod(env_file, 0o600)
         print(f"[update] {env_file}: added {', '.join(added)}")
     return added
+
+
+def adopt_env(example: Path, old_home: Path, home: Path, dry_run: bool) -> list[str]:
+    """Bring over the values an older home has for keys this home's .env leaves empty.
+
+    Only keys named in .env.example travel, and nothing already set here changes.
+    The old home is only read. Key names are reported, never values.
+    """
+    old_values = load_dotenv(old_home / ".env")
+    env_file = home / ".env"
+    current = load_dotenv(env_file)
+    wanted = [key for key in map(env_key, example.read_text(encoding="utf-8", errors="replace").splitlines()) if key]
+    adopted = [(key, old_values[key]) for key in wanted if not current.get(key, "") and old_values.get(key, "")]
+    names = [key for key, _ in adopted]
+    if dry_run:
+        print(f"[dry-run] adopt from {old_home} into {env_file}: {', '.join(names) or '(nothing to adopt)'}")
+        return names
+    if adopted:
+        with env_file.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n# ---- adopted from {old_home.name} ----\n")
+            handle.write("".join(f"{key}={value}\n" for key, value in adopted))
+        os.chmod(env_file, 0o600)
+        print(f"[update] {env_file}: adopted {', '.join(names)} from {old_home}")
+    return names
+
+
+def adopt_history(old_home: Path, home: Path, dry_run: bool) -> None:
+    """Copy the task database and the task directories of an older home. Nothing there is changed."""
+    old_data, data = old_home / "hlj-team", home / "hlj-team"
+    for name in ("tasks.sqlite3", "tasks.sqlite3-wal", "tasks.sqlite3-shm"):
+        source, destination = old_data / name, data / name
+        if source.is_file() and not destination.exists():
+            if dry_run:
+                print(f"[dry-run] copy {source} -> {destination}")
+            else:
+                shutil.copy2(source, destination)
+                print(f"[copy] {destination.name}")
+    old_work = old_data / "work"
+    if old_work.is_dir():
+        for task_dir in sorted(old_work.iterdir()):
+            if task_dir.is_dir() and not (data / "work" / task_dir.name).exists():
+                if dry_run:
+                    print(f"[dry-run] copy {task_dir} -> {data / 'work' / task_dir.name}")
+                else:
+                    shutil.copytree(task_dir, data / "work" / task_dir.name)
+                    print(f"[copy] work/{task_dir.name}")
 
 
 PROBE_TIMEOUT_SECONDS = 45
@@ -129,7 +169,7 @@ def probe(command: str, args: list[str], env_extra: dict[str, str] | None = None
 
 
 def existing_files(candidates: list[str]) -> list[str]:
-    result: list[str] = []
+    result = []
     for candidate in candidates:
         if candidate and Path(candidate).expanduser().is_file():
             result.append(str(candidate))
@@ -171,18 +211,14 @@ def zcode_pair(zcode_candidates: list[str], node_candidates: list[str]) -> tuple
     return (zcodes[0] if zcodes else ""), (nodes[0] if nodes else ""), problem
 
 
-def works(command: str, args: list[str], home: Path | None = None) -> bool:
+def works(command: str, args: list[str]) -> bool:
     if not command:
         return False
-    env = dict(os.environ)
-    if home is not None:
-        env["HERMES_HOME"] = str(home)
     try:
         # Its own process group: a probe that runs out of time may have started
-        # children (Hermes provisioning a profile runs package managers), and
-        # they must not keep writing after this function returns.
+        # children, and they must not keep writing after this function returns.
         process = subprocess.Popen(
-            [command, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True
+            [command, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
         )
     except OSError:
         return False
@@ -197,14 +233,7 @@ def works(command: str, args: list[str], home: Path | None = None) -> bool:
     return process.returncode == 0
 
 
-def first_file(candidates: list[str]) -> str:
-    for candidate in candidates:
-        if candidate and Path(candidate).expanduser().is_file():
-            return candidate
-    return ""
-
-
-def first_working(candidates: list[str], args: list[str], home: Path | None = None) -> str:
+def first_working(candidates: list[str], args: list[str]) -> str:
     existing = []
     for candidate in candidates:
         if not candidate:
@@ -213,22 +242,13 @@ def first_working(candidates: list[str], args: list[str], home: Path | None = No
         if path.is_file():
             existing.append(str(path))
     for candidate in existing:
-        if works(candidate, args, home):
+        if works(candidate, args):
             return candidate
     return existing[0] if existing else ""
 
 
-def pm_hermes_candidates() -> list[str]:
-    roots = [Path.home() / ".hermes" / "installs"]
-    result = []
-    for root in roots:
-        if root.is_dir():
-            result.extend(str(p) for p in root.glob("*/environments/*/venv/bin/hermes"))
-    return sorted(result, reverse=True)
-
-
 def glob_node() -> list[str]:
-    roots = [Path.home() / ".hermes" / "tools", Path("/usr/local"), Path("/opt/homebrew")]
+    roots = [Path.home() / ".local" / "share" / "zcode-node", Path("/usr/local"), Path("/opt/homebrew")]
     result = []
     for root in roots:
         if root.is_dir():
@@ -262,25 +282,6 @@ def detect(repo: Path, home: Path, env: dict[str, str], dry_run: bool = False) -
         ],
         ["--version"],
     )
-    # `--version` can succeed while the launcher's dependencies are broken
-    # (seen with a stale ~/.local/bin/hermes). `plugins list` exercises the
-    # real import path, so an install uses it as the health probe, and it has
-    # to run in the profile being installed: the pm launcher refuses a profile
-    # it has not provisioned, while the venv binary works in any of them.
-    #
-    # That same command is what makes Hermes provision a profile it has not
-    # run in yet (hundreds of MB of writes). A dry run must not start that, so
-    # it does not execute any candidate and only reports the first that exists.
-    hermes_candidates = [
-        env.get("HLJ_HERMES_BIN", ""),
-        shutil.which("hermes") or "",
-        str(Path.home() / ".local" / "bin" / "hermes"),
-        *pm_hermes_candidates(),
-    ]
-    if dry_run:
-        hermes = first_file(hermes_candidates)
-    else:
-        hermes = first_working(hermes_candidates, ["plugins", "list"], home)
     repo_root = first_dir(
         env.get("HLJ_REPO_ROOT", ""),
         str(Path.home() / "Documents" / "Codex" / "repos" / "git.hunliji.com"),
@@ -294,156 +295,8 @@ def detect(repo: Path, home: Path, env: dict[str, str], dry_run: bool = False) -
         "HLJ_ZCODE_BIN": zcode,
         "HLJ_ZCODE_NODE_BIN": node,
         "HLJ_ZCODE_DATA_DIR": str(home / "hlj-team" / "zcode-data"),
-        "HLJ_HERMES_BIN": hermes,
         "HLJ_ZCODE_PROBLEM": zcode_problem,
     }
-
-
-def sync_plan(repo: Path, home: Path) -> list[tuple[Path, Path]]:
-    """Every (source, destination) directory pair the installer replaces wholesale."""
-    plan = [(repo / "plugins" / "hlj-team", home / "plugins" / "hlj-team")]
-    if (repo / "skills").is_dir():
-        plan.extend((skill, home / "skills" / skill.name) for skill in sorted((repo / "skills").iterdir()) if skill.is_dir())
-    plan.append(
-        (
-            repo / "plugins" / "hlj-team" / "skills" / "sls-log-query",
-            home / "hlj-team" / "codex-home" / "skills" / "sls-log-query",
-        )
-    )
-    return plan
-
-
-def blocked_links(plan: list[tuple[Path, Path]], home: Path) -> list[Path]:
-    """Symlinks that would stop the plan.
-
-    rmtree() refuses a symlink with a bare OSError, which used to abort the
-    install halfway through. Deleting through a symlinked parent would edit a
-    directory this installer does not own. A link that already resolves to the
-    repository copy is left alone.
-    """
-    blocked: list[Path] = []
-    for source, destination in plan:
-        if destination.resolve() == source.resolve():
-            continue
-        current = home
-        for part in destination.relative_to(home).parts:
-            current = current / part
-            if current.is_symlink():
-                blocked.append(current)
-                break
-    return blocked
-
-
-def sync_tree(source: Path, destination: Path, dry_run: bool) -> None:
-    if not source.is_dir():
-        return
-    if destination.resolve() == source.resolve():
-        print(f"[skip] {destination} already points at this repository")
-        return
-    if dry_run:
-        print(f"[dry-run] sync {source} -> {destination}")
-        return
-    if destination.exists():
-        shutil.rmtree(destination)
-    shutil.copytree(
-        source,
-        destination,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
-    )
-
-
-def include_names(template: Path) -> list[str]:
-    return [match.group(2) for match in map(INCLUDE.match, template.read_text(encoding="utf-8").splitlines()) if match]
-
-
-def private_part(repo: Path, name: str) -> Path:
-    return repo / "config" / "private" / f"{name}.yaml"
-
-
-def part_source(repo: Path, name: str) -> Path:
-    """The private part if there is one, else the committed example."""
-    private = private_part(repo, name)
-    return private if private.is_file() else private.with_name(f"{name}.example.yaml")
-
-
-def ensure_private_parts(repo: Path, names: list[str]) -> None:
-    """Start every missing private part from its example.
-
-    The roster and the WeCom IDs differ per deployment and are never committed,
-    so a fresh clone only has the examples.
-    """
-    for name in names:
-        private = private_part(repo, name)
-        example = private.with_name(f"{name}.example.yaml")
-        if not private.exists() and example.is_file():
-            shutil.copy2(example, private)
-            print(f"[write] {private} (example values; fill in the real ones)")
-
-
-def placeholder_parts(repo: Path, names: list[str]) -> list[str]:
-    """Private parts that still hold the example values."""
-    result = []
-    for name in names:
-        private = private_part(repo, name)
-        example = private.with_name(f"{name}.example.yaml")
-        if private.is_file() and example.is_file() and private.read_bytes() == example.read_bytes():
-            result.append(name)
-    return result
-
-
-def render_template(template: Path, repo: Path, values: dict[str, str]) -> tuple[str, list[str]]:
-    """Fill in the @KEY@ values and splice in every `@HLJ_INCLUDE name@` line.
-
-    A part is written at column 0 and indented to its marker, so it lands under
-    the key the marker sits in. Returns the text and the lines still holding a placeholder.
-    """
-    output: list[str] = []
-    for line in template.read_text(encoding="utf-8").splitlines():
-        match = INCLUDE.match(line)
-        if match:
-            source = part_source(repo, match.group(2))
-            if source.is_file():
-                part = source.read_text(encoding="utf-8").rstrip("\n")
-                output.extend((match.group(1) + text) if text else "" for text in part.splitlines())
-                continue
-        output.append(line)
-    text = "\n".join(output) + "\n"
-    for key, value in values.items():
-        text = text.replace(f"@{key}@", value)
-    return text, [line for line in text.splitlines() if "@HLJ_" in line]
-
-
-def config_fingerprint(repo: Path, template: Path, names: list[str]) -> str:
-    """The template plus every part: editing the roster must re-render config.yaml too."""
-    digest = hashlib.sha256()
-    digest.update(template.read_bytes())
-    for name in names:
-        source = part_source(repo, name)
-        digest.update(f"\n# {source.name}\n".encode("utf-8"))
-        digest.update(source.read_bytes() if source.is_file() else b"")
-    return digest.hexdigest()
-
-
-def render_config(template: Path, repo: Path, destination: Path, values: dict[str, str], force: bool, dry_run: bool) -> None:
-    if destination.exists() and not force:
-        print(f"[skip] {destination} exists (use --force to regenerate; a .bak is kept)")
-    else:
-        text, leftovers = render_template(template, repo, values)
-        if leftovers:
-            print("[warn] unreplaced placeholders:")
-            for line in leftovers:
-                print("   ", line.strip())
-        if dry_run:
-            print(f"[dry-run] render {template} -> {destination}")
-        else:
-            if destination.exists():
-                backup = destination.with_name(f"{destination.name}.bak.{time.strftime('%Y%m%d-%H%M%S')}")
-                shutil.copy2(destination, backup)
-                print(f"[backup] {backup}")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text(text, encoding="utf-8")
-            os.chmod(destination, 0o600)
-            print(f"[write] {destination}")
 
 
 def placeholder_relay(base_url: str, key: str) -> bool:
@@ -553,6 +406,77 @@ def _write_provider_file(
     print(f"[write] {path} (contains the {label} key, mode 600)")
 
 
+def slim_provider(source: dict[str, Any], provider_id: str, model: str, effort: str) -> dict[str, Any] | None:
+    """One provider's entry of a desktop ZCode configuration, with the default selection written out.
+
+    The headless CLI has no model flag: it honours the default selection in this file.
+    Returns None when the configuration has no such provider.
+    """
+    config = source.get("config") if isinstance(source, dict) else None
+    if not isinstance(config, dict):
+        return None
+    keep = [
+        rule for rule in ((config.get("providerConfigRules") or {}).get("providerRules") or [])
+        if isinstance(rule, dict) and rule.get("providerId") == provider_id
+    ]
+    if not keep:
+        return None
+    model_rules = config.get("modelConfigRules") or {}
+    default = config.get("defaultModelSelection") if isinstance(config.get("defaultModelSelection"), dict) else {}
+    models = [str(name) for name in ((keep[0].get("config") or {}).get("personalModelIds") or [])]
+    desktop_model = str(default.get("modelId") or "") if default.get("providerId") in (None, provider_id) else ""
+    # An explicitly wanted model is used when the provider offers it; otherwise the
+    # desktop's own choice for this provider, or its first model.
+    chosen = model or desktop_model
+    if models and chosen not in models:
+        chosen = desktop_model if desktop_model in models else models[0]
+    selection: dict[str, Any] = {"providerId": provider_id, "modelId": chosen}
+    level = effort or str(((default.get("options") or {}).get("reasoningLevel")) if default.get("providerId") == provider_id else "")
+    if level:
+        selection["options"] = {"reasoningLevel": level}
+    return {
+        "schemaVersion": source.get("schemaVersion"),
+        "config": {
+            "providerOrder": [provider_id],
+            "providerConfigRules": {"providerRules": keep},
+            "modelConfigRules": {
+                "providerModelRules": [rule for rule in (model_rules.get("providerModelRules") or []) if isinstance(rule, dict) and rule.get("providerId") == provider_id],
+                "manualProviderModelRules": [rule for rule in (model_rules.get("manualProviderModelRules") or []) if isinstance(rule, dict) and rule.get("providerId") == provider_id],
+            },
+            "defaultModelSelection": selection,
+        },
+    }
+
+
+def adopt_zcode_provider(source: Path, destination: Path, provider_id: str, model: str, effort: str, force: bool, dry_run: bool) -> str:
+    """Give the Worker the desktop ZCode's model settings: one provider, one default model.
+
+    The file holds that provider's key, so it is written for this user only.
+    Returns a one-line description, or "" when there was nothing to adopt.
+    """
+    if not source.is_file():
+        return ""
+    if destination.exists() and not force:
+        print(f"[skip] {destination} exists (use --force to regenerate)")
+        return "kept"
+    try:
+        slim = slim_provider(json.loads(source.read_text(encoding="utf-8")), provider_id, model, effort)
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if slim is None:
+        return ""
+    selection = slim["config"]["defaultModelSelection"]
+    detail = f"provider {provider_id}, model {selection['modelId']}" + (f", reasoning {selection['options']['reasoningLevel']}" if selection.get("options") else "")
+    if dry_run:
+        print(f"[dry-run] write {destination} from the desktop ZCode settings ({detail})")
+        return detail
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination.write_text(json.dumps(slim, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(destination, 0o600)
+    print(f"[write] {destination} from the desktop ZCode settings ({detail}; holds the provider key, mode 600)")
+    return detail
+
+
 def write_zcode_config(home: Path, values: dict[str, str], env: dict[str, str], force: bool, dry_run: bool) -> None:
     zcode = values.get("HLJ_ZCODE_BIN", "")
     base_url = env.get("HLJ_RELAY_BASE_URL", "").strip()
@@ -562,13 +486,11 @@ def write_zcode_config(home: Path, values: dict[str, str], env: dict[str, str], 
         print("[skip] zcode config: ZCode not detected")
         return
     data_dir = Path(values["HLJ_ZCODE_DATA_DIR"])
-    if not base_url or placeholder_relay(base_url, key):
-        print("[skip] zcode config: fill HLJ_RELAY_BASE_URL and GLM_API_KEY in .env, then re-run install")
-    else:
+    if base_url and not placeholder_relay(base_url, key):
         _write_provider_file(
             data_dir / "provider_config.json",
-            provider_id="hermes-relay",
-            provider_name="Hermes GLM Relay",
+            provider_id="hlj-relay",
+            provider_name="HLJ GLM Relay",
             api_key=key,
             base_url=base_url,
             models=[model, f"{model}-flash"],
@@ -576,6 +498,17 @@ def write_zcode_config(home: Path, values: dict[str, str], env: dict[str, str], 
             force=force,
             dry_run=dry_run,
             label="relay",
+        )
+    else:
+        # No relay of our own: the Worker answers with the same account the desktop ZCode uses.
+        adopt_zcode_provider(
+            Path(os.environ.get("ZCODE_PROVIDER_SOURCE") or DESKTOP_PROVIDER_FILE).expanduser(),
+            data_dir / "provider_config.json",
+            env.get("HLJ_ZCODE_PROVIDER_ID", "").strip() or DEFAULT_PROVIDER_ID,
+            env.get("HLJ_WORKER_MODEL", "").strip(),
+            env.get("HLJ_WORKER_REASONING_EFFORT", "").strip(),
+            force,
+            dry_run,
         )
 
     deepseek_key = env.get("DEEPSEEK_API_KEY", "").strip()
@@ -607,114 +540,85 @@ def engine_line(engine: str, codex_bin: str, zcode_problem: str = "") -> str:
     return "[engine] none: neither ZCode nor Codex was detected, so the Worker cannot run"
 
 
-ENGINE_KEYS = ("HLJ_ZCODE_BIN", "HLJ_ZCODE_NODE_BIN", "HLJ_HERMES_BIN", "HLJ_CODEX_BIN")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parents[1]))
-    parser.add_argument("--home", default=os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
-    parser.add_argument("--force", action="store_true", help="overwrite generated config.yaml / codex / zcode config")
+    parser.add_argument("--home", default=os.environ.get("HLJ_HOME", str(Path.home() / ".hlj")))
+    parser.add_argument("--force", action="store_true", help="overwrite the generated engine configuration")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--adopt-from", dest="adopt_from", default="", help="an older home: bring its .env values and task history over")
     args = parser.parse_args()
 
     repo = Path(args.repo).expanduser().resolve()
     home = Path(args.home).expanduser().resolve()
-
-    plan = sync_plan(repo, home)
-    blocked = blocked_links(plan, home)
-    if blocked:
-        for link in blocked:
-            print(f"[refuse] {link} is a symlink -> {os.readlink(link)}")
-        print("install.sh replaces that directory wholesale, so it will not touch a link it did not create.")
-        print("Remove the link yourself, or install into a separate profile: ./install.sh --home <dir>")
+    example = repo / ".env.example"
+    env_file = home / ".env"
+    old_home = Path(args.adopt_from).expanduser().resolve() if args.adopt_from else None
+    if old_home and (old_home == home or not old_home.is_dir()):
+        print(f"[refuse] --adopt-from needs a different, existing directory: {old_home}")
         return 1
 
-    for name in ("plugins", "skills", "hlj-team"):
-        if not args.dry_run:
-            (home / name).mkdir(parents=True, exist_ok=True)
+    def current_settings() -> dict[str, str]:
+        return {**load_dotenv(env_file), **{k: v for k, v in os.environ.items() if k.startswith("HLJ_") or k in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}}
 
-    # .env first: worker engine config is generated from it.
-    env_file = home / ".env"
+    # A dry run computes everything and writes nothing, not even the home.
+    settings = current_settings()
+    if args.dry_run:
+        if env_file.exists():
+            if not (example.is_file() and add_missing_env(example, env_file, True)):
+                print(f"[dry-run] {env_file} complete")
+        else:
+            print(f"[dry-run] create {env_file} from .env.example")
+        if old_home:
+            if env_file.exists() and example.is_file():
+                adopt_env(example, old_home, home, True)
+            adopt_history(old_home, home, True)
+        values = detect(repo, home, settings, True)
+        write_codex_config(home, settings, args.force, True)
+        write_zcode_config(home, values, settings, args.force, True)
+        return 0
+
+    home.mkdir(parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    (home / "hlj-team").mkdir(parents=True, exist_ok=True)
     if not env_file.exists():
-        example = repo / ".env.example"
         if example.is_file():
-            if args.dry_run:
-                print(f"[dry-run] create {env_file} from .env.example")
-            else:
-                shutil.copy2(example, env_file)
-                os.chmod(env_file, 0o600)
-                print(f"[write] {env_file} (fill in the secrets)")
-    else:
-        example = repo / ".env.example"
-        added = add_missing_env(example, env_file, args.dry_run) if example.is_file() else []
-        if not added:
+            shutil.copy2(example, env_file)
+            os.chmod(env_file, 0o600)
+            print(f"[write] {env_file} (fill in the secrets)")
+    elif example.is_file():
+        if not add_missing_env(example, env_file, False):
             print(f"[skip] {env_file} exists")
+    if old_home:
+        if example.is_file():
+            adopt_env(example, old_home, home, False)
+        adopt_history(old_home, home, False)
+    # Values adopted just now take part in this run.
+    settings = current_settings()
+    values = detect(repo, home, settings, False)
 
-    settings = {**load_dotenv(env_file), **{k: v for k, v in os.environ.items() if k.startswith("HLJ_") or k in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}}
-    values = detect(repo, home, settings, args.dry_run)
-
-    print(f"HERMES_HOME: {home}")
+    print(f"HLJ_HOME: {home}")
     for key in PLACEHOLDERS:
         print(f"  {key}={values[key] or '(not found)'}")
-    if args.dry_run and values["HLJ_HERMES_BIN"]:
-        print("[dry-run] hermes is not probed; the install picks the first binary that passes `plugins list` in the target profile")
 
-    for source, destination in plan:
-        sync_tree(source, destination, args.dry_run)
+    write_codex_config(home, settings, args.force, False)
+    write_zcode_config(home, values, settings, args.force, False)
 
-    template = repo / "config" / "config.yaml.tpl"
-    names = include_names(template)
-    if not args.dry_run:
-        ensure_private_parts(repo, names)
-    template_hash = config_fingerprint(repo, template, names)
+    Path(values["HLJ_REPO_ROOT"]).mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "repo": str(repo),
+        "home": str(home),
+        "detected": values,
+        "worker_engine": "zcode" if values["HLJ_ZCODE_BIN"] and values["HLJ_ZCODE_NODE_BIN"] else "codex",
+    }
     manifest_path = home / "hlj-team" / "install-manifest.json"
-    previous_hash = ""
-    previous_detected: dict[str, Any] = {}
-    if manifest_path.is_file():
-        try:
-            previous = json.loads(manifest_path.read_text(encoding="utf-8"))
-            previous_hash = str(previous.get("config_template_sha256") or "")
-            previous_detected = dict(previous.get("detected") or {})
-        except (OSError, json.JSONDecodeError, AttributeError, TypeError):
-            previous_hash, previous_detected = "", {}
-    # A binary that moved (Hermes upgraded, a Node that can start the ZCode CLI
-    # was found) has to reach config.yaml as well. A plain re-run used to keep
-    # the stale path.
-    engines_changed = bool(previous_detected) and any(
-        str(previous_detected.get(key) or "") != values[key] for key in ENGINE_KEYS
-    )
-    template_changed = (previous_hash != template_hash or engines_changed) and (home / "config.yaml").exists()
-    if template_changed:
-        print("[update] config template, private parts or detected binaries changed; regenerating config.yaml (previous copy kept as .bak)")
-    render_config(template, repo, home / "config.yaml", values, args.force or template_changed, args.dry_run)
-    write_codex_config(home, settings, args.force, args.dry_run)
-    write_zcode_config(home, values, settings, args.force, args.dry_run)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(manifest_path, 0o600)
+    print(f"[write] {manifest_path}")
+    print(engine_line(manifest["worker_engine"], values["HLJ_CODEX_BIN"], values.get("HLJ_ZCODE_PROBLEM", "")))
 
-    if not values["HLJ_HERMES_BIN"]:
-        print("[warn] no working hermes binary found; run ./install.sh without --skip-hermes")
-
-    if not args.dry_run:
-        Path(values["HLJ_REPO_ROOT"]).mkdir(parents=True, exist_ok=True)
-        os.chmod(home, 0o700)
-        manifest = {
-            "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "repo": str(repo),
-            "hermes_home": str(home),
-            "detected": values,
-            "worker_engine": "zcode" if values["HLJ_ZCODE_BIN"] and values["HLJ_ZCODE_NODE_BIN"] else "codex",
-            "config_template_sha256": template_hash,
-            "placeholder_parts": placeholder_parts(repo, names),
-        }
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(manifest_path, 0o600)
-        print(f"[write] {manifest_path}")
-        if manifest["placeholder_parts"]:
-            print("[warn] example values still in use in " + ", ".join(f"config/private/{name}.yaml" for name in manifest["placeholder_parts"]))
-        print(engine_line(manifest["worker_engine"], values["HLJ_CODEX_BIN"], values.get("HLJ_ZCODE_PROBLEM", "")))
-
-    print("\nNext: edit $HERMES_HOME/.env, re-run ./install.sh (to generate worker config), then ./start.sh")
+    print("\nNext: edit $HLJ_HOME/.env, re-run ./install.sh (to generate the engine configuration), then ./doctor.sh and ./start.sh")
     return 0
 
 
