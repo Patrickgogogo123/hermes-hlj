@@ -859,6 +859,14 @@ def _review_material(workdir: Path) -> str:
 # unchanged, and no credential is ever written to a file, a log line or a record.
 
 _EFFORTS = ("low", "medium", "high")
+_TRIAGE_STATUS = {
+    "agreed": "全部一致",
+    "majority": "多数一致",
+    "judged": "已裁定",
+    "insufficient": "证据不足",
+    "conflict": "未能裁定",
+    "failed": "未取得结果",
+}
 
 
 def _atomic_text(path: Path, text: str) -> None:
@@ -999,12 +1007,13 @@ def _triage_section(record: dict[str, Any] | None) -> str:
     if status in {"", "disabled"}:
         return ""
     answered = record.get("answered")
+    label = _TRIAGE_STATUS.get(status, status)
     lines = [
         "", "",
         "## 三模型独立定位（附加信号）",
         "三个不同厂商的模型各自只读材料、独立指出问题代码的位置，与本次分析相互独立。",
         "它只是参考：不能替代材料，也不要因为它与结论不同就判本次分析有错。",
-        f"状态：{status}；给出候选的模型数：{answered if isinstance(answered, int) else 0}",
+        f"状态：{label}；给出候选的模型数：{answered if isinstance(answered, int) else 0}",
     ]
     for item in (record.get("clusters") or [])[:3]:
         if not isinstance(item, dict):

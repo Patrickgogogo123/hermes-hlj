@@ -322,10 +322,13 @@ def run(
 
     clusters = verify(cluster(answered), repository_root, identifier_check)
     record["clusters"] = clusters
-    unanimous = clusters[0]["count"] == len(answered)
-    if unanimous and clusters[0].get("verified"):
-        record["status"] = "agreed"
-        record["top"] = clusters[0]
+    top = clusters[0]
+    # Every model, or a clear majority of them, naming the same place is enough
+    # once that place survives the deterministic checks. The judge is for a
+    # genuine disagreement, or for a candidate the checks could not confirm.
+    if top.get("verified") and top["count"] * 2 > len(answered):
+        record["status"] = "agreed" if top["count"] == len(answered) else "majority"
+        record["top"] = top
         return record
 
     judge_spec = judge or DEFAULT_JUDGE

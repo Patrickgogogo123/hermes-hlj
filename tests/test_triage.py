@@ -98,16 +98,34 @@ class LocalizationTest(unittest.TestCase):
         self.assertEqual(record["judge"]["status"], "not_run")
         self.assertEqual(len(self.calls), 3)
 
-    def test_a_split_answer_goes_to_the_judge_once(self) -> None:
+    def test_two_of_three_naming_one_place_are_accepted_without_a_judge(self) -> None:
         self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayRetry.java", "retry"))
+        record = self._run()
+        self.assertEqual(record["status"], "majority")
+        self.assertEqual(record["top"]["file"], "order/PayCallback.java")
+        self.assertEqual(record["top"]["count"], 2)
+        self.assertEqual(record["judge"]["status"], "not_run")
+        self.assertNotIn("glm-5.4", self.calls)
+
+    def test_a_three_way_split_goes_to_the_judge_once(self) -> None:
+        self.answers["qwen3.8-flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayQuery.java", "query"))
         self.answers["glm-5.4"] = judge("A")
         record = self._run()
         self.assertEqual(record["status"], "judged")
-        self.assertEqual(record["top"]["file"], "order/PayCallback.java")
+        self.assertEqual(self.calls.count("glm-5.4"), 1)
+
+    def test_a_majority_that_fails_the_checks_still_goes_to_the_judge(self) -> None:
+        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["glm-5.4"] = judge("A")
+        with tempfile.TemporaryDirectory() as raw:
+            record = self._run(repository_root=Path(raw))
+        self.assertEqual(record["status"], "judged")
         self.assertEqual(self.calls.count("glm-5.4"), 1)
 
     def test_the_judge_may_say_there_is_not_enough_evidence(self) -> None:
-        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["qwen3.8-flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayQuery.java", "query"))
         self.answers["glm-5.4"] = judge("NONE", insufficient=True)
         record = self._run()
         self.assertEqual(record["status"], "insufficient")
@@ -131,7 +149,8 @@ class LocalizationTest(unittest.TestCase):
         self.assertEqual([entry["error_code"] for entry in failed], ["HTTP_500"])
 
     def test_a_broken_verdict_is_a_conflict_not_a_guess(self) -> None:
-        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["qwen3.8-flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayQuery.java", "query"))
         self.answers["glm-5.4"] = "我觉得是 A"
         record = self._run()
         self.assertEqual(record["status"], "conflict")
@@ -289,6 +308,7 @@ class WorkerSignalTest(unittest.TestCase):
             "judge": {"status": "ok", "decision": "A", "insufficient": False, "reason": "材料支持这个位置"},
         })
         self.assertIn("附加信号", section)
+        self.assertIn("状态：已裁定", section)
         self.assertIn("order/PayCallback.java", section)
         self.assertIn("未通过（FILE_NOT_FOUND）", section)
         self.assertIn("裁定：候选 A", section)
