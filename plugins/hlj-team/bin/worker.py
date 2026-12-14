@@ -25,7 +25,9 @@ if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
 import clues
+import screen
 import store
+import triage
 
 
 _MASK_PATTERNS = (
@@ -328,6 +330,22 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--mcode-timeout", type=int, default=MCODE_DEFAULT_TIMEOUT)
     parser.add_argument("--mcode-escalation", choices=["auto", "on", "off"], default="auto")
     parser.add_argument("--escalation-threshold", type=float, default=DEFAULT_ESCALATION_THRESHOLD)
+    # Three-model localization: cheap models from different vendors name the
+    # faulty code independently, and a judge model arbitrates when they differ.
+    # auto runs it only when a base URL and a credential are configured.
+    parser.add_argument("--triage-mode", choices=["off", "auto", "on"], default="auto")
+    parser.add_argument("--triage-base-url", default="")
+    parser.add_argument("--triage-auth-env", default="DASHSCOPE_API_KEY")
+    parser.add_argument("--triage-workers", default="")
+    parser.add_argument("--triage-judge-model", default="")
+    parser.add_argument("--triage-timeout", type=int, default=120)
+    # WeCom window: a vision model reads the messages, the picture is not kept.
+    parser.add_argument("--screen-mode", choices=["off", "auto", "on"], default="off")
+    parser.add_argument("--screen-app", default="")
+    parser.add_argument("--screen-model", default="")
+    # The pushed feedback text, rewritten by the judge model and re-checked.
+    parser.add_argument("--publish-mode", choices=["off", "auto", "on"], default="off")
+    parser.add_argument("--publish-model", default="")
     return parser.parse_args()
 
 
@@ -754,7 +772,7 @@ _IDENTIFIERS = (
     ("traceId", re.compile(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})(?![0-9A-Za-z])")),
     ("userId/customerId", re.compile(r"(?i)(?:user_?id|customer_?id|客户\s?i[cd]|客户编号|用户编号|uid)\s*[=:：是为]*\s*#?\s*(\d{5,10})")),
 )
-_EVIDENCE_FILES = ("request.json", "sls-query-result.json", "hplus-query-result.json", "hplus-query-error.json")
+_EVIDENCE_FILES = ("request.json", "sls-query-result.json", "hplus-query-result.json", "hplus-query-error.json", "wecom-window-text.md")
 _EVIDENCE_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".txt", ".py"}
 
 
@@ -824,7 +842,7 @@ def _unsupported_identifiers(corpus: str, *texts: str) -> list[str]:
 def _review_material(workdir: Path) -> str:
     """The evidence a reviewer may rely on, already masked, capped to keep the review affordable."""
     parts: list[str] = []
-    for name in ("request.json", "sls-query-result.json", "hplus-query-result.json"):
+    for name in ("request.json", "wecom-window-text.md", "sls-query-result.json", "hplus-query-result.json"):
         path = workdir / name
         if path.is_file():
             parts.append(f"### {name}\n{_read_text_cached(path)}")
@@ -832,6 +850,274 @@ def _review_material(workdir: Path) -> str:
     if len(text) > _REVIEW_EVIDENCE_CHARS:
         text = text[:_REVIEW_EVIDENCE_CHARS] + f"\n…(材料过长已截断，完整内容在工作目录的同名文件里)"
     return text
+
+
+# --- Extra signals: three-model localization, the WeCom window, the pushed text
+#
+# Nothing in this block may cost a task its result. Every failure is turned
+# into a record carrying a code, the Worker's own analysis is published
+# unchanged, and no credential is ever written to a file, a log line or a record.
+
+_EFFORTS = ("low", "medium", "high")
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    """Write a text file the way _atomic_json writes JSON: private and atomic."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        os.chmod(temp, 0o600)
+        handle.write(text)
+    os.replace(temp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _model_timeout(args: argparse.Namespace) -> int:
+    try:
+        return max(10, min(int(getattr(args, "triage_timeout", 120)), 600))
+    except (TypeError, ValueError):
+        return 120
+
+
+def _model_credential(args: argparse.Namespace, name: Any) -> str:
+    """The key for the extra models, read in memory only."""
+    variable = str(name or "").strip()
+    if not _AUTH_ENV_NAME.fullmatch(variable):
+        return ""
+    return _dotenv_value(args.hermes_home, variable)
+
+
+def _model_settings(value: str) -> dict[str, Any]:
+    """model|enable_thinking=true,reasoning_effort=low into what triage.chat takes."""
+    model, _, raw = str(value or "").strip().partition("|")
+    params: dict[str, Any] = {}
+    for item in raw.split(","):
+        name, separator, setting = item.partition("=")
+        name, setting = name.strip().lower(), setting.strip().lower()
+        if not separator:
+            continue
+        if name == "enable_thinking":
+            params[name] = setting in {"1", "true", "yes", "on"}
+        elif name == "reasoning_effort" and setting in _EFFORTS:
+            params[name] = setting
+    return {"model": model.strip(), "params": params}
+
+
+def _worker_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """The configured localization models, or the built-in one-per-vendor three."""
+    raw = str(getattr(args, "triage_workers", "") or "").strip()
+    if not raw:
+        return [dict(spec) for spec in triage.DEFAULT_WORKERS]
+    specs: list[dict[str, Any]] = []
+    if raw.startswith("["):
+        try:
+            listed = json.loads(raw)
+        except json.JSONDecodeError:
+            listed = []
+        for item in listed if isinstance(listed, list) else []:
+            if isinstance(item, str):
+                specs.append(_model_settings(item))
+            elif isinstance(item, dict) and str(item.get("model") or "").strip():
+                params = item.get("params") if isinstance(item.get("params"), dict) else {}
+                specs.append({
+                    "model": str(item["model"]).strip(),
+                    "params": {key: params[key] for key in ("enable_thinking", "reasoning_effort") if key in params},
+                })
+    else:
+        specs = [_model_settings(item) for item in raw.split(";") if item.strip()]
+    specs = [spec for spec in specs if spec["model"]]
+    return specs or [dict(spec) for spec in triage.DEFAULT_WORKERS]
+
+
+def _judge_spec(args: argparse.Namespace) -> dict[str, Any]:
+    raw = str(getattr(args, "triage_judge_model", "") or "").strip()
+    spec = _model_settings(raw) if raw else {}
+    return spec if spec.get("model") else dict(triage.DEFAULT_JUDGE)
+
+
+def _empty_triage(code: str) -> dict[str, Any]:
+    return {
+        "status": "failed", "error_code": code, "answered": 0,
+        "workers": [], "clusters": [], "top": None, "judge": {"status": "not_run"},
+    }
+
+
+def _triage(
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace,
+    repository_root: Path, corpus: str,
+) -> dict[str, Any] | None:
+    """Three models from three vendors localize the same evidence, in parallel.
+
+    The record is an extra signal: it is stored next to the result and shown to
+    the reviewer, and it never changes what the Worker concluded.
+    """
+    mode = str(getattr(args, "triage_mode", "auto") or "auto")
+    if mode == "off":
+        return None
+    path = workdir / "triage-result.json"
+    if path.is_file():
+        # A repair round asks again; the models already answered for this task.
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cached = None
+        if isinstance(cached, dict) and cached.get("status"):
+            return cached
+    base_url = str(getattr(args, "triage_base_url", "") or "").strip()
+    key = _model_credential(args, getattr(args, "triage_auth_env", ""))
+    if not base_url or not key:
+        if mode == "auto":
+            return None
+        record = _empty_triage("TRIAGE_NOT_CONFIGURED")
+        _atomic_json(path, record)
+        return record
+    _progress(args, "validating", "三个模型正在独立定位问题代码")
+    try:
+        record = triage.run(
+            task, corpus, base_url, key,
+            repository_root=repository_root,
+            identifier_check=lambda text: _unsupported_identifiers(corpus, text),
+            workers=_worker_specs(args),
+            judge=_judge_spec(args),
+            timeout=_model_timeout(args),
+        )
+    except Exception as exc:  # an extra signal must never fail the task
+        record = _empty_triage(str(getattr(exc, "code", "") or "TRIAGE_ERROR"))
+    record = mask_json(record)
+    _atomic_json(path, record)
+    return record
+
+
+def _triage_section(record: dict[str, Any] | None) -> str:
+    """The localization signal as a short section that reads as secondary."""
+    if not isinstance(record, dict):
+        return ""
+    status = str(record.get("status") or "")
+    if status in {"", "disabled"}:
+        return ""
+    answered = record.get("answered")
+    lines = [
+        "", "",
+        "## 三模型独立定位（附加信号）",
+        "三个不同厂商的模型各自只读材料、独立指出问题代码的位置，与本次分析相互独立。",
+        "它只是参考：不能替代材料，也不要因为它与结论不同就判本次分析有错。",
+        f"状态：{status}；给出候选的模型数：{answered if isinstance(answered, int) else 0}",
+    ]
+    for item in (record.get("clusters") or [])[:3]:
+        if not isinstance(item, dict):
+            continue
+        where = " ".join(part for part in (str(item.get("file") or ""), str(item.get("symbol") or ""), str(item.get("lines") or "")) if part)
+        notes = ",".join(str(note) for note in (item.get("notes") or []))
+        checked = "通过" if item.get("verified") else "未通过（" + notes + "）"
+        reason = " / ".join(str(value) for value in (item.get("reasons") or []))[:200]
+        count = len(item.get("models") or [])
+        lines.append(f"- {where}；{count} 个模型指向这里；校验：{checked}；依据：{reason}")
+    judge = record.get("judge")
+    if isinstance(judge, dict) and judge.get("status") == "ok":
+        decision = "证据不足，不下结论" if judge.get("insufficient") else "候选 " + str(judge.get("decision") or "")
+        reason = str(judge.get("reason") or "")[:200]
+        lines.append(f"裁定：{decision}；理由：{reason}")
+    return "\n".join(lines)
+
+
+def _capture_wecom_text(task: dict[str, Any], workdir: Path, args: argparse.Namespace) -> Path | None:
+    """Read the WeCom window once. Only the text is kept; the picture is not.
+
+    The picture lives in a private temporary directory for the length of one
+    call and never reaches the task directory, a log line or a record.
+    """
+    mode = str(getattr(args, "screen_mode", "off") or "off")
+    if mode == "off":
+        return None
+    path = workdir / "wecom-window-text.md"
+    if path.is_file():
+        return path
+    base_url = str(getattr(args, "triage_base_url", "") or "").strip()
+    key = _model_credential(args, getattr(args, "triage_auth_env", ""))
+    if not base_url or not key:
+        if mode == "on":
+            _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": "SCREEN_NOT_CONFIGURED"})
+        return None
+    app = str(getattr(args, "screen_app", "") or "").strip() or screen.DEFAULT_APP
+    model = str(getattr(args, "screen_model", "") or "").strip() or screen.DEFAULT_MODEL
+    _progress(args, "preparing", "正在读取企业微信窗口里的消息")
+    try:
+        text = screen.read_text(screen.capture(app), base_url, key, model, _model_timeout(args))
+    except Exception as exc:
+        _atomic_json(
+            workdir / "screen-result.json",
+            {"status": "failed", "error_code": str(getattr(exc, "code", "") or "SCREEN_ERROR")},
+        )
+        return None
+    body = mask_text(text).strip()
+    if not body:
+        _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": "SCREEN_EMPTY_READ"})
+        return None
+    _atomic_text(path, f"# 企业微信窗口文字\n\n应用：{app}\n\n{body}\n")
+    _atomic_json(workdir / "screen-result.json", {"status": "ok", "app": app, "model": model, "characters": len(body)})
+    return path
+
+
+def _publish_summary(
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace,
+    summary: str, result: str, corpus: str,
+) -> str:
+    """The feedback text as the judge model would word it, when that is safe.
+
+    The rewrite is checked exactly like an original result. When it fails any
+    check the Worker's own text is pushed, so a rewrite can never cost a task
+    its result or smuggle in a fact.
+    """
+    mode = str(getattr(args, "publish_mode", "off") or "off")
+    original = str(summary or "")
+    if mode == "off" or not original.strip():
+        return summary
+    base_url = str(getattr(args, "triage_base_url", "") or "").strip()
+    key = _model_credential(args, getattr(args, "triage_auth_env", ""))
+    if not base_url or not key:
+        return summary
+    model = str(getattr(args, "publish_model", "") or "").strip() or str(triage.DEFAULT_JUDGE["model"])
+    task_type = task.get("request", {}).get("task_type", "debug")
+    prompt = (
+        "把下面这段要发给提问者的处理结果，改写成同事之间说话的语气。\n"
+        "只调整措辞和语序，不得增加或删除事实、数字、结论、建议，不得出现原文里没有的订单号、姓名或术语。\n"
+        "不得出现 SLS、trace、调用链、代码路径、内部工具名。\n"
+        "只输出改写后的正文，不要标题，不要解释，不要引号。\n\n"
+        f"## 原文\n{original}"
+    )
+    _progress(args, "reporting", "正在生成推送文案")
+    try:
+        answer = triage.chat(
+            base_url, key, model, [{"role": "user", "content": prompt}],
+            triage.DEFAULT_JUDGE["params"], _model_timeout(args),
+        )
+    except Exception as exc:
+        _atomic_json(
+            workdir / "publish-result.json",
+            {"status": "failed", "model": model, "error_code": str(getattr(exc, "code", "") or "PUBLISH_ERROR")},
+        )
+        return summary
+    candidate = mask_text(answer).strip()
+    problems: list[str] = []
+    if not candidate or candidate == original:
+        problems.append("PUBLISH_UNCHANGED")
+    if _FEEDBACK_MARKER in candidate or _REPORT_MARKER in candidate:
+        problems.append("PUBLISH_PROTOCOL_MARKER")
+    problems += _validate_worker_result(task_type, candidate, result)
+    problems += _unsupported_identifiers(corpus, candidate, result)
+    if len(candidate) > max(300, int(len(original) * 1.5) + 60):
+        problems.append("PUBLISH_TOO_LONG")
+    if problems:
+        _atomic_json(workdir / "publish-result.json", {"status": "rejected", "model": model, "problems": problems[:5]})
+        return summary
+    _atomic_json(
+        workdir / "publish-result.json",
+        {"status": "ok", "model": model, "original": mask_text(original), "published": candidate},
+    )
+    return candidate
 
 
 # What a reviewer must not let through. In the lenient mode (the default) only
@@ -862,7 +1148,10 @@ _REVIEW_RULES_STRICT = (
 )
 
 
-def _review_prompt(task: dict[str, Any], workdir: Path, summary: str, report: str, strictness: str = "lenient") -> str:
+def _review_prompt(
+    task: dict[str, Any], workdir: Path, summary: str, report: str,
+    strictness: str = "lenient", triage_record: dict[str, Any] | None = None,
+) -> str:
     rules = _REVIEW_RULES_STRICT if strictness == "strict" else _REVIEW_RULES_LENIENT
     return (
         "你是 HLJ 排障结果的复核员。你没有参与分析，只依据下面给出的材料看这份结果。\n"
@@ -876,6 +1165,7 @@ def _review_prompt(task: dict[str, Any], workdir: Path, summary: str, report: st
         f"## 材料（已脱敏）\n{_review_material(workdir)}\n\n"
         f"## 待复核的反馈群摘要\n{summary}\n\n"
         f"## 待复核的研发群报告\n{report}"
+        + _triage_section(triage_record)
     )
 
 
@@ -931,6 +1221,7 @@ def _review(
     task: dict[str, Any], workdir: Path, args: argparse.Namespace,
     worker_home: Path, codex_home: Path, repository_root: Path,
     summary: str, report: str, route: dict[str, Any] | None,
+    triage_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One independent pass over a result before it is published.
 
@@ -944,7 +1235,8 @@ def _review(
     try:
         raw, _review_session = _run_zcode(
             task, workdir, args, worker_home, codex_home, repository_root,
-            prompt_override=_review_prompt(task, workdir, summary, report, strictness), route=route, review=True,
+            prompt_override=_review_prompt(task, workdir, summary, report, strictness, triage_record),
+            route=route, review=True,
         )
     except WorkerError as exc:
         return {**base, "summary": f"复核未能运行（{exc.code}），按运行时校验的结果发布。"}
@@ -2010,12 +2302,19 @@ def _validate_and_repair(
         runtime += _unsupported_identifiers(corpus, summary, report)
         if runtime:
             return summary, report, runtime, runtime, None
+        triage_record = _triage(task, workdir, args, repository_root, corpus)
         if not review_rounds:
-            return summary, report, [], [], _supervisor_disabled()
+            verdict = _supervisor_disabled()
+            if triage_record:
+                verdict["triage"] = triage_record
+            return summary, report, [], [], verdict
         _progress(args, "reviewing", "输出已通过运行时校验，正在进行独立复核")
         verdict = _review(
             task, workdir, args, worker_home, codex_home, repository_root, summary, report, route,
+            triage_record=triage_record,
         )
+        if triage_record:
+            verdict["triage"] = triage_record
         if verdict["status"] == "rejected":
             fixes = verdict["required_fixes"] or verdict["issues"] or ["结论缺乏材料支持"]
             return summary, report, [f"SUPERVISOR_REJECTED: {fix}" for fix in fixes[:5]], [], verdict
@@ -2038,6 +2337,7 @@ def _validate_and_repair(
                 "report_length": len(report),
                 "supervisor": (verdict or {}).get("status"),
                 "escalation": ((verdict or {}).get("escalation") or {}).get("status"),
+                "triage": ((verdict or {}).get("triage") or {}).get("status"),
             }
         )
         _atomic_json(workdir / "verification-attempts.json", {"task_type": task_type, "attempts": attempts})
@@ -2193,6 +2493,7 @@ def main() -> int:
         _atomic_json(workdir / "request.json", task["request"])
         _install_task_skill(workdir, plugin_dir, args.hermes_home)
         _install_code_context(workdir, repository_root)
+        _capture_wecom_text(task, workdir, args)
         query_env = _safe_env(worker_home, codex_home, args.auth_env, args.hermes_home, Path(args.zcode_data_dir).expanduser().resolve())
         query_env = _with_sls_key(query_env, plugin_dir, args.hermes_home)
         _query_hplus_customer(task, workdir, query_env, args)
@@ -2228,6 +2529,7 @@ def main() -> int:
             summary, notice = _unverified_summary(task, verdict)
             result = notice + "\n\n" + result
             _progress(args, "review_failed", "复核仍有疑点：结果不作为结论发布，已附复核意见转研发确认")
+        summary = _publish_summary(task, workdir, args, summary, result, _evidence_corpus(workdir))
         _progress(args, "reporting", "分析完成，正在发送反馈摘要和研发报告")
         _send_feedback_summary(args, task, summary, workdir)
         _send_deep_report(args, task, result, workdir, notice=notice)

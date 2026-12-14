@@ -56,6 +56,32 @@ plugins:
           # 并顺手把反馈群摘要改通顺（改写稿仍要过运行时校验才采用）。
           # strict：按全部标准判，不改写。
           supervisor_strictness: lenient
+          # 三模型并行定位：三家不同厂商的便宜模型各自只读材料、独立指出问题代码位置，
+          # 不一致时由裁定模型兜底判一次。auto 表示配置了密钥才跑；off 完全关闭。
+          # 结果只作为附加信号写进 triage-result.json，并作为复核参考，不改结论。
+          triage_mode: auto
+          # 只走阿里百炼官方兼容端点；密钥从 $HERMES_HOME/.env 读，不写进配置。
+          triage_base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+          triage_auth_env: DASHSCOPE_API_KEY
+          # 留空使用内置三家：deepseek-v4.1-flash-1017、qwen3.8-flash、ZHIPU/GLM-5.3-Flash。
+          # 多个用分号分隔，参数跟在竖线后，例如：
+          #   triage_workers: "deepseek-v4.1-flash-1017|enable_thinking=true,reasoning_effort=low;qwen3.8-flash|enable_thinking=true"
+          triage_workers: ""
+          # 留空使用内置裁定模型 glm-5.4（只在三家不一致或校验不过时兜底判一次）。
+          triage_judge_model: ""
+          triage_timeout: 120
+          # 企业微信窗口截屏：视觉模型读出窗口里的文字，截图不落盘，只把文字写进证据。
+          # off 关闭；auto 表示配置了接口地址和密钥才截；on 表示一定要截（失败也不影响任务）。
+          screen_mode: off
+          # 窗口所属应用名，留空默认「企业微信」。
+          screen_app: ""
+          # 留空使用内置 MiniMax/MiniMax-M4。
+          screen_model: ""
+          # 推送文案：裁定模型把反馈群摘要改写得更像同事说话，改写稿必须过运行时校验，
+          # 不过就推原文案。off 关闭；auto 表示配置了接口地址和密钥才改写。
+          publish_mode: off
+          # 留空使用内置 glm-5.4。
+          publish_model: ""
         response_policy:
           @HLJ_INCLUDE response_policy@
 

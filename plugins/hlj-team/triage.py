@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Three cheap models localize the same evidence in parallel; a judge arbitrates.
+
+The Worker keeps its own analysis. This module only adds an independent
+localization signal: models from different vendors read the same masked
+evidence and name the code they think is at fault. Where they agree the
+signal is strong; where they disagree a judge model picks the most credible
+candidate, and it may answer "not enough evidence" instead of guessing.
+
+Nothing here publishes anything. Credentials stay in memory: they are never
+written to a file, a log line or a returned record.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+from urllib import error as urlerror
+from urllib import request as urlrequest
+
+
+# One model per vendor on purpose: three models that learned from the same
+# data miss the same things, and a union of their answers gains nothing.
+DEFAULT_WORKERS: tuple[dict[str, Any], ...] = (
+    {"model": "deepseek-v4.1-flash-1017", "params": {"enable_thinking": True, "reasoning_effort": "low"}},
+    {"model": "qwen3.8-flash", "params": {"enable_thinking": True}},
+    {"model": "ZHIPU/GLM-5.3-Flash", "params": {"enable_thinking": True, "reasoning_effort": "low"}},
+)
+DEFAULT_JUDGE = {"model": "glm-5.4", "params": {"enable_thinking": True, "reasoning_effort": "high"}}
+
+MAX_CANDIDATES = 3
+EVIDENCE_CHARS = 12000
+ANSWER_TOKENS = 900
+
+_SECRET = re.compile(r"\b(?:sk|rk)-[A-Za-z0-9._-]{16,}\b")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+class TriageError(Exception):
+    """One model could not answer. The reason is a code, never a provider body."""
+
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(message or code)
+        self.code = code
+
+
+def _mask(value: str) -> str:
+    return _SECRET.sub("<api-key>", str(value or ""))
+
+
+def _endpoint(base_url: str) -> str:
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        raise TriageError("TRIAGE_NOT_CONFIGURED", "没有配置定位模型的接口地址。")
+    if not re.match(r"^https?://", base):
+        raise TriageError("TRIAGE_BAD_BASE_URL", "接口地址必须以 https:// 开头。")
+    host = base.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].lower()
+    if base.startswith("http://") and host not in _LOCAL_HOSTS:
+        raise TriageError("TRIAGE_INSECURE_BASE_URL", "接口地址必须使用 https，除非是本机地址。")
+    return base + "/chat/completions"
+
+
+def _post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+    request = urlrequest.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "hlj-team-triage/1",
+        },
+    )
+    try:
+        with urlrequest.urlopen(request, timeout=max(10, int(timeout))) as response:
+            body = response.read().decode("utf-8", "replace")
+    except urlerror.HTTPError as exc:
+        raise TriageError(f"HTTP_{exc.code}") from None
+    except urlerror.URLError as exc:
+        reason = _mask(str(getattr(exc, "reason", "") or ""))[:80]
+        raise TriageError("TRIAGE_NETWORK", reason) from None
+    except TimeoutError:
+        raise TriageError("TRIAGE_TIMEOUT") from None
+    except OSError as exc:
+        raise TriageError("TRIAGE_NETWORK", _mask(str(exc))[:80]) from None
+    try:
+        value = json.loads(body)
+    except json.JSONDecodeError:
+        raise TriageError("TRIAGE_BAD_RESPONSE", "接口返回的不是 JSON。") from None
+    if not isinstance(value, dict):
+        raise TriageError("TRIAGE_BAD_RESPONSE", "接口返回的不是 JSON 对象。")
+    return value
+
+
+def chat(base_url: str, api_key: str, model: str, messages: list[dict[str, str]],
+         params: dict[str, Any] | None = None, timeout: int = 120) -> str:
+    """One chat completion, returning the assistant text.
+
+    Thinking parameters differ per gateway. A gateway that rejects them
+    answers 400, so the call is retried once without them rather than losing
+    the model for the whole task.
+    """
+    if not api_key:
+        raise TriageError("TRIAGE_NO_CREDENTIAL", "没有找到定位模型的密钥。")
+    url = _endpoint(base_url)
+    payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": ANSWER_TOKENS}
+    if params:
+        payload.update(params)
+    try:
+        value = _post(url, api_key, payload, timeout)
+    except TriageError as exc:
+        if not params or exc.code != "HTTP_400":
+            raise
+        value = _post(url, api_key, {"model": model, "messages": messages, "max_tokens": ANSWER_TOKENS}, timeout)
+    choices = value.get("choices")
+    message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    text = str(content or "").strip()
+    if not text:
+        raise TriageError("TRIAGE_EMPTY_RESPONSE", "模型没有返回正文。")
+    return text
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    """The first JSON object in an answer, which may be wrapped in prose."""
+    stripped = str(text or "").strip()
+    start = stripped.find("{")
+    if start < 0:
+        return None
+    try:
+        value, _end = json.JSONDecoder().raw_decode(stripped, start)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def parse_candidates(text: str) -> list[dict[str, Any]]:
+    """The locations a model named, in the agreed shape."""
+    value = _json_object(text)
+    raw = value.get("candidates") if isinstance(value, dict) else None
+    if not isinstance(raw, list):
+        return []
+    candidates: list[dict[str, Any]] = []
+    for item in raw[:MAX_CANDIDATES]:
+        if not isinstance(item, dict):
+            continue
+        file = str(item.get("file") or "").strip()[:300]
+        symbol = str(item.get("symbol") or "").strip()[:200]
+        if not file and not symbol:
+            continue
+        confidence = item.get("confidence")
+        candidates.append({
+            "file": file,
+            "symbol": symbol,
+            "lines": str(item.get("lines") or "").strip()[:60],
+            "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
+            "reason": str(item.get("reason") or "").strip()[:300],
+        })
+    return candidates
+
+
+def parse_verdict(text: str, labels: list[str]) -> dict[str, Any] | None:
+    value = _json_object(text)
+    if not isinstance(value, dict):
+        return None
+    decision = str(value.get("decision") or "").strip().upper()
+    confidence = value.get("confidence")
+    return {
+        "decision": decision if decision in {*labels, "NONE"} else None,
+        "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
+        "insufficient": bool(value.get("insufficient")),
+        "reason": str(value.get("reason") or "").strip()[:400],
+    }
+
+
+def _key(file: str, symbol: str) -> tuple[str, str]:
+    return (file.strip().lstrip("./").lower(), symbol.strip().lower())
+
+
+def cluster(by_model: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The same location named by several models becomes one candidate."""
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for model, candidates in by_model.items():
+        for candidate in candidates:
+            key = _key(candidate["file"], candidate["symbol"])
+            group = groups.setdefault(key, {
+                "file": candidate["file"], "symbol": candidate["symbol"], "lines": candidate["lines"],
+                "models": [], "reasons": [],
+            })
+            if model not in group["models"]:
+                group["models"].append(model)
+            reason = candidate["reason"]
+            if reason and reason not in group["reasons"]:
+                group["reasons"].append(reason)
+    clusters = list(groups.values())
+    for group in clusters:
+        group["count"] = len(group["models"])
+    clusters.sort(key=lambda item: (-item["count"], item["file"], item["symbol"]))
+    return clusters
+
+
+def verify(clusters: list[dict[str, Any]], repository_root: Path | None,
+           identifier_check: Callable[[str], list[str]] | None) -> list[dict[str, Any]]:
+    """Check what can be checked without running anything.
+
+    The Worker is read-only, so a candidate cannot be proven by executing a
+    reproduction. What can be checked is whether the file it names exists in
+    the code snapshot and whether the identifiers it cites appear in the
+    evidence at all.
+    """
+    for group in clusters:
+        notes: list[str] = []
+        file = group["file"]
+        if repository_root is not None and file:
+            # A candidate may only name a path inside the snapshot: an absolute
+            # path, or one that climbs out of it, is not a location at all.
+            relative = Path(file)
+            inside = not relative.is_absolute() and ".." not in relative.parts
+            try:
+                found = inside and (repository_root / relative).is_file()
+            except OSError:
+                found = False
+            group["file_found"] = found
+            if not found:
+                notes.append("FILE_NOT_FOUND")
+        if identifier_check is not None:
+            missing = identifier_check(" ".join(group["reasons"]))
+            group["unsupported_identifiers"] = missing[:3]
+            if missing:
+                notes.append("UNSUPPORTED_IDENTIFIER")
+        group["verified"] = not notes
+        group["notes"] = notes
+    return clusters
+
+
+def _worker_prompt(evidence: str, question: str) -> str:
+    return (
+        "你是排障定位员。只依据下面的材料，指出最可能出错的代码位置。不要写补丁，不要调用工具，不要反问。\n"
+        "只输出一个 JSON 对象，不要输出其它文字：\n"
+        '{"candidates": [{"file": "代码快照里的相对路径", "symbol": "函数或类名", "lines": "起-止", '
+        '"confidence": 0 到 1 的数字, "reason": "一句话依据，引用材料里的原文"}]}\n'
+        f"最多 {MAX_CANDIDATES} 条，按可能性从高到低；材料不足以定位时返回空数组。\n\n"
+        f"## 问题\n{question}\n\n## 材料（已脱敏）\n{evidence}"
+    )
+
+
+def _judge_prompt(evidence: str, question: str, labelled: list[dict[str, Any]]) -> str:
+    listing = "\n".join(
+        f"- {item['label']}：{item['file'] or '（未给路径）'} {item['symbol']} {item['lines']}".rstrip()
+        + f"；{len(item['models'])} 个模型指向这里；依据：{' / '.join(item['reasons'])[:300]}"
+        + (f"；校验：{'通过' if item.get('verified') else '未通过（' + ','.join(item.get('notes') or []) + '）'}")
+        for item in labelled
+    )
+    return (
+        "你是排障定位的裁定员。下面几个候选位置来自不同的模型，你不知道哪个模型给了哪个候选。"
+        "只依据材料判断哪一个最可信；材料不足以判断时必须承认，不要猜。\n"
+        "只输出一个 JSON 对象：\n"
+        '{"decision": "候选的字母，或 none", "confidence": 0 到 1 的数字, '
+        '"insufficient": true 或 false, "reason": "一两句话，说明凭什么选它或为什么判不了"}\n\n'
+        f"## 问题\n{question}\n\n## 候选\n{listing}\n\n## 材料（已脱敏）\n{evidence}"
+    )
+
+
+def _question(task: dict[str, Any]) -> str:
+    request = task.get("request") or {}
+    parts = [str(request.get("question") or "").strip(), f"服务：{request.get('service') or ''}", f"环境：{request.get('environment') or ''}"]
+    return "；".join(part for part in parts if part)[:600]
+
+
+def run(
+    task: dict[str, Any],
+    evidence: str,
+    base_url: str,
+    api_key: str,
+    repository_root: Path | None = None,
+    identifier_check: Callable[[str], list[str]] | None = None,
+    workers: tuple[dict[str, Any], ...] | list[dict[str, Any]] = DEFAULT_WORKERS,
+    judge: dict[str, Any] | None = None,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Localize with every worker, cluster, verify, and judge only when needed.
+
+    The record is safe to store: it holds model names, locations and reasons,
+    never a credential or a raw provider body.
+    """
+    record: dict[str, Any] = {"status": "failed", "workers": [], "clusters": [], "top": None, "judge": {"status": "not_run"}}
+    text = str(evidence or "")
+    if len(text) > EVIDENCE_CHARS:
+        text = text[:EVIDENCE_CHARS] + "\n…(材料过长已截断)"
+    question = _question(task)
+    prompt = _worker_prompt(text, question)
+
+    def ask(spec: dict[str, Any]) -> dict[str, Any]:
+        entry: dict[str, Any] = {"model": str(spec.get("model") or ""), "status": "error", "candidates": []}
+        try:
+            answer = chat(base_url, api_key, entry["model"], [{"role": "user", "content": prompt}], spec.get("params"), timeout)
+        except TriageError as exc:
+            entry["error_code"] = exc.code
+            return entry
+        entry["candidates"] = parse_candidates(answer)
+        entry["status"] = "ok"
+        return entry
+
+    specs = [spec for spec in workers if str(spec.get("model") or "").strip()]
+    if not specs:
+        record["status"] = "disabled"
+        return record
+    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+        entries = list(pool.map(ask, specs))
+    record["workers"] = entries
+
+    answered = {entry["model"]: entry["candidates"] for entry in entries if entry["status"] == "ok" and entry["candidates"]}
+    record["answered"] = len(answered)
+    if len(answered) < 2:
+        # One model's opinion is not an independent signal, and a judge cannot
+        # turn it into one.
+        record["status"] = "insufficient"
+        return record
+
+    clusters = verify(cluster(answered), repository_root, identifier_check)
+    record["clusters"] = clusters
+    unanimous = clusters[0]["count"] == len(answered)
+    if unanimous and clusters[0].get("verified"):
+        record["status"] = "agreed"
+        record["top"] = clusters[0]
+        return record
+
+    judge_spec = judge or DEFAULT_JUDGE
+    labelled = [dict(item, label=chr(ord("A") + index)) for index, item in enumerate(clusters[:6])]
+    record["judge"] = {"status": "error", "model": str(judge_spec.get("model") or "")}
+    try:
+        answer = chat(
+            base_url, api_key, record["judge"]["model"],
+            [{"role": "user", "content": _judge_prompt(text, question, labelled)}],
+            judge_spec.get("params"), timeout,
+        )
+    except TriageError as exc:
+        record["judge"]["error_code"] = exc.code
+        record["status"] = "conflict"
+        return record
+    verdict = parse_verdict(answer, [item["label"] for item in labelled])
+    if verdict is None or verdict["decision"] is None:
+        record["judge"]["error_code"] = "TRIAGE_BAD_VERDICT"
+        record["status"] = "conflict"
+        return record
+    record["judge"].update({"status": "ok", **verdict})
+    chosen = next((item for item in labelled if item["label"] == verdict["decision"]), None)
+    if verdict["insufficient"] or chosen is None:
+        record["status"] = "insufficient"
+        return record
+    record["status"] = "judged"
+    record["top"] = chosen
+    return record

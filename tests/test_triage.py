@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""The three-model localization, the WeCom window text and the pushed summary.
+
+None of these may cost a task its result, so most of these tests are about
+what happens when the extra signal fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+
+REQUEST = {
+    "task_type": "debug",
+    "environment": "prod",
+    "service": "order",
+    "question": "订单 C33012184nODXv2 付款失败",
+}
+SUMMARY = "已判断为 bugfix，已经帮你联系研发处理。"
+REPORT = (
+    "分类：bugfix\n\n根因：支付回调没有到达。\n\n"
+    "证据：日志显示订单 C33012184nODXv2 在 11:51 发起支付后没有回调。\n\n"
+    "影响：仅该订单。\n\n建议：研发核实回调链路。"
+)
+VALID_DEBUG_OUTPUT = f"===FEEDBACK===\n{SUMMARY}\n===REPORT===\n{REPORT}"
+
+
+def load(relative: str) -> types.ModuleType:
+    """Import a script from this repository under a throwaway module name."""
+    path = ROOT / relative
+    spec = importlib.util.spec_from_file_location(f"hlj_triage_{path.stem}", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def answer(*places: tuple[str, str]) -> str:
+    return json.dumps(
+        {
+            "candidates": [
+                {"file": file, "symbol": symbol, "lines": "10-20", "confidence": 0.8, "reason": "日志里出现该方法"}
+                for file, symbol in places
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+
+def judge(decision: str, insufficient: bool = False) -> str:
+    return json.dumps(
+        {"decision": decision, "confidence": 0.7, "insufficient": insufficient, "reason": "材料支持这个位置"},
+        ensure_ascii=False,
+    )
+
+
+class LocalizationTest(unittest.TestCase):
+    """Three vendors answer in parallel; a judge only speaks when they differ."""
+
+    def setUp(self) -> None:
+        self.triage = load("plugins/hlj-team/triage.py")
+        self.calls: list[str] = []
+        self.answers: dict[str, Any] = {}
+        self.real_chat = self.triage.chat
+        self.triage.chat = self._chat
+
+    def tearDown(self) -> None:
+        self.triage.chat = self.real_chat
+
+    def _chat(self, base_url: str, api_key: str, model: str, messages: list[dict[str, str]],
+              params: dict[str, Any] | None = None, timeout: int = 120) -> str:
+        self.calls.append(model)
+        value = self.answers.get(model, answer(("order/PayCallback.java", "onCallback")))
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def _run(self, **fields: Any) -> dict[str, Any]:
+        return self.triage.run(
+            {"request": dict(REQUEST)}, "证据：订单 C33012184nODXv2 没有回调",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1", "sk-testkey0123456789abcdef",
+            **fields,
+        )
+
+    def test_three_models_naming_one_place_are_accepted_without_a_judge(self) -> None:
+        record = self._run()
+        self.assertEqual(record["status"], "agreed")
+        self.assertEqual(record["top"]["count"], 3)
+        self.assertEqual(record["judge"]["status"], "not_run")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_a_split_answer_goes_to_the_judge_once(self) -> None:
+        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["glm-5.4"] = judge("A")
+        record = self._run()
+        self.assertEqual(record["status"], "judged")
+        self.assertEqual(record["top"]["file"], "order/PayCallback.java")
+        self.assertEqual(self.calls.count("glm-5.4"), 1)
+
+    def test_the_judge_may_say_there_is_not_enough_evidence(self) -> None:
+        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["glm-5.4"] = judge("NONE", insufficient=True)
+        record = self._run()
+        self.assertEqual(record["status"], "insufficient")
+        self.assertIsNone(record["top"])
+        self.assertTrue(record["judge"]["insufficient"])
+
+    def test_one_answer_is_not_an_independent_signal(self) -> None:
+        self.answers["qwen3.8-flash"] = self.triage.TriageError("HTTP_429")
+        self.answers["ZHIPU/GLM-5.3-Flash"] = self.triage.TriageError("TRIAGE_TIMEOUT")
+        record = self._run()
+        self.assertEqual(record["status"], "insufficient")
+        self.assertEqual(record["answered"], 1)
+        self.assertNotIn("glm-5.4", self.calls)
+
+    def test_a_failing_model_does_not_lose_the_others(self) -> None:
+        self.answers["qwen3.8-flash"] = self.triage.TriageError("HTTP_500")
+        record = self._run()
+        self.assertEqual(record["status"], "agreed")
+        self.assertEqual(record["top"]["count"], 2)
+        failed = [entry for entry in record["workers"] if entry["status"] == "error"]
+        self.assertEqual([entry["error_code"] for entry in failed], ["HTTP_500"])
+
+    def test_a_broken_verdict_is_a_conflict_not_a_guess(self) -> None:
+        self.answers["ZHIPU/GLM-5.3-Flash"] = answer(("order/PayRetry.java", "retry"))
+        self.answers["glm-5.4"] = "我觉得是 A"
+        record = self._run()
+        self.assertEqual(record["status"], "conflict")
+        self.assertIsNone(record["top"])
+        self.assertEqual(record["judge"]["error_code"], "TRIAGE_BAD_VERDICT")
+
+    def test_the_record_never_carries_the_credential(self) -> None:
+        record = self._run()
+        self.assertNotIn("sk-testkey0123456789abcdef", json.dumps(record, ensure_ascii=False))
+
+    def test_a_candidate_must_exist_in_the_snapshot_and_cite_real_identifiers(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "order").mkdir()
+            (root / "order" / "PayCallback.java").write_text("class PayCallback {}", encoding="utf-8")
+            clusters = self.triage.verify(
+                self.triage.cluster({
+                    "a": [{"file": "order/PayCallback.java", "symbol": "onCallback", "lines": "", "reason": "订单 C33012184nODXv2"}],
+                    "b": [{"file": "order/Missing.java", "symbol": "x", "lines": "", "reason": "订单 C9999abcdefgh"}],
+                    "c": [{"file": "../../etc/passwd", "symbol": "x", "lines": "", "reason": "订单 C33012184nODXv2"}],
+                }),
+                root,
+                lambda text: ["UNSUPPORTED_IDENTIFIER"] if "C9999abcdefgh" in text else [],
+            )
+        by_file = {item["file"]: item for item in clusters}
+        self.assertTrue(by_file["order/PayCallback.java"]["verified"])
+        self.assertEqual(by_file["order/Missing.java"]["notes"], ["FILE_NOT_FOUND", "UNSUPPORTED_IDENTIFIER"])
+        self.assertEqual(by_file["../../etc/passwd"]["notes"], ["FILE_NOT_FOUND"])
+        self.assertTrue(by_file["order/PayCallback.java"]["file_found"])
+
+    def test_only_https_or_a_local_host_is_accepted(self) -> None:
+        self.assertEqual(
+            self.triage._endpoint("https://dashscope.aliyuncs.com/compatible-mode/v1/"),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        )
+        self.assertEqual(self.triage._endpoint("http://127.0.0.1:8000/v1"), "http://127.0.0.1:8000/v1/chat/completions")
+        for bad in ("http://example.com/v1", "dashscope.aliyuncs.com/v1", ""):
+            with self.assertRaises(self.triage.TriageError):
+                self.triage._endpoint(bad)
+
+    def test_answers_wrapped_in_prose_are_still_read(self) -> None:
+        text = "好的，结果如下：\n" + answer(("a/B.java", "c")) + "\n以上。"
+        self.assertEqual(self.triage.parse_candidates(text)[0]["file"], "a/B.java")
+        self.assertEqual(self.triage.parse_candidates("没有 JSON"), [])
+        self.assertEqual(self.triage.parse_verdict("前缀 " + judge("B"), ["A", "B"])["decision"], "B")
+        self.assertIsNone(self.triage.parse_verdict(judge("Z"), ["A", "B"])["decision"])
+
+
+class WorkerSignalTest(unittest.TestCase):
+    """How the Worker uses the extra signals without ever losing its result."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.worker = load("plugins/hlj-team/bin/worker.py")
+        self.args = argparse.Namespace(
+            db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op",
+            hermes_home="", supervisor_max_rounds=0, supervisor_strictness="lenient",
+            triage_mode="auto", triage_base_url="", triage_auth_env="HLJ_TEST_TRIAGE_KEY",
+            triage_workers="", triage_judge_model="", triage_timeout=60,
+            screen_mode="off", screen_app="", screen_model="",
+            publish_mode="off", publish_model="",
+        )
+        (self.work / "request.json").write_text(json.dumps(REQUEST, ensure_ascii=False), encoding="utf-8")
+        self.task = {"request": dict(REQUEST)}
+        self.real = {
+            "run": self.worker.triage.run,
+            "chat": self.worker.triage.chat,
+            "capture": self.worker.screen.capture,
+            "read_text": self.worker.screen.read_text,
+            "triage": self.worker._triage,
+        }
+
+    def tearDown(self) -> None:
+        self.worker.triage.run = self.real["run"]
+        self.worker.triage.chat = self.real["chat"]
+        self.worker.screen.capture = self.real["capture"]
+        self.worker.screen.read_text = self.real["read_text"]
+        self.worker._triage = self.real["triage"]
+        os.environ.pop("HLJ_TEST_TRIAGE_KEY", None)
+        self.tmp.cleanup()
+
+    def _corpus(self) -> str:
+        return self.worker._evidence_corpus(self.work)
+
+    # --- localization -----------------------------------------------------
+
+    def test_the_mode_switches_the_signal_off(self) -> None:
+        self.args.triage_mode = "off"
+        self.assertIsNone(self.worker._triage(self.task, self.work, self.args, self.root, self._corpus()))
+        self.assertFalse((self.work / "triage-result.json").exists())
+
+    def test_auto_needs_both_an_endpoint_and_a_credential(self) -> None:
+        self.assertIsNone(self.worker._triage(self.task, self.work, self.args, self.root, self._corpus()))
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        self.assertIsNone(self.worker._triage(self.task, self.work, self.args, self.root, self._corpus()))
+        self.assertFalse((self.work / "triage-result.json").exists())
+
+    def test_on_reports_a_missing_configuration_instead_of_failing(self) -> None:
+        self.args.triage_mode = "on"
+        record = self.worker._triage(self.task, self.work, self.args, self.root, self._corpus())
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error_code"], "TRIAGE_NOT_CONFIGURED")
+
+    def test_a_bad_credential_name_is_never_read(self) -> None:
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+        self.args.triage_auth_env = "not a name"
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        self.assertIsNone(self.worker._triage(self.task, self.work, self.args, self.root, self._corpus()))
+
+    def test_the_models_answer_once_per_task_and_the_record_is_masked(self) -> None:
+        calls: list[str] = []
+
+        def fake_run(*_: Any, **__: Any) -> dict[str, Any]:
+            calls.append("run")
+            return {
+                "status": "agreed", "answered": 3, "workers": [], "judge": {"status": "not_run"},
+                "clusters": [{"file": "a.java", "symbol": "b", "lines": "", "models": ["m1"], "count": 1,
+                              "reasons": ["密钥 sk-testkey0123456789abcdef 出现在日志里"], "verified": True, "notes": []}],
+                "top": None,
+            }
+
+        self.worker.triage.run = fake_run
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+        first = self.worker._triage(self.task, self.work, self.args, self.root, self._corpus())
+        second = self.worker._triage(self.task, self.work, self.args, self.root, self._corpus())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(first, second)
+        stored = (self.work / "triage-result.json").read_text(encoding="utf-8")
+        self.assertNotIn("sk-testkey0123456789abcdef", stored)
+        self.assertIn("<api-key>", stored)
+
+    def test_a_broken_localization_never_raises(self) -> None:
+        def boom(*_: Any, **__: Any) -> dict[str, Any]:
+            raise RuntimeError("gateway exploded")
+
+        self.worker.triage.run = boom
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+        record = self.worker._triage(self.task, self.work, self.args, self.root, self._corpus())
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error_code"], "TRIAGE_ERROR")
+
+    def test_the_section_reads_as_secondary(self) -> None:
+        self.assertEqual(self.worker._triage_section(None), "")
+        self.assertEqual(self.worker._triage_section({"status": "disabled"}), "")
+        section = self.worker._triage_section({
+            "status": "judged", "answered": 3,
+            "clusters": [{"file": "order/PayCallback.java", "symbol": "onCallback", "lines": "10-20",
+                          "models": ["a", "b"], "reasons": ["日志里出现该方法"], "verified": False,
+                          "notes": ["FILE_NOT_FOUND"]}],
+            "judge": {"status": "ok", "decision": "A", "insufficient": False, "reason": "材料支持这个位置"},
+        })
+        self.assertIn("附加信号", section)
+        self.assertIn("order/PayCallback.java", section)
+        self.assertIn("未通过（FILE_NOT_FOUND）", section)
+        self.assertIn("裁定：候选 A", section)
+
+    def test_the_configured_models_are_parsed_and_the_defaults_hold(self) -> None:
+        self.assertEqual(
+            self.worker._model_settings("qwen3.8-flash|enable_thinking=true,reasoning_effort=low"),
+            {"model": "qwen3.8-flash", "params": {"enable_thinking": True, "reasoning_effort": "low"}},
+        )
+        self.assertEqual(self.worker._model_settings("m|enable_thinking=no,reasoning_effort=wild"),
+                         {"model": "m", "params": {"enable_thinking": False}})
+        self.assertEqual(len(self.worker._worker_specs(self.args)), 3)
+        self.args.triage_workers = "a;b|enable_thinking=true"
+        self.assertEqual([spec["model"] for spec in self.worker._worker_specs(self.args)], ["a", "b"])
+        self.args.triage_workers = "[]"
+        self.assertEqual(len(self.worker._worker_specs(self.args)), 3)
+        self.assertEqual(self.worker._judge_spec(self.args)["model"], "glm-5.4")
+        self.args.triage_judge_model = "glm-5.4|reasoning_effort=high"
+        self.assertEqual(self.worker._judge_spec(self.args)["params"], {"reasoning_effort": "high"})
+
+    # --- the pushed summary ----------------------------------------------
+
+    def test_the_summary_is_untouched_when_publishing_is_off(self) -> None:
+        self.assertEqual(self.worker._publish_summary(self.task, self.work, self.args, SUMMARY, REPORT, self._corpus()), SUMMARY)
+        self.assertFalse((self.work / "publish-result.json").exists())
+
+    def test_a_safe_rewrite_is_pushed(self) -> None:
+        self.args.publish_mode = "on"
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+        self.worker.triage.chat = lambda *a, **k: "这边已经按 bugfix 帮你联系研发处理了。"
+        pushed = self.worker._publish_summary(self.task, self.work, self.args, SUMMARY, REPORT, self._corpus())
+        self.assertEqual(pushed, "这边已经按 bugfix 帮你联系研发处理了。")
+        self.assertEqual(json.loads((self.work / "publish-result.json").read_text(encoding="utf-8"))["status"], "ok")
+
+    def test_a_rewrite_that_leaks_or_invents_is_dropped(self) -> None:
+        self.args.publish_mode = "on"
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+        for bad in (
+            "已经按 bugfix 处理，trace 里看到回调丢失。",
+            "已经按 bugfix 处理，订单 C9999abcdefgh 也受影响。",
+            "已经按 bugfix 处理。" + "补充说明。" * 200,
+            SUMMARY,
+            "",
+        ):
+            self.worker.triage.chat = lambda *a, **k: bad
+            pushed = self.worker._publish_summary(self.task, self.work, self.args, SUMMARY, REPORT, self._corpus())
+            self.assertEqual(pushed, SUMMARY, bad)
+
+    def test_a_failing_rewrite_keeps_the_original(self) -> None:
+        self.args.publish_mode = "on"
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+
+        def boom(*_: Any, **__: Any) -> str:
+            raise self.worker.triage.TriageError("HTTP_503")
+
+        self.worker.triage.chat = boom
+        self.assertEqual(self.worker._publish_summary(self.task, self.work, self.args, SUMMARY, REPORT, self._corpus()), SUMMARY)
+        self.assertEqual(json.loads((self.work / "publish-result.json").read_text(encoding="utf-8"))["error_code"], "HTTP_503")
+
+    # --- the WeCom window -------------------------------------------------
+
+    def test_the_window_is_not_read_when_the_mode_is_off(self) -> None:
+        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
+        self.assertFalse((self.work / "wecom-window-text.md").exists())
+
+    def test_a_missing_configuration_is_recorded_and_never_raises(self) -> None:
+        self.args.screen_mode = "on"
+        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
+        self.assertFalse((self.work / "wecom-window-text.md").exists())
+        self.assertEqual(json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))["error_code"], "SCREEN_NOT_CONFIGURED")
+
+    def test_only_the_text_of_the_window_is_kept(self) -> None:
+        self.args.screen_mode = "on"
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
+        self.worker.screen.read_text = lambda image, base_url, key, model, timeout: "客户说订单 C33012184nODXv2 付不了款，手机号 13800138000"
+        path = self.worker._capture_wecom_text(self.task, self.work, self.args)
+        self.assertIsNotNone(path)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("C33012184nODXv2", text)
+        self.assertNotIn("13800138000", text)
+        self.assertEqual(list(self.work.rglob("*.png")), [])
+        self.assertEqual(json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))["status"], "ok")
+
+    def test_a_failed_capture_costs_the_task_nothing(self) -> None:
+        self.args.screen_mode = "on"
+        self.args.triage_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        os.environ["HLJ_TEST_TRIAGE_KEY"] = "sk-testkey0123456789abcdef"
+
+        def boom(app: str) -> bytes:
+            raise self.worker.screen.ScreenError("SCREEN_WINDOW_NOT_FOUND")
+
+        self.worker.screen.capture = boom
+        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
+        self.assertFalse((self.work / "wecom-window-text.md").exists())
+        self.assertEqual(json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))["error_code"], "SCREEN_WINDOW_NOT_FOUND")
+
+    # --- the gate ---------------------------------------------------------
+
+    def test_the_signal_reaches_the_verdict_without_changing_the_result(self) -> None:
+        self.worker._triage = lambda *a, **k: {"status": "agreed", "answered": 3, "top": {"file": "a.java"}}
+        summary, report, _session, verdict = self.worker._validate_and_repair(
+            self.task, self.work, self.args, self.root, self.root, self.root, (VALID_DEBUG_OUTPUT, "session-1"),
+        )
+        self.assertEqual(summary, SUMMARY)
+        self.assertEqual(report, REPORT)
+        self.assertEqual(verdict["triage"]["status"], "agreed")
+        attempts = json.loads((self.work / "verification-attempts.json").read_text(encoding="utf-8"))["attempts"]
+        self.assertEqual(attempts[0]["triage"], "agreed")
+
+
+if __name__ == "__main__":
+    unittest.main()
