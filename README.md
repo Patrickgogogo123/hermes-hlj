@@ -209,6 +209,8 @@ MCode 的结果要过同样的运行时规则和标识符核对，才会顶替�
 | 情况 | 行为 |
 |---|---|
 | MCode 结果通过校验 | 采用 MCode 的结果，`final-result.json` 里 `supervisor.escalation.status` 记为 `replaced` |
+
+采用时 `supervisor.escalation` 还会带 `original_analysis` / `reanalysis`（各自从两轮报告里提取的分类和根因短摘）和 `root_cause_agrees`：两轮给出的根因是否一致。MCode 没过校验或运行失败时不写这三个字段。
 | MCode 输出不合协议或没过校验 | 保留原结果，记为 `rejected_output` |
 | MCode 找不到、超时、退出码非 0，或任务状态不是 `succeeded` | 保留原结果，记为 `failed`，原因写失败代码 |
 | 复核被关掉，或裁决里没有 `confidence` | 不介入 |

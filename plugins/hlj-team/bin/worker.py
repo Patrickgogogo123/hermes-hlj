@@ -1080,6 +1080,21 @@ def _run_mcode(
     return mask_text(output)
 
 
+def _analysis_fingerprint(report: str) -> dict[str, Any]:
+    """The comparable parts of one round's analysis.
+
+    Kept in the escalation record so the two rounds can be compared later
+    without re-reading either report: the classification and the stated root
+    cause, normalised so wording noise does not fake a disagreement.
+    """
+    category = "bugfix" if re.search(r"bugfix", report, re.IGNORECASE) else None
+    root_cause = None
+    match = re.search(r"(?:根因|原因|推测|假设)\s*[：:]\s*([^\n]{0,120})", report)
+    if match:
+        root_cause = re.sub(r"[\s，,。；;：:·]+", "", match.group(1)) or None
+    return {"category": category, "root_cause": root_cause}
+
+
 def _escalate(
     task: dict[str, Any], workdir: Path, args: argparse.Namespace, repository_root: Path,
     summary: str, report: str, verdict: dict[str, Any], corpus: str,
@@ -1116,6 +1131,12 @@ def _escalate(
         record.update({"status": "rejected_output", "reason": errors[:5]})
         _progress(args, "escalation_rejected", "MCode 的重分析没有通过校验，保留原结果")
         return summary, report, record
+    original_analysis = _analysis_fingerprint(report)
+    reanalysis = _analysis_fingerprint(new_report)
+    record["original_analysis"] = original_analysis
+    record["reanalysis"] = reanalysis
+    if original_analysis.get("root_cause") and reanalysis.get("root_cause"):
+        record["root_cause_agrees"] = original_analysis["root_cause"] == reanalysis["root_cause"]
     record["status"] = "replaced"
     _progress(args, "escalated", "MCode 独立重分析已通过校验，采用其结果")
     return new_summary, new_report, record

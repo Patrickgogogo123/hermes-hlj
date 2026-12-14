@@ -157,10 +157,21 @@ class EscalationGateTest(unittest.TestCase):
         self.assertIn("回调网关重试队列积压", report)
         self.assertNotIn("支付回调没有到达", report)
         self.assertEqual(verdict_value["escalation"]["status"], "replaced")
+        self.assertEqual(verdict_value["escalation"]["original_analysis"]["root_cause"], "支付回调没有到达")
+        self.assertEqual(verdict_value["escalation"]["reanalysis"]["root_cause"], "回调网关重试队列积压")
+        self.assertFalse(verdict_value["escalation"]["root_cause_agrees"])
         self.assertEqual(self._final()["supervisor"]["escalation"]["status"], "replaced")
         self.assertIn("独立重分析", self.mcode_prompts[0])
         attempts = json.loads((self.work / "verification-attempts.json").read_text(encoding="utf-8"))["attempts"]
         self.assertEqual(attempts[0]["escalation"], "replaced")
+
+    def test_matching_root_causes_are_marked_as_agreeing(self) -> None:
+        self.reviews.append(verdict(confidence=0.4))
+        self.mcode_answer = MCODE_OUTPUT.replace("回调网关重试队列积压", "支付回调没有到达")
+        _summary, report, _session, verdict_value = self._run()
+        self.assertEqual(verdict_value["escalation"]["status"], "replaced")
+        self.assertEqual(verdict_value["escalation"]["root_cause_agrees"], True)
+        self.assertEqual(verdict_value["escalation"]["original_analysis"]["category"], "bugfix")
 
     def test_an_invalid_mcode_answer_keeps_the_first_result(self) -> None:
         self.reviews.append(verdict(confidence=0.4))
