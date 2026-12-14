@@ -260,6 +260,11 @@ class RunTest(unittest.TestCase):
         log = self.config["data_dir"] / "logs" / f"{task_id}.log"
         self.assertTrue(log.is_file())
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        # The supervisor leaves a moment after its Worker has recorded the result; on a busy
+        # machine that moment can outlast the wait for the task's status.
+        deadline = time.time() + 20.0
+        while launcher.supervisor_alive(self.config, task_id) and time.time() < deadline:
+            time.sleep(0.05)
         self.assertFalse(launcher.supervisor_alive(self.config, task_id))
 
     def test_a_vanished_worker_is_restarted_and_the_restart_is_counted(self) -> None:

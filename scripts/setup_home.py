@@ -42,6 +42,7 @@ DEFAULT_PROVIDER_ID = "bigmodel-api"
 
 
 def load_dotenv(path: Path) -> dict[str, str]:
+    """Every key of a .env file; the first definition of a key wins, as the Worker and the launcher read it."""
     values: dict[str, str] = {}
     if not path.is_file():
         return values
@@ -57,7 +58,7 @@ def load_dotenv(path: Path) -> dict[str, str]:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
-        values[key.strip()] = value
+        values.setdefault(key.strip(), value)
     return values
 
 

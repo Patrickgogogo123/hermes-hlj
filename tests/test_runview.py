@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import types
@@ -64,6 +65,17 @@ def step(view: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 class TimeTest(unittest.TestCase):
+    def test_every_stage_the_worker_reports_by_name_belongs_to_a_step(self) -> None:
+        # A stage the view does not know would be narrated under a bare "进度"; a new one must be placed here.
+        tree = ast.parse((ROOT / "plugins" / "hlj-team" / "bin" / "worker.py").read_text(encoding="utf-8"))
+        stages = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"_progress", "update_progress"} and len(node.args) >= 3:
+                argument = node.args[-2] if node.func.id == "update_progress" else node.args[1]
+                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                    stages.add(argument.value)
+        self.assertTrue(stages)
+        self.assertEqual(sorted(stages - set(runview.STAGE_STEP)), [])
     def test_a_time_without_a_zone_is_read_as_utc_and_shown_in_beijing(self) -> None:
         parsed = runview.parse_time("2026-12-14T07:40:00")
         self.assertEqual(parsed, T0)

@@ -707,6 +707,14 @@ class AdoptHomeTest(unittest.TestCase):
             self.assertEqual(worker._dotenv_values(str(home)), {"A": "old-a", "B": "old-b"})
             self.assertEqual(load("plugins/hlj-team/launcher.py").load_env(home / ".env"), {"A": "old-a", "B": "old-b"})
 
+    def test_a_key_written_twice_is_read_the_same_way_by_everyone(self) -> None:
+        # The engine configuration is generated from what the installer reads; it must be the value the Worker gets.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / ".env").write_text("A=first\nA=second\n", encoding="utf-8")
+            self.assertEqual(self.module.load_dotenv(home / ".env"), {"A": "first"})
+            self.assertEqual(load("plugins/hlj-team/bin/worker.py")._dotenv_values(str(home)), {"A": "first"})
+
     def test_a_dry_run_names_what_would_travel_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

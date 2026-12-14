@@ -105,18 +105,22 @@ def check(home: Path, network: bool = False) -> list[Check]:
     add("PASS" if hplus else "WARN", "business API", "set" if hplus else "HLJ_HPLUS_COOKIE / HLJ_HPLUS_TOKEN missing: release timelines come from logs only")
 
     relay = str(os.environ.get("HLJ_RELAY_BASE_URL") or env.get("HLJ_RELAY_BASE_URL", "")).strip()
-    parsed = urlparse(relay)
-    if parsed.hostname and parsed.port:
+    try:
+        parsed = urlparse(relay)
+        port = parsed.port
+    except ValueError:
+        parsed, port = None, None
+    if parsed is not None and parsed.hostname and port:
         if network:
             try:
-                with socket.create_connection((parsed.hostname, parsed.port), timeout=5):
-                    add("PASS", "relay tcp", f"{parsed.hostname}:{parsed.port}")
+                with socket.create_connection((parsed.hostname, port), timeout=5):
+                    add("PASS", "relay tcp", f"{parsed.hostname}:{port}")
             except OSError as exc:
-                add("FAIL", "relay tcp", f"{parsed.hostname}:{parsed.port} {exc}")
+                add("FAIL", "relay tcp", f"{parsed.hostname}:{port} {exc}")
         else:
             add("PASS", "relay url", relay)
     elif relay:
-        add("WARN", "relay url", f"{relay} has no port; add one to probe it with --network")
+        add("WARN", "relay url", f"{relay} is not an address with a port; fix it in .env")
     else:
         add("INFO", "relay url", "none: the ZCode engine uses the desktop ZCode's model settings")
 

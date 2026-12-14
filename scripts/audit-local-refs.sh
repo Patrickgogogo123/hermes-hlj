@@ -12,9 +12,11 @@ patterns=(
   "43[.]98[.]178[.]166"
 )
 
+# In a linked worktree .git is a file that points at the main checkout by absolute path;
+# it is not part of the repository, so it is left out along with the directory.
 status=0
 for pattern in "${patterns[@]}"; do
-  if matches=$(grep -rInE --exclude-dir=.git --exclude-dir=tests --exclude-dir=vendor "$pattern" . 2>/dev/null); then
+  if matches=$(grep -rInE --exclude-dir=.git --exclude=.git --exclude-dir=tests --exclude-dir=vendor "$pattern" . 2>/dev/null); then
     printf 'forbidden local reference /%s/:\n%s\n\n' "$pattern" "$matches"
     status=1
   fi

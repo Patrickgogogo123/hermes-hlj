@@ -32,7 +32,7 @@ STAGE_STEP = {
     "preparing": "evidence", "sls_query": "evidence", "sls_ready": "evidence", "context_ready": "evidence",
     "provider_route": "analysis", "zcode_started": "analysis", "zcode_model": "analysis", "zcode_reasoning": "analysis",
     "zcode_tool": "analysis", "zcode_tool_done": "analysis", "zcode_response": "analysis", "zcode_result": "analysis",
-    "zcode_analysis": "analysis", "zcode_retry": "analysis", "repairing": "analysis", "worker_retry": "analysis",
+    "zcode_analysis": "analysis", "zcode_retry": "analysis", "repairing": "analysis", "worker_retry": "analysis", "provider_fallback": "analysis",
     "validating": "check",
     "review_started": "review", "reviewing": "review", "review_failed": "review",
     "mcode_started": "escalation", "escalation_review": "escalation", "escalated": "escalation",
