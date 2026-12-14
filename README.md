@@ -218,18 +218,29 @@ Worker 结束时会在输出末尾打一行任务回执。入口认出这是完�
 
 复核员的裁决里带一个 `confidence`（0 到 1）。低于阈值时，Worker 在发布前把这次任务交给 MiniMax MCode
 做一次**独立重分析**：新开一个无头会话（`mcode exec`），只给原始请求、日志和代码证据，不给上一轮结论。
-MCode 的结果要过同样的运行时规则和标识符核对，才会顶替原结果。
+MCode 的结果要过和第一轮一样的两道关——运行时规则和标识符核对，再加一次独立复核——才会顶替原结果。
+
+**它看不到上一轮写了什么。** 重分析不在任务目录里跑：Worker 另建一个私有目录，只放第一轮开始时就有的
+输入（`request.json`、日志和 H+ 查询结果、技能、附件截图）；任务目录里第一轮留下的东西一样都不带
+（修复过一轮的话，`verification-attempts.json` 里就存着上一轮的结论）。跑完，这个目录连同 MCode 写进去的
+东西一起删除。
 
 任何一步不成立都保留原结果，不会因为第二意见把任务卡住：
 
 | 情况 | 行为 |
 |---|---|
-| MCode 结果通过校验 | 采用 MCode 的结果，`final-result.json` 里 `supervisor.escalation.status` 记为 `replaced` |
-
-采用时 `supervisor.escalation` 还会带 `original_analysis` / `reanalysis`（各自从两轮报告里提取的分类和根因短摘）和 `root_cause_agrees`：两轮给出的根因是否一致。MCode 没过校验或运行失败时不写这三个字段。
-| MCode 输出不合协议或没过校验 | 保留原结果，记为 `rejected_output` |
-| MCode 找不到、超时、退出码非 0，或任务状态不是 `succeeded` | 保留原结果，记为 `failed`，原因写失败代码 |
+| MCode 结果通过校验和独立复核 | 采用 MCode 的结果，`supervisor.escalation.status` 记为 `replaced` |
+| MCode 输出不合协议或没过校验 | 保留原结果，记为 `rejected_output`，没过的是哪几条写在 `reason` |
+| 独立复核不认可 MCode 的结果 | 保留原结果，记为 `review_rejected`，复核意见在 `supervisor.escalation.review` |
+| 复核本身没能运行 | 保留原结果，记为 `review_unavailable`：没人看过的结论，不顶替一个被看过的 |
+| MCode 找不到、没有登录态、超时、退出码非 0 | 保留原结果，记为 `failed`，原因写失败代码 |
 | 复核被关掉，或裁决里没有 `confidence` | 不介入 |
+
+采用之后，随结果发布的复核结论（`supervisor.confidence` 等）描述的是**被采用的那份**，也就是 MCode 的
+重分析；复核员对第一轮结果的意见留在 `supervisor.escalation.original_review`。
+
+`supervisor.escalation` 还会带 `original_analysis` / `reanalysis`（各自从两轮报告里提取的分类和根因短摘）
+和 `root_cause_agrees`：两轮写出的根因字面上是否一致。没走到替换那一步时不写这几个字段。
 
 配置都在 `$HERMES_HOME/.env`：
 
@@ -242,9 +253,10 @@ MCode 的结果要过同样的运行时规则和标识符核对，才会顶替�
 | `HLJ_MCODE_PERMISSION` | `smart` | 传给 `mcode exec --permission`：`smart` / `full` / `off` |
 | `HLJ_MCODE_TIMEOUT` | `1800` | 单次重分析超时（秒） |
 
-前提是跑 Hermes 的那台机器上装了 MCode CLI 并登录过（`mcode login`）。MCode 用自己的数据目录保存登录态，
-所以它不像 ZCode/Codex 那样跑在隔离的 HOME 里，只继承 PATH、语言和代理设置；它的工作目录仍然是任务沙箱，
-提示词要求只读、不写代码仓库。`./doctor.sh` 不检查 MCode，没装时 `auto` 模式只是不介入。
+前提是跑 Hermes 的那台机器上装了 MCode CLI 并登录过（`mcode login`）。MCode 和 ZCode/Codex 一样跑在
+隔离的 HOME 里：它的登录态通过 `MINIMAX_DATA_DIR` 指过去，真实的家目录（密钥、Hermes 的 `.env`、各个
+会话库）不在它能碰到的范围里。给它的环境只有路径、语言、代理和日志查询密钥（同 ZCode，只在内存里传递，
+供它自己查一轮日志）。`./doctor.sh` 不检查 MCode，没装时 `auto` 模式只是不介入。
 
 ## 消息进来之后怎么走
 入口不判断一条消息是故障、使用咨询还是需求。这个判断以前由模型先做一次，测下来只有六成准，被误判成"使用咨询"的问题连日志都不会去查。现在：

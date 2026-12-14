@@ -84,8 +84,9 @@ Debian / Ubuntu：`sudo apt-get install -y git curl`。
 - 在这台机器上装好 MiniMax Code CLI，并执行一次 `mcode login`。登录态保存在 MCode 自己的数据目录
   （默认 `~/.minimax`，可用 `HLJ_MCODE_DATA_DIR` 指向别处）。
 - `mcode` 不在 PATH 里时，用 `HLJ_MCODE_BIN` 指向可执行文件。
-- MCode 要读自己的登录态，所以它不继承 Worker 的隔离 HOME，只继承 PATH、语言和代理设置；
-  工作目录仍然是任务沙箱。
+- MCode 和 ZCode/Codex 一样跑在 Worker 的隔离 HOME 里：登录态通过 `MINIMAX_DATA_DIR` 指向它自己的
+  数据目录，所以这个目录必须在（装好并登录过）。找不到时升级不介入，原因记为 `MCODE_DATA_DIR_MISSING`。
+- 重分析在另一个只放了输入的私有目录里跑，不碰任务目录里第一轮留下的东西。
 - `./doctor.sh` 不检查 MCode。
 
 ## 磁盘

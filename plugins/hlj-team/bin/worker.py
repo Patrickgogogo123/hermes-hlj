@@ -1506,29 +1506,48 @@ def _escalation_prompt(task: dict[str, Any], repository_root: Path, verdict: dic
     )
 
 
-def _mcode_env(args: argparse.Namespace) -> dict[str, str]:
-    """A minimal environment for the MCode CLI.
+def _mcode_data_dir(args: argparse.Namespace) -> Path:
+    """Where MCode keeps its login state and configuration.
 
-    MCode keeps its login state and configuration in its own data directory, so
-    it cannot run with the isolated HOME the ZCode/Codex engines get. Only
-    PATH, locale and proxy settings are handed over from the Worker's
-    environment.
+    Resolved with the Worker's own HOME, before the environment handed to MCode
+    gets its isolated one.
     """
+    configured = str(getattr(args, "mcode_data_dir", "") or "").strip()
+    return Path(configured or (Path.home() / ".minimax")).expanduser().resolve()
+
+
+def _mcode_env(args: argparse.Namespace, worker_home: Path, hermes_home: str) -> dict[str, str]:
+    """The isolated environment the ZCode/Codex engines get, with room for MCode's own state.
+
+    MCode reads its login state from MINIMAX_DATA_DIR when that is set and only
+    falls back to ~/.minimax, so it runs with the isolated HOME like the other
+    engines: the real home directory, with its keys and every session store,
+    stays out of reach. What it carries beyond that is the log-query key, in
+    memory only, because its instructions have it run a query round of its own.
+    """
+    data_dir = _mcode_data_dir(args)
+    if not data_dir.is_dir():
+        raise WorkerError(
+            "MCODE_DATA_DIR_MISSING",
+            "找不到 MCode 的数据目录（登录态）；请在这台机器上运行 mcode login，或用 HLJ_MCODE_DATA_DIR 指向它。",
+        )
+    tempdir = worker_home / "tmp"
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
-        "HOME": os.path.expanduser("~"),
+        "HOME": str(worker_home),
+        "TMPDIR": str(tempdir),
+        "TMP": str(tempdir),
+        "TEMP": str(tempdir),
         "LANG": os.environ.get("LANG", "en_US.UTF-8"),
         "LC_ALL": os.environ.get("LC_ALL", "en_US.UTF-8"),
         "TERM": "dumb",
+        "MINIMAX_DATA_DIR": str(data_dir),
     }
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
         value = os.environ.get(name)
         if value:
             env[name] = value
-    data_dir = str(getattr(args, "mcode_data_dir", "") or "").strip()
-    if data_dir:
-        env["MINIMAX_DATA_DIR"] = str(Path(data_dir).expanduser())
-    return env
+    return _with_sls_key(env, PLUGIN_DIR, hermes_home)
 
 
 def _parse_mcode_result(text: str) -> tuple[str, str]:
@@ -1546,18 +1565,45 @@ def _parse_mcode_result(text: str) -> tuple[str, str]:
     return str(value.get("status") or ""), str(value.get("output") or "")
 
 
+# What the first analysis started from, and so all the second one may see.
+_ESCALATION_INPUTS = ("request.json", "sls-query-result.json", "hplus-query-result.json", "hplus-query-error.json", "skills", "attachments")
+
+
+def _escalation_workspace(workdir: Path) -> Path:
+    """A private directory holding only what the first analysis started from.
+
+    The task directory keeps everything the first round produced, and after a
+    repair that includes its own conclusion in verification-attempts.json. The
+    second analysis runs next door, in a copy of the inputs alone.
+    """
+    sandbox = Path(tempfile.mkdtemp(prefix=".escalation-", dir=workdir.parent))
+    try:
+        for name in _ESCALATION_INPUTS:
+            source = workdir / name
+            if source.is_dir():
+                shutil.copytree(source, sandbox / name)
+            elif source.is_file():
+                shutil.copy2(source, sandbox / name)
+    except Exception:
+        shutil.rmtree(sandbox, ignore_errors=True)
+        raise
+    return sandbox
+
+
 def _run_mcode(
     task: dict[str, Any], workdir: Path, args: argparse.Namespace, repository_root: Path,
-    prompt_override: str | None = None,
+    worker_home: Path, prompt_override: str | None = None,
 ) -> str:
-    """One independent MCode turn: a fresh headless run inside the task sandbox."""
+    """One independent MCode turn: a fresh headless run in a copy of the inputs alone."""
     executable = _resolve_bin(getattr(args, "mcode_bin", ""))
     if not executable:
         raise WorkerError("MCODE_NOT_FOUND", "找不到 MCode CLI。请检查 worker.mcode_bin 或 HLJ_MCODE_BIN。")
+    env = _mcode_env(args, worker_home, str(getattr(args, "hermes_home", "") or ""))
     timeout = max(60, min(int(getattr(args, "mcode_timeout", MCODE_DEFAULT_TIMEOUT) or MCODE_DEFAULT_TIMEOUT), 7200))
+    sandbox = _escalation_workspace(workdir)
     argv = [
         executable, "exec",
-        "--cwd", str(workdir),
+        "--cwd", str(sandbox),
         "--output-format", "json",
         "--permission", str(getattr(args, "mcode_permission", "smart") or "smart"),
         "--prompt-mode", "work",
@@ -1567,13 +1613,15 @@ def _run_mcode(
     _progress(args, "mcode_started", "复核置信度偏低，正在交给 MCode 独立重分析")
     try:
         completed = subprocess.run(
-            argv, cwd=str(workdir), env=_mcode_env(args), stdin=subprocess.DEVNULL,
+            argv, cwd=str(sandbox), env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=timeout + 120, check=False,
         )
     except FileNotFoundError as exc:
         raise WorkerError("MCODE_NOT_FOUND", "找不到 MCode CLI；已保留原结果。") from exc
     except subprocess.TimeoutExpired as exc:
         raise WorkerError("MCODE_TIMEOUT", "MCode Worker 超时；已保留原结果。") from exc
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
     if completed.returncode != 0:
         _atomic_json(workdir / "mcode-error.json", {
             "returncode": completed.returncode,
@@ -1605,15 +1653,17 @@ def _analysis_fingerprint(report: str) -> dict[str, Any]:
 
 
 def _escalate(
-    task: dict[str, Any], workdir: Path, args: argparse.Namespace, repository_root: Path,
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace,
+    worker_home: Path, codex_home: Path, repository_root: Path,
     summary: str, report: str, verdict: dict[str, Any], corpus: str,
+    route: dict[str, Any] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Re-analyze from the original request and evidence when the reviewer is unsure.
 
     MCode starts a fresh run that never sees the first result. Its answer
-    replaces that result only when it passes the same deterministic checks;
-    otherwise the original stands, because a second opinion must never cost the
-    task its result.
+    replaces that result only when it clears the same two gates the first one
+    did, the runtime checks and an independent review; otherwise the original
+    stands, because a second opinion must never cost the task its result.
     """
     record: dict[str, Any] = {
         "status": "not_run",
@@ -1622,12 +1672,12 @@ def _escalate(
     }
     try:
         raw = _run_mcode(
-            task, workdir, args, repository_root,
+            task, workdir, args, repository_root, worker_home,
             prompt_override=_escalation_prompt(task, repository_root, verdict),
         )
     except WorkerError as exc:
         record.update({"status": "failed", "reason": exc.code})
-        _progress(args, "escalation_failed", "MCode 独立重分析未能完成，保留原结果")
+        _progress(args, "escalation_failed", f"MCode 独立重分析未能完成（{exc.code}），保留原结果")
         return summary, report, record
     try:
         new_summary, new_report = _parse_worker_result(raw)
@@ -1640,14 +1690,33 @@ def _escalate(
         record.update({"status": "rejected_output", "reason": errors[:5]})
         _progress(args, "escalation_rejected", "MCode 的重分析没有通过校验，保留原结果")
         return summary, report, record
+    _progress(args, "escalation_review", "MCode 的重分析已通过校验，正在独立复核")
+    review = _review(
+        task, workdir, args, worker_home, codex_home, repository_root, new_summary, new_report, route,
+        triage_record=verdict.get("triage"),
+    )
+    record["review"] = {name: review.get(name) for name in ("status", "confidence", "issues", "required_fixes", "summary")}
+    if review["status"] == "rejected":
+        record["status"] = "review_rejected"
+        _progress(args, "escalation_rejected", "MCode 的重分析没有通过独立复核，保留原结果")
+        return summary, report, record
+    if review["status"] != "passed":
+        # The reviewer itself did not run, so nobody has looked at this text: it does not
+        # replace a result that was reviewed, however unsure that review was.
+        record["status"] = "review_unavailable"
+        _progress(args, "escalation_rejected", "复核未能运行，无法确认 MCode 的重分析，保留原结果")
+        return summary, report, record
     original_analysis = _analysis_fingerprint(report)
     reanalysis = _analysis_fingerprint(new_report)
     record["original_analysis"] = original_analysis
     record["reanalysis"] = reanalysis
     if original_analysis.get("root_cause") and reanalysis.get("root_cause"):
         record["root_cause_agrees"] = original_analysis["root_cause"] == reanalysis["root_cause"]
+    # The verdict published with the result will describe the reanalysis; what the
+    # reviewer thought of the first result is kept here.
+    record["original_review"] = {name: verdict.get(name) for name in ("status", "confidence", "issues", "summary")}
     record["status"] = "replaced"
-    _progress(args, "escalated", "MCode 独立重分析已通过校验，采用其结果")
+    _progress(args, "escalated", "MCode 独立重分析已通过校验和独立复核，采用其结果")
     return new_summary, new_report, record
 
 
@@ -2741,9 +2810,18 @@ def _validate_and_repair(
             summary = _tidied_summary(task_type, summary, report, verdict, corpus)
         if _escalation_needed(verdict, args)[0]:
             summary, report, escalation = _escalate(
-                task, workdir, args, repository_root, summary, report, verdict, corpus,
+                task, workdir, args, worker_home, codex_home, repository_root,
+                summary, report, verdict, corpus, route,
             )
             verdict["escalation"] = escalation
+            review = escalation.get("review")
+            if escalation["status"] == "replaced" and review:
+                # What is published now is the reanalysis, so the verdict describes that
+                # text; the reviewer's opinion of the first result is in the escalation record.
+                for name in ("confidence", "issues", "required_fixes", "summary"):
+                    verdict[name] = review.get(name)
+                verdict["polished"] = False
+                verdict.pop("feedback_original", None)
         return summary, report, [], [], verdict
 
     def record(attempt: int, feedback: str, report: str, errors: list[str], verdict: dict[str, Any] | None, reflection: str = "") -> None:

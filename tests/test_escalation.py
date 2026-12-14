@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import tempfile
 import types
 import unittest
@@ -121,7 +122,8 @@ class EscalationGateTest(unittest.TestCase):
             mcode_timeout=600, mcode_escalation="on", escalation_threshold=0.7,
         )
         (self.work / "request.json").write_text(json.dumps(REQUEST), encoding="utf-8")
-        self.reviews: list[str] = []
+        self.reviews: list[Any] = []
+        self.review_prompts: list[str] = []
         self.mcode_prompts: list[str] = []
         self.mcode_answer: Any = MCODE_OUTPUT
         self.worker._run_zcode = self._fake_review
@@ -132,12 +134,18 @@ class EscalationGateTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def _fake_review(self, *_: Any, **__: Any) -> tuple[str, str]:
-        return (self.reviews.pop(0) if self.reviews else verdict(confidence=0.9)), "review-session"
+        self.review_prompts.append(str(__.get("prompt_override") or ""))
+        queued = self.reviews.pop(0) if self.reviews else verdict(confidence=0.9)
+        if isinstance(queued, Exception):
+            raise queued
+        return queued, "review-session"
 
     def _fake_repair(self, *_: Any, **__: Any) -> tuple[str, str]:
         return VALID_DEBUG_OUTPUT, "session-1"
 
-    def _fake_mcode(self, _task: Any, _workdir: Any, _args: Any, _root: Any, prompt_override: str = "", **__: Any) -> str:
+    def _fake_mcode(
+        self, _task: Any, _workdir: Any, _args: Any, _root: Any, _worker_home: Any, prompt_override: str = "", **__: Any,
+    ) -> str:
         self.mcode_prompts.append(prompt_override)
         if isinstance(self.mcode_answer, Exception):
             raise self.mcode_answer
@@ -180,6 +188,47 @@ class EscalationGateTest(unittest.TestCase):
         self.assertEqual(verdict_value["escalation"]["root_cause_agrees"], True)
         self.assertEqual(verdict_value["escalation"]["original_analysis"]["category"], "bugfix")
 
+    def test_the_reanalysis_is_reviewed_before_it_replaces_the_first_result(self) -> None:
+        self.reviews += [verdict(confidence=0.4), verdict(confidence=0.85)]
+        _summary, report, _session, verdict_value = self._run()
+        self.assertIn("回调网关重试队列积压", report)
+        self.assertEqual(len(self.review_prompts), 2)
+        # The second review looked at the reanalysis, not at the first result.
+        self.assertIn("回调网关重试队列积压", self.review_prompts[1])
+        self.assertNotIn("支付回调没有到达", self.review_prompts[1])
+        self.assertEqual(verdict_value["escalation"]["status"], "replaced")
+        # The verdict published with the result describes the text that is published.
+        self.assertEqual(verdict_value["confidence"], 0.85)
+        self.assertEqual(verdict_value["escalation"]["original_review"]["confidence"], 0.4)
+
+    def test_a_reanalysis_the_reviewer_rejects_keeps_the_first_result(self) -> None:
+        self.reviews += [
+            verdict(confidence=0.4),
+            json.dumps({
+                "passed": False, "confidence": 0.3, "issues": ["与日志矛盾：回调其实到达了"],
+                "required_fixes": ["核对回调日志"], "summary": "结论与材料矛盾",
+            }, ensure_ascii=False),
+        ]
+        _summary, report, _session, verdict_value = self._run()
+        self.assertIn("支付回调没有到达", report)
+        self.assertNotIn("回调网关重试队列积压", report)
+        self.assertEqual(verdict_value["escalation"]["status"], "review_rejected")
+        self.assertEqual(verdict_value["escalation"]["review"]["issues"], ["与日志矛盾：回调其实到达了"])
+        self.assertEqual(verdict_value["confidence"], 0.4)
+
+    def test_a_reanalysis_nobody_reviewed_does_not_replace_a_reviewed_result(self) -> None:
+        self.reviews += [verdict(confidence=0.4), self.worker.WorkerError("ZCODE_TIMEOUT", "ZCode Worker 超时；任务已标记失败。")]
+        _summary, report, _session, verdict_value = self._run()
+        self.assertIn("支付回调没有到达", report)
+        self.assertEqual(verdict_value["escalation"]["status"], "review_unavailable")
+        self.assertEqual(verdict_value["confidence"], 0.4)
+
+    def test_an_invalid_reanalysis_never_reaches_the_reviewer(self) -> None:
+        self.reviews.append(verdict(confidence=0.4))
+        self.mcode_answer = MCODE_OUTPUT.replace("证据：", "说明：")
+        self._run()
+        self.assertEqual(len(self.review_prompts), 1)
+
     def test_an_invalid_mcode_answer_keeps_the_first_result(self) -> None:
         self.reviews.append(verdict(confidence=0.4))
         self.mcode_answer = MCODE_OUTPUT.replace("证据：", "说明：")
@@ -201,3 +250,122 @@ class EscalationGateTest(unittest.TestCase):
         self.assertIn("支付回调没有到达", report)
         self.assertEqual(verdict_value["status"], "disabled")
         self.assertEqual(self.mcode_prompts, [])
+
+
+class McodeSandboxTest(unittest.TestCase):
+    """Where and how the second analysis runs: an isolated HOME, a copy of the inputs."""
+
+    FAKE_KEY = "0123456789abcdef" * 4
+    INPUTS = ["attachments", "request.json", "skills", "sls-query-result.json"]
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.work = self.root / "work" / "T1"
+        self.worker_home = self.root / "worker-home"
+        (self.worker_home / "tmp").mkdir(parents=True)
+        self.data_dir = self.root / "mcode-data"
+        self.data_dir.mkdir()
+        self.worker = load("plugins/hlj-team/bin/worker.py")
+        self.args = argparse.Namespace(
+            db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op",
+            mcode_bin="", mcode_data_dir=str(self.data_dir), mcode_permission="smart", mcode_timeout=300,
+            hermes_home=str(self.root / "hermes"), auth_env=[],
+        )
+        os.environ["AGENT_SCOPE_SLS_API_KEY"] = self.FAKE_KEY
+
+    def tearDown(self) -> None:
+        os.environ.pop("AGENT_SCOPE_SLS_API_KEY", None)
+        self.tmp.cleanup()
+
+    def _fill(self) -> None:
+        """A task directory as the first round leaves it: the inputs, and its own output."""
+        (self.work / "skills" / "sls-log-query").mkdir(parents=True)
+        (self.work / "attachments").mkdir()
+        (self.work / "request.json").write_text(json.dumps(REQUEST), encoding="utf-8")
+        (self.work / "sls-query-result.json").write_text('{"ok": true}', encoding="utf-8")
+        (self.work / "skills" / "sls-log-query" / "SKILL.md").write_text("# skill", encoding="utf-8")
+        (self.work / "attachments" / "screenshot.png").write_bytes(b"\x89PNG fake picture")
+        for name, body in (
+            ("triage-result.json", '{"top": "a.java"}'),
+            ("verification-attempts.json", '{"attempts": [{"feedback": "first round conclusion"}]}'),
+            ("reflection.json", '{"reflection": "…"}'),
+            ("provider-route.json", '{"route": "primary"}'),
+            ("notes.md", "first round scratch"),
+        ):
+            (self.work / name).write_text(body, encoding="utf-8")
+
+    def test_mcode_runs_with_the_isolated_home_and_its_own_data_dir(self) -> None:
+        env = self.worker._mcode_env(self.args, self.worker_home, self.args.hermes_home)
+        self.assertEqual(env["HOME"], str(self.worker_home))
+        self.assertNotEqual(env["HOME"], str(Path.home()))
+        self.assertEqual(env["MINIMAX_DATA_DIR"], str(self.data_dir))
+        # The one credential it needs for its own query round travels in memory.
+        self.assertEqual(env["AGENT_SCOPE_SLS_API_KEY"], self.FAKE_KEY)
+        for name in ("GLM_API_KEY", "CODEX_HOME", "ZCODE_DATA_BASE_DIR", "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"):
+            self.assertNotIn(name, env)
+
+    def test_the_data_directory_defaults_to_the_users_own_minimax(self) -> None:
+        self.args.mcode_data_dir = ""
+        self.assertEqual(self.worker._mcode_data_dir(self.args), (Path.home() / ".minimax").resolve())
+
+    def test_a_missing_data_directory_is_named_before_mcode_starts(self) -> None:
+        self.args.mcode_data_dir = str(self.root / "nowhere")
+        with self.assertRaises(self.worker.WorkerError) as caught:
+            self.worker._mcode_env(self.args, self.worker_home, self.args.hermes_home)
+        self.assertEqual(caught.exception.code, "MCODE_DATA_DIR_MISSING")
+
+    def test_the_second_analysis_is_given_the_inputs_and_nothing_else(self) -> None:
+        self._fill()
+        sandbox = self.worker._escalation_workspace(self.work)
+        self.assertEqual(sandbox.parent, self.work.parent)
+        self.assertNotEqual(sandbox, self.work)
+        self.assertEqual(sorted(item.name for item in sandbox.iterdir()), self.INPUTS)
+        self.assertTrue((sandbox / "skills" / "sls-log-query" / "SKILL.md").is_file())
+        self.assertEqual([item.name for item in (sandbox / "attachments").iterdir()], ["screenshot.png"])
+
+    def test_mcode_runs_in_the_copy_and_the_copy_is_removed_afterwards(self) -> None:
+        self._fill()
+        seen = self.root / "seen.json"
+        fake = self.root / "mcode"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "state = {\n"
+            "    'cwd': str(cwd), 'files': sorted(p.name for p in cwd.iterdir()),\n"
+            "    'home': os.environ.get('HOME'), 'data_dir': os.environ.get('MINIMAX_DATA_DIR'),\n"
+            "    'has_key': 'AGENT_SCOPE_SLS_API_KEY' in os.environ,\n"
+            "}\n"
+            "(cwd / 'mcode-scratch.txt').write_text('whatever MCode left behind')\n"
+            f"pathlib.Path({str(seen)!r}).write_text(json.dumps(state))\n"
+            f"print(json.dumps({{'status': 'succeeded', 'output': {MCODE_OUTPUT!r}}}, ensure_ascii=False))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake, 0o755)
+        self.args.mcode_bin = str(fake)
+        task = {"operation": "dispatch", "request": dict(REQUEST)}
+        output = self.worker._run_mcode(task, self.work, self.args, self.root, self.worker_home)
+        self.assertEqual(output, MCODE_OUTPUT)
+        state = json.loads(seen.read_text(encoding="utf-8"))
+        self.assertNotEqual(state["cwd"], str(self.work))
+        self.assertEqual(state["files"], self.INPUTS)
+        self.assertEqual(state["home"], str(self.worker_home))
+        self.assertEqual(state["data_dir"], str(self.data_dir))
+        self.assertTrue(state["has_key"])
+        # The copy, with whatever MCode wrote into it, is gone; the task directory is untouched.
+        self.assertFalse(Path(state["cwd"]).exists())
+        self.assertFalse((self.work / "mcode-scratch.txt").exists())
+        self.assertEqual(json.loads((self.work / "mcode-run.json").read_text(encoding="utf-8"))["status"], "succeeded")
+
+    def test_a_failed_mcode_run_still_removes_the_copy(self) -> None:
+        self._fill()
+        fake = self.root / "mcode"
+        fake.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(7)\n", encoding="utf-8")
+        os.chmod(fake, 0o755)
+        self.args.mcode_bin = str(fake)
+        task = {"operation": "dispatch", "request": dict(REQUEST)}
+        with self.assertRaises(self.worker.WorkerError) as caught:
+            self.worker._run_mcode(task, self.work, self.args, self.root, self.worker_home)
+        self.assertEqual(caught.exception.code, "MCODE_FAILED")
+        self.assertEqual(sorted(item.name for item in self.work.parent.iterdir()), ["T1"])
