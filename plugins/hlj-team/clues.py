@@ -1,12 +1,11 @@
-"""What a WeCom message already says about an incident: the order numbers and customers it names.
+"""What a question already says about an incident: the order numbers and customers it names.
 
-The people this bot serves are consultants (顾问). What they can see is when
+The people this pipeline serves are consultants (顾问). What they can see is when
 something happened, which customer it happened to (phone number, WeChat id,
 name) and the order number. They cannot see service names, environments,
 traceIds or raw logs.
 
-Both halves of the bot import this module: the Router plugin (as a package) and
-worker.py (as a plain script).
+worker.py loads this module as a plain script.
 """
 
 from __future__ import annotations

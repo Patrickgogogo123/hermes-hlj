@@ -1,10 +1,10 @@
 # 三模型并行定位与推送文案
 
 这两件事都是**附加信号**。任何一步失败都只会变成一条带错误码的记录，
-Worker 自己的结论照常发布；密钥只存在于内存里，不写进任何文件、日志或记录。
+Worker 自己的结论照常结案；密钥只存在于内存里，不写进任何文件、日志或记录。
 
-**不读桌面版企业微信。** 反馈群的消息只从无影云手机抓取；Worker 不截屏、不调用
-osascript，也不把窗口里的文字当证据（原先按屏幕坐标截取企业微信窗口的「窗口读取」信号已删除）。
+**不读任何聊天软件的窗口。** Worker 不截屏、不调用 osascript，也不把窗口里的文字当证据
+（原先按屏幕坐标截取企业微信窗口的「窗口读取」信号已删除）。它只看面板提交的问题和自己查到的日志、代码。
 
 ## 1. 三模型并行定位（triage）
 
@@ -47,9 +47,9 @@ Worker 的结论通过运行时校验后，三个来自不同厂商的便宜模�
 
 ## 2. 推送文案（publish）
 
-裁定模型把反馈群摘要改写成同事之间说话的语气。改写稿必须通过与原始结果完全
+裁定模型把给提问者看的摘要改写成同事之间说话的语气。改写稿必须通过与原始结果完全
 相同的校验（格式、长度、不得出现 SLS/trace/代码路径、不得出现材料里没有的标识符、
-不得比原文长太多）。任何一条不过，就推 Worker 自己的原文案。研发群报告不参与改写。
+不得比原文长太多）。任何一条不过，就用 Worker 自己的原文案。研发报告不参与改写。
 
 ## 3. 报错机制
 
@@ -57,11 +57,12 @@ Worker 的结论通过运行时校验后，三个来自不同厂商的便宜模�
 都要同时做到三件事：
 
 1. **实时播报**：进度里直接说「哪个环节、哪个模型、什么原因」，切换线路时带一句
-   「已自动切换到备用线路」。
+   「已自动切换到备用线路」。面板的任务对话里能看到这些播报。
 2. **落一条结构化记录**：追加到任务目录的 `signal-errors.json`（环节、模型、
    错误码、人话原因、备注），模型名和备注同样过脱敏。
-3. **进研发群报告**：任务结束时在研发群报告末尾追加「## 附加信号异常」小节，
-   逐条列出。**不进反馈群摘要**：提问者看到的那段话不暴露内部细节。
+3. **进研发报告**：任务结束时在研发报告末尾追加「## 附加信号异常」小节，
+   逐条列出。**不进给提问者的摘要**：提问者看到的那段话不暴露内部细节。
+   面板上两部分都在结论卡里，研发报告折叠着。
 
 覆盖的环节：三个定位模型、裁定模型、推送文案模型，
 以及 Worker 自己的主线路（失败、重试、切备用线路、最终失败）。
@@ -86,23 +87,25 @@ Worker 的结论通过运行时校验后，三个来自不同厂商的便宜模�
 不参与归类（页脚里出现 billing、quota 并不代表模型没额度）。
 
 报错只增加可见性，**不改变结论**：附加信号失败照旧只影响那一条信号，
-Worker 的结论照常发布。
+Worker 的结论照常结案。
 
 ## 配置
 
-`config/config.yaml.tpl` 的 `worker:` 下（也可用环境变量覆盖）：
+都在 `$HLJ_HOME/.env`（进程环境里的同名变量优先）：
 
-| 配置键 | 环境变量 | 默认 | 说明 |
-| --- | --- | --- | --- |
-| triage_mode | HLJ_TRIAGE_MODE | auto | off / auto / on；auto 表示有模型配好了端点和密钥才跑 |
-| triage_providers | — | 内置三个别名 | 别名 → base_url + auth_env |
-| triage_base_url | HLJ_TRIAGE_BASE_URL | https://dashscope.aliyuncs.com/compatible-mode/v1 | 只给没写 provider 的模型用；只接受 https，本机地址除外 |
-| triage_auth_env | HLJ_TRIAGE_AUTH_ENV | DASHSCOPE_API_KEY | 同上，密钥变量名，值从 `$HERMES_HOME/.env` 读 |
-| triage_workers | HLJ_TRIAGE_WORKERS | 空 | 留空用内置三家；多项用分号分隔，`模型@provider` 写在竖线前 |
-| triage_judge_model | HLJ_TRIAGE_JUDGE_MODEL | 空 | 留空用 `glm-5.4@zhipu` |
-| triage_timeout | HLJ_TRIAGE_TIMEOUT | 120 | 单次调用超时（秒），10–600 |
-| publish_mode | HLJ_PUBLISH_MODE | off | off / auto / on |
-| publish_model | HLJ_PUBLISH_MODEL | 空 | 留空用裁定模型 `glm-5.4@zhipu` |
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| HLJ_TRIAGE_MODE | auto | off / auto / on；auto 表示有模型配好了端点和密钥才跑 |
+| `HLJ_HOME/hlj-team/triage-providers.json` | 内置三个别名 | 别名 → base_url + auth_env，可以增补或替换内置别名 |
+| HLJ_TRIAGE_BASE_URL | https://dashscope.aliyuncs.com/compatible-mode/v1 | 只给没写 provider 的模型用；只接受 https，本机地址除外 |
+| HLJ_TRIAGE_AUTH_ENV | DASHSCOPE_API_KEY | 同上，密钥变量名，值从 `$HLJ_HOME/.env` 读 |
+| HLJ_TRIAGE_WORKERS | 空 | 留空用内置三家；多项用分号分隔，`模型@provider` 写在竖线前 |
+| HLJ_TRIAGE_JUDGE_MODEL | 空 | 留空用 `glm-5.4@zhipu` |
+| HLJ_TRIAGE_TIMEOUT | 120 | 单次调用超时（秒），10–600 |
+| HLJ_PUBLISH_MODE | off | off / auto / on |
+| HLJ_PUBLISH_MODEL | 空 | 留空用裁定模型 `glm-5.4@zhipu` |
+
+面板上，三模型定位是流水线里的一步；结论卡上带「三模型 agreed / conflict / insufficient」。
 
 `auto` 一律是「有端点和密钥才跑」，`on` 是「一定要跑，但失败不影响任务」。
 新增能力默认不会改变现有行为：triage 默认 auto（没密钥等于没开），publish

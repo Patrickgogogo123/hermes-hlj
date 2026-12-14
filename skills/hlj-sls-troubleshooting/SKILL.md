@@ -6,8 +6,8 @@ description: Use when 排查婚礼纪 HLJ 生产问题（SLS 日志/订单/客�
 # HLJ SLS 日志排查
 
 ## 服务名规则
-team_dispatch 的 service 不是中文业务名，是 k8s 容器名/logstore 名，如 `hplus`（CRM 后端）、`hlj-merchant`（商家客资）、`c-data-statistics`（C端行为数仓查询）。
-合法名可看仓库索引：`$HLJ_REPO_ROOT`（默认 `/opt/hlj/repos`；crm/hplus、交易财务/user-order、交易财务/finance-center 等，logstore 名≈仓库服务名）。
+任务的 service 不是中文业务名，是 k8s 容器名/logstore 名，如 `hplus`（CRM 后端）、`hlj-merchant`（商家客资）、`c-data-statistics`（C端行为数仓查询）。
+合法名可看仓库索引：`$HLJ_REPO_ROOT`（安装时探测，默认 `$HLJ_HOME/repos`；crm/hplus、交易财务/user-order、交易财务/finance-center 等，logstore 名≈仓库服务名）。
 项目: `k8s-log-c4306dc59264e45148271b7545dd0d228`（cn-hangzhou）。
 正式查询前先用 query-plan 校验路由，防止搜错库误判“没有日志”：
 `POST /hms/agentScope/appApi/sls/logs/query-plan  {"environment":"prod","service":"<名>","keyword":"probe"}`
@@ -20,11 +20,11 @@ team_dispatch 的 service 不是中文业务名，是 k8s 容器名/logstore 名
 只拿到后台截图、不知道是哪个系统时，按序做：
 1. 拿现象时间点（精确到秒）在 `app-prod` 共享库按业务词（线索/客资/活跃/Ingest…）搜前后几分钟窗口。
 2. 从命中日志抄 Java 类名/特征字段名（JobHandler、param 类、表名）。
-3. 用类名 grep `$HLJ_REPO_ROOT`（默认 `/opt/hlj/repos`） 定位服务仓库，再读该服务代码顺数据链路。
+3. 用类名 grep `$HLJ_REPO_ROOT` 定位服务仓库，再读该服务代码顺数据链路。
 界面文案（列名、渠道标签）大多不在前端代码里，别从截图猜页面——日志里的类名是唯一可靠锚点。
 
 ## 时间锚定检索法（先定窗口再搜）
-拿到问题先记三个时间：群里提问时刻 T_ask、截图显示的事件时刻 T_event、"今日"零点。窗口按此收窄，别上来就全天扫。
+拿到问题先记三个时间：提问时刻 T_ask（任务请求里的 reported_at）、截图显示的事件时刻 T_event、"今日"零点。窗口按此收窄，别上来就全天扫。
 - T_ask 往前 5~60 分钟：提问者刚看过那个页面，服务端日志里就有产生截图数据的**那次查询**（真实参数+标识符+服务名）。先在这个窄窗口搜截图中可见的非打码标识（customerId/线索ID/昵称/时间串）定位系统，比翻仓库猜快得多。
 - T_event 决定数据版本：明细是"行为小时+约1.5h"才同步（0点后的批次 0-9 点补同步）。T_ask 离 T_event 很近时明细可能还没同步，先查批次是否跑过，再下"丢数据"结论。
 - 打码手机号按后缀扫必空（已验证）；要搜换非打码标识，窗口用小时级 from/to。SLS 单次 50 条，窄窗口多轮迭代优于一次大窗口。
