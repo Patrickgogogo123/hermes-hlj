@@ -15,6 +15,7 @@ from typing import Any
 from urllib import request as urlrequest
 
 from . import clues
+from . import launcher
 from . import store
 
 
@@ -322,6 +323,7 @@ def _worker_config(ctx) -> dict[str, Any]:
     configured_mcode = str(ctx.get_config("worker.mcode_bin", "") or "").strip()
     default_repository = _env_or("HLJ_REPO_ROOT", str(_hermes_home() / "repos"))
     return {
+        "home": _hermes_home(),
         "data_dir": data_dir,
         "db": Path(str(ctx.get_config("worker.database", data_dir / "tasks.sqlite3"))).expanduser(),
         "work_root": Path(str(ctx.get_config("worker.workspace_root", data_dir / "work"))).expanduser(),
@@ -457,74 +459,7 @@ def _worker_pid_alive(task: dict[str, Any]) -> bool:
 
 
 def _start_worker(ctx, config: dict[str, Any], task_id: str, operation_id: str, session_id: str) -> tuple[bool, str | None, str]:
-    script = _PLUGIN_DIR / "bin" / "worker.py"
-    supervisor = _PLUGIN_DIR / "bin" / "supervisor.py"
-    paths = (config["db"], config["work_root"], config["worker_home"], config["codex_home"], config["zcode_data_dir"])
-    for path in paths:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700) if path == config["db"] else path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(path.parent if path == config["db"] else path, 0o700)
-        except OSError:
-            pass
-
-    argv = [
-        sys.executable,
-        str(script),
-        "--task-id", task_id,
-        "--operation-id", operation_id,
-        "--db", str(config["db"].resolve()),
-        "--work-root", str(config["work_root"].resolve()),
-        "--worker-home", str(config["worker_home"].resolve()),
-        "--codex-home", str(config["codex_home"].resolve()),
-        "--zcode-data-dir", str(config["zcode_data_dir"].resolve()),
-        "--plugin-dir", str(_PLUGIN_DIR),
-        "--repository-root", str(config["repository_root"].resolve()),
-        "--codex-bin", config["codex_bin"],
-        "--zcode-bin", config["zcode_bin"],
-        "--zcode-node-bin", config["zcode_node_bin"],
-        "--model", config["model"],
-        "--fallback-base-url", config["fallback_base_url"],
-        "--fallback-model", config["fallback_model"],
-        "--fallback-auth-env", config["fallback_auth_env"],
-        "--timeout", str(max(60, min(config["timeout"], 7200))),
-    ]
-    for name in _validated_auth_env(config["auth_env_vars"]):
-        argv.extend(["--auth-env", name])
-    argv.extend(["--hplus-base-url", config["hplus_base_url"]])
-    argv.extend(["--hplus-cookie-env", config["hplus_cookie_env"]])
-    argv.extend(["--hplus-token-env", config["hplus_token_env"]])
-    response_policy = config.get("response_policy") or {}
-    deep_target = str(response_policy.get("deep_analysis_group_id") or "").strip()
-    if deep_target:
-        argv.extend(["--deep-report-target", deep_target])
-    feedback_targets = response_policy.get("feedback_group_ids") or []
-    feedback_target = str(feedback_targets[0] if feedback_targets else "").strip()
-    if feedback_target:
-        argv.extend(["--feedback-group-id", feedback_target])
-    if config.get("hermes_bin"):
-        argv.extend(["--hermes-bin", str(config["hermes_bin"])])
-    argv.extend(["--hermes-home", str(_hermes_home())])
-    argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 0)), 2)))])
-    argv.extend(["--supervisor-strictness", "strict" if config.get("supervisor_strictness") == "strict" else "lenient"])
-    argv.extend(["--mcode-bin", str(config.get("mcode_bin", "") or "")])
-    argv.extend(["--mcode-data-dir", str(config.get("mcode_data_dir", "") or "")])
-    argv.extend(["--mcode-permission", _choice_or(config.get("mcode_permission"), ("smart", "full", "off"), "smart")])
-    argv.extend(["--mcode-timeout", str(max(60, min(_int_or(config.get("mcode_timeout"), 1800), 7200)))])
-    argv.extend(["--mcode-escalation", _choice_or(config.get("mcode_escalation"), ("auto", "on", "off"), "auto")])
-    argv.extend(["--escalation-threshold", str(_float_or(config.get("escalation_threshold"), 0.7))])
-    argv.extend(["--triage-mode", _choice_or(config.get("triage_mode"), ("off", "auto", "on"), "auto")])
-    argv.extend(["--triage-base-url", str(config.get("triage_base_url", "") or "")])
-    argv.extend(["--triage-auth-env", str(config.get("triage_auth_env", "") or "DASHSCOPE_API_KEY")])
-    argv.extend(["--triage-workers", str(config.get("triage_workers", "") or "")])
-    argv.extend(["--triage-providers", json.dumps(config.get("triage_providers") or {}, ensure_ascii=False)])
-    argv.extend(["--triage-judge-model", str(config.get("triage_judge_model", "") or "")])
-    argv.extend(["--triage-timeout", str(max(10, min(_int_or(config.get("triage_timeout"), 120), 600)))])
-    argv.extend(["--publish-mode", _choice_or(config.get("publish_mode"), ("off", "auto", "on"), "off")])
-    argv.extend(["--publish-model", str(config.get("publish_model", "") or "")])
-    for user_id in response_policy.get("full_answer_user_ids", []) or []:
-        if str(user_id).strip():
-            argv.extend(["--full-answer-user-id", str(user_id).strip()])
-
+    launcher.ensure_dirs(config)
     try:
         from gateway.session_context import async_delivery_supported
 
@@ -536,16 +471,17 @@ def _start_worker(ctx, config: dict[str, Any], task_id: str, operation_id: str, 
     # The terminal backend owns a persistent supervisor. It restarts only an
     # unexpectedly vanished Worker; handled Worker failures stay final and are
     # never published twice.
+    worker_argv = launcher.worker_command(config, task_id, operation_id)
     supervisor_argv = [
         sys.executable,
-        str(supervisor),
+        str(_PLUGIN_DIR / "bin" / "supervisor.py"),
         "--max-restarts", "2",
         "--task-id", task_id,
         "--operation-id", operation_id,
         "--db", str(config["db"].resolve()),
-        "--worker-script", str(script),
+        "--worker-script", worker_argv[1],
         "--",
-        *argv[2:],
+        *worker_argv[2:],
     ]
     command = shlex.join(supervisor_argv)
     try:
