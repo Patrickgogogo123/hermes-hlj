@@ -340,11 +340,35 @@ def alive(pid: Any) -> bool:
     if child is not None and child.poll() is not None:
         del _CHILDREN[number]
         return False
+    if os.name == "nt":
+        return _windows_alive(number)
     try:
         os.kill(number, 0)
     except OSError:
         return False
     return True
+
+
+def _windows_alive(number: int) -> bool:
+    """Whether a process is still running on Windows, without touching it.
+
+    There is no signal 0 there: os.kill ends the process instead of only asking,
+    so the handle is opened and its exit code read. A process that may not be
+    opened is taken for alive: not knowing must never end a run.
+    """
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, number)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def collect_children() -> None:

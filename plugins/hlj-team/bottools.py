@@ -57,6 +57,12 @@ _DANGEROUS = re.compile(
 _INTERNAL = re.compile(r"(?i:\b(?:sls|trace_?id)\b)|(?:^|[\s(（])[\w./-]+\.(?:java|kt|py|go|ts|js)\b")
 
 
+def _cut(text: Any, limit: int) -> str:
+    """A record shorter than what was said, marked so that it reads as cut."""
+    words = str(text or "")
+    return words if len(words) <= limit else words[: limit - 1].rstrip() + "…"
+
+
 def _short(text: Any, limit: int = 400) -> str:
     return str(text or "").strip()[:limit]
 
@@ -459,8 +465,9 @@ class Toolbox:
         )
         botstore.append(self.db, self.chat_id, "card", None, {"card": "ask", "ask": ask["id"]})
         if self.number is not None:
-            botstore.set_status(self.db, self.number, "needs_you", {"kind": "bot", "bot": self.bot["id"]}, note=question[:200])
-            botstore.set_item(self.db, self.number, wait_event=f"{self.bot['name']} 有问题要你回答：{question[:120]}")
+            # Cut with a mark, so a reader can tell that the record is shorter than the question.
+            botstore.set_status(self.db, self.number, "needs_you", {"kind": "bot", "bot": self.bot["id"]}, note=_cut(question, 200))
+            botstore.set_item(self.db, self.number, wait_event=f"{self.bot['name']} 有问题要你回答：{_cut(question, 120)}")
         self.finished, self.outcome = True, f"我有个问题要你回答：{question}"
         return {"ok": True, "detail": question[:120], "ask": ask["id"]}
 

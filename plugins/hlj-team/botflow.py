@@ -44,7 +44,7 @@ def dispatch(config: Mapping[str, Any], number: int) -> list[dict[str, Any]]:
     for bot_id in catalog.LOCATORS:
         chat = botstore.item_chat(db, bot_id, number, f"#{number} · {item['title']}")
         botstore.append(db, chat["id"], "message", "request", {
-            "text": f"M4 派来一件事：{item['title']}。查日志、查数仓、读代码，交一份你自己的报告。",
+            "text": f"派给你一件事：{item['title']}。查日志、查数仓、读代码，交一份你自己的报告。",
             "from": "m4", "item": number,
         })
         botstore.add_event(db, number, "handoff", {"kind": "bot", "bot": "m4"}, {"to": bot_id})
@@ -114,6 +114,42 @@ def start_judge(config: Mapping[str, Any], number: int, item: Mapping[str, Any] 
         botstore.set_item(db, number, wait_event=f"{_names(config, [catalog.JUDGE])} 没能启动")
         return {"state": "needs_you", "reason": "裁判没能启动"}
     return {"state": "judging", "turn": turn["id"]}
+
+
+def retry(config: Mapping[str, Any], number: int) -> dict[str, Any]:
+    """Start again every bot whose link on this item failed.
+
+    Each one gets a new request in the chat it already has and a new turn. The
+    item goes back to work; what happens next is left to converge, as it is
+    when a turn ends by itself.
+    """
+    db = config["bots_db"]
+    item = botstore.item(db, number)
+    if item is None:
+        return {"ok": False, "error": "没有找到这件事。"}
+    if item["status"] in botstore.CLOSED_STATUSES:
+        return {"ok": False, "error": "这件事已经关了，不能重试。"}
+    failed = [link for link in botstore.links(db, number=number) if link["state"] == "failed"]
+    if not failed:
+        return {"ok": False, "error": "这件事没有失败的环节可以重试。"}
+    started: list[dict[str, Any]] = []
+    for link in failed:
+        bot_id, role, chat_id = str(link["bot_id"]), str(link["role"]), str(link["chat_id"])
+        if role == "judge":
+            body = {"text": "上一次没能裁定。请重新对照三份报告裁定，并写出两段稿子。", "item": number}
+        else:
+            body = {"text": f"又派给你这件事：{item['title']}。上一次没有交成报告，请重新查日志、查数仓、读代码，交一份你自己的报告。", "from": "m4", "item": number}
+        botstore.append(db, chat_id, "message", "request", body)
+        botstore.set_link(db, number, bot_id, role, chat_id, "running")
+        turn = botstore.create_turn(db, chat_id, bot_id, role, origin="flow", item_number=number)
+        result = bothost.start(config, turn["id"])
+        if not result.get("ok"):
+            # A turn that could not start is ended right there, so the item is not kept waiting for it.
+            botstore.set_link(db, number, bot_id, role, chat_id, "failed", error_code="BOT_CRASHED")
+        started.append({"bot": bot_id, "role": role, "turn": turn["id"], "ok": bool(result.get("ok"))})
+    botstore.set_status(db, number, "working", {"kind": "owner"}, note="重试")
+    botstore.set_item(db, number, wait_event=None)
+    return {"ok": True, "item": number, "started": started}
 
 
 def _webhooks(config: Mapping[str, Any]) -> dict[str, str]:

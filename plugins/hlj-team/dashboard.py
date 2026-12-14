@@ -91,9 +91,14 @@ def _avatar_svg(bot: dict[str, Any]) -> str:
     avatar = str(bot.get("avatar") or "").strip()
     letter = (avatar if len(avatar) == 1 else str(bot.get("name") or "?")[:1]).upper()
     color = str(bot.get("color") or "#b3dbf4")
+    # A flat colour with a little light on top and shade below reads as a tile, not a swatch.
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="' + color + '"/>'
-        '<text x="64" y="88" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,sans-serif" font-size="66" font-weight="600" text-anchor="middle" fill="#1f2126">'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+        '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" stop-color="#fff" stop-opacity=".42"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/>'
+        '<stop offset="1" stop-color="#000" stop-opacity=".2"/></linearGradient></defs>'
+        '<rect width="128" height="128" rx="30" fill="' + color + '"/><rect width="128" height="128" rx="30" fill="url(#g)"/>'
+        '<text x="64" y="86" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,sans-serif" font-size="62" font-weight="700" text-anchor="middle" fill="#1f2126">'
         + letter + "</text></svg>"
     )
 
@@ -171,6 +176,29 @@ def bot_view(bot_id: str) -> dict[str, Any] | None:
         "bot": bothost.public(bot, None if DEMO else config),
         "chats": [chat for chat in rows["chats"] if chat["bot_id"] == bot_id],
         "home": botview.home(bot_id, listing, [row for row in botstore.automations(db) if row["bot_id"] == bot_id] if Path(db).exists() else [], now),
+    }
+
+
+def bot_dialogue(bot_id: str) -> dict[str, Any] | None:
+    """One bot's conversations with the other bots, newest item first."""
+    config, db = _config(), _db()
+    team = bothost.bots(config)
+    bot = next((entry for entry in team if entry["id"] == bot_id), None)
+    if bot is None:
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    if Path(db).exists():
+        links = botstore.links(db)
+        items = botstore.items(db, statuses=botstore.OPEN_STATUSES + botstore.CLOSED_STATUSES, limit=200)
+        turns = botstore.turns(db, statuses=botstore.TURN_STATES)
+        asks = botstore.asks(db, status=None)
+        journals = {str(link["chat_id"]): botstore.journal(db, str(link["chat_id"])) for link in links if link.get("chat_id")}
+    else:
+        items, links, turns, asks, journals = [], [], [], [], {}
+    return {
+        "bot": bothost.public(bot, None if DEMO else config),
+        "threads": botview.dialogue(bot_id, team, items, links, journals, turns, asks, now, _alive),
+        "now": now,
     }
 
 
@@ -288,6 +316,14 @@ def close_item(number: int, status: str, note: str = "") -> tuple[dict[str, Any]
     botstore.withdraw_asks(db, number)
     botstore.set_status(db, number, status, {"kind": "owner"}, note)
     return {"ok": True, "number": number, "status": status}, 200
+
+
+def retry_item(number: int) -> tuple[dict[str, Any], int]:
+    """Start again the bots whose link on this item failed."""
+    import botflow
+
+    answer = botflow.retry(_config(), number)
+    return answer, 200 if answer.get("ok") else 400
 
 
 def save_uploads(body: bytes, content_type: str) -> tuple[list[str], str | None]:
@@ -456,6 +492,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 _json(self, {"ok": True, "source": "demo" if DEMO else "live", "home": None if DEMO else str(HOME), "port": PORT})
                 return
+            if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "dialogue":
+                found = bot_dialogue(parts[2])
+                _json(self, found if found else {"error": "没有这个 bot。"}, 200 if found else 404)
+                return
             if len(parts) == 3 and parts[:2] == ["api", "bots"]:
                 found = bot_view(parts[2])
                 _json(self, found if found else {"error": "没有这个 bot。"}, 200 if found else 404)
@@ -556,6 +596,8 @@ class Handler(BaseHTTPRequestHandler):
                     answer, status = close_item(number, "canceled", str(payload.get("reason") or "")[:300])
                 elif action == "done":
                     answer, status = close_item(number, "done", "你标记为已完成")
+                elif action == "retry":
+                    answer, status = retry_item(number)
                 else:
                     answer, status = {"ok": False, "error": "没有这个操作。"}, 404
                 _json(self, answer, status)
@@ -591,6 +633,7 @@ def snapshot(destination: Path) -> None:
     db = _db()
     for bot in bothost.bots(_config()):
         answers[f"/api/bots/{bot['id']}"] = bot_view(bot["id"])
+        answers[f"/api/bots/{bot['id']}/dialogue"] = bot_dialogue(bot["id"])
     for chat in botstore.chats(db):
         answers[f"/api/chats/{chat['id']}"] = chat_view(chat["id"])
     for number in [item["number"] for item in botstore.items(db, statuses=botstore.OPEN_STATUSES + botstore.CLOSED_STATUSES)]:

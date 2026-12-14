@@ -145,7 +145,7 @@ def _locate(db: Path, number: int, bot_id: str, title: str, reports: dict[str, d
         {"name": "code_search", "label": "搜代码 · CustomerOrderFacade", "state": "completed", "ms": 240, "detail": "3 个文件命中"},
         {"name": "code_read", "label": "读代码 · CustomerOrderFacade.java 120-170", "state": "completed", "ms": 120, "detail": ""},
     ]
-    chat_id = _request(db, bot_id, number, f"M4 派来一件事：{title}。查日志、查数仓、读代码，交一份你自己的报告。", "m4")
+    chat_id = _request(db, bot_id, number, f"派给你一件事：{title}。查日志、查数仓、读代码，交一份你自己的报告。", "m4")
     botstore.add_event(db, number, "handoff", {"kind": "bot", "bot": "m4"}, {"to": bot_id})
     if question:
         botstore.set_link(db, number, bot_id, "locator", chat_id, "running")
@@ -202,7 +202,7 @@ def _locators() -> tuple[str, ...]:
 def _scan(db: Path, labels: tuple[str, ...], *, live: bool = False) -> dict[str, Any]:
     """M4 at work in a group: a screenshot, a scroll, another screenshot."""
     chat = botstore.home_chat_id("m4")
-    turn = botstore.create_turn(db, chat, "m4", "intake", origin="owner")
+    turn = botstore.create_turn(db, chat, "m4", "intake", origin="automation")
     botstore.claim_turn(db, turn["id"], next(_fake_pids))
     for index, label in enumerate(labels):
         if live and index == len(labels) - 1:
@@ -228,7 +228,6 @@ def write(db: Path) -> None:
     with CLOCK:
         # --- a day ago: the item that went all the way
         CLOCK.back(26 * 3600)
-        botstore.append(db, m4, "message", "owner", {"text": "扫一下两个群"})
         first_scan = _scan(db, ("截图 · 门店新系统-反馈群", "往上滚一屏", "截图 · 点开图片", "关闭图片预览"))
         first = botstore.create_item(
             db, "m4", m4, "付款页提示开户行不存在", description="五月：付款平台报「开户行不存在，请获取准确网点名称」，填的是杭州某支行的俗称。",
@@ -273,7 +272,6 @@ def write(db: Path) -> None:
 
         # --- three hours ago: waiting for the owner's word on a push
         CLOCK.back(3 * 3600 + 600)
-        botstore.append(db, m4, "message", "owner", {"text": "扫一下两个群"})
         scan = _scan(db, ("截图 · 新云犀-使用反馈群", "往上滚一屏", "截图 · 点开图片", "关闭图片预览", "往上滚一屏", "截图 · 新云犀-使用反馈群"))
         pop = botstore.create_item(
             db, "m4", m4, "已推荐商家群内不弹消息", description="书瑶：推荐了商家，群里没有弹消息。截图里推荐记录是有的。", done_means="查清消息是没发出去，还是发了没收到",
@@ -296,16 +294,8 @@ def write(db: Path) -> None:
             botstore.record_push(db, pop["number"], target, drafts[draft], "draft")
         botstore.set_status(db, pop["number"], "needs_you", {"kind": "bot", "bot": "glm54"})
 
-        # --- a word in Qwen's own chat, answered
-        CLOCK.back(150 * 60)
-        qwen = botstore.home_chat_id("qwen")
-        botstore.append(db, qwen, "message", "owner", {"text": "你能查什么？"})
-        _turn(db, qwen, "qwen", "talk", None, [], "我能查 SLS 日志、数仓里的副本表和代码快照。把订单号、userId 或者报错里的词给我就行。", took=3)
-        botstore.mark_read(db, qwen)
-
         # --- two hours ago: a locator needs one detail
         CLOCK.back(125 * 60)
-        botstore.append(db, m4, "message", "owner", {"text": "门店群再看一眼"})
         scan = _scan(db, ("截图 · 门店新系统-反馈群", "往上滚一屏"))
         empty = botstore.create_item(db, "m4", m4, "订单 tab 显示为空", description="楼高：这个客户档案里订单 tab 是空的，客户说昨天下过单。", done_means="说清楚订单为什么没显示", context={"group": STORE, "reporter": "楼高", "happened_at": "11:20 左右"})
         _card(db, m4, empty)
@@ -319,7 +309,6 @@ def write(db: Path) -> None:
 
         # --- forty minutes ago: at work now
         CLOCK.back(2400)
-        botstore.append(db, m4, "message", "owner", {"text": "再扫一遍"})
         scan = _scan(db, ("截图 · 门店新系统-反馈群", "往上滚一屏", "截图 · 门店新系统-反馈群"))
         fresh = botstore.create_item(db, "m4", m4, "客户档案里搜不到刚建的客户", description="书瑶：刚在 CRM 里建的客户，档案页搜名字搜不到。", context={"group": STORE, "reporter": "书瑶", "happened_at": "刚才"})
         _card(db, m4, fresh)
@@ -330,5 +319,5 @@ def write(db: Path) -> None:
         _locate(db, fresh["number"], "glm", fresh["title"], ORDER_EMPTY, running=True)
         botstore.finish_turn(db, scan["id"], "done")
         _scan(db, ("截图 · 门店新系统-反馈群", "往上滚一屏"), live=True)
-    botstore.put_automation(db, "scan", "m4", "扫群", 120, "09:00", "21:00", "扫一下两个群", enabled=False)
+    botstore.put_automation(db, "scan", "m4", "扫群", 120, "09:00", "21:00", "读两个反馈群里的新消息，切成事项并派出去", enabled=False)
     botstore.set_automation(db, "scan", last_run_at=(datetime.now(timezone.utc) - timedelta(minutes=40)).isoformat(timespec="milliseconds"), last_result="读到 4 条，新建 2 件事")

@@ -426,3 +426,79 @@ def automations_view(rows: list[dict[str, Any]], now: Any = None) -> list[dict[s
             "next_clock": clock(row.get("next_run_at"), now) if enabled and row.get("next_run_at") else "",
         })
     return result
+
+
+# ---------------------------------------------------------------- what a bot said to the other bots
+
+def dialogue(
+    bot_id: str, bots: list[dict[str, Any]], item_list: list[dict[str, Any]], link_rows: list[dict[str, Any]],
+    journals: dict[str, list[dict[str, Any]]], turn_rows: list[dict[str, Any]], ask_rows: list[dict[str, Any]],
+    now: Any = None, alive: Callable[[Any], bool] | None = None, limit: int = 12,
+) -> list[dict[str, Any]]:
+    """What one bot said to the other bots, one thread per item, newest first.
+
+    Only words that passed between bots are kept. What a person wrote, and the
+    cards the page draws for a person, are left out: the team runs by itself.
+    A question a bot put to its owner is kept as a notice, not as a reply.
+    """
+    items = {item.get("number"): item for item in item_list}
+    turns_by_chat: dict[str, list[dict[str, Any]]] = {}
+    for turn in turn_rows:
+        turns_by_chat.setdefault(str(turn.get("chat_id") or ""), []).append(turn)
+    asks_by_chat: dict[str, list[dict[str, Any]]] = {}
+    for ask in ask_rows:
+        asks_by_chat.setdefault(str(ask.get("chat_id") or ""), []).append(ask)
+
+    def said(chat_id: str, speaker: str) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        for block in transcript(journals.get(chat_id) or [], turns_by_chat.get(chat_id, []), asks_by_chat.get(chat_id, []), now, alive):
+            if block["type"] == "message":
+                if block.get("role") == "owner":
+                    continue
+                who = block.get("from") if block.get("role") == "request" else speaker
+                blocks.append(dict(block, who=str(who or "flow")))
+            elif block["type"] == "turn":
+                blocks.append(dict(block, who=speaker))
+            elif block["type"] == "card" and block.get("card") == "ask" and block.get("question"):
+                blocks.append({"type": "ask", "who": speaker, "ask": block.get("ask"), "ask_state": block.get("ask_state"), "question": block.get("question")})
+        return blocks
+
+    def thread(number: Any, link: dict[str, Any] | None, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+        item = items.get(number) or {}
+        status = str(item.get("status") or "")
+        state = str((link or {}).get("state") or status)
+        # The thread is as recent as the last word in it, not as the item's own last change.
+        stamps = [str(block.get("at") or "") for block in blocks if block["type"] == "message"]
+        stamps += [str(block.get("started_at") or "") for block in blocks if block["type"] == "turn"]
+        last = max(stamps) if stamps else ""
+        return {
+            "last_at": last or str(item.get("updated_at") or item.get("created_at") or ""),
+            "item": number, "title": item.get("title") or "", "status": status,
+            "status_label": STATUS_LABEL.get(status, ""), "group": group_of(status),
+            "state": state, "label": LINK_LABEL.get(state, STATUS_LABEL.get(status, "")),
+            "reason": reason((link or {}).get("error_code")) if state == "failed" else "",
+            "at": item.get("updated_at") or item.get("created_at") or "", "blocks": blocks,
+        }
+
+    role = next((str(bot.get("role") or "") for bot in bots if bot.get("id") == bot_id), "")
+    threads: list[dict[str, Any]] = []
+    if role == "intake":
+        # What the intake bot said lives in the chats of the bots it handed the work to.
+        numbers: list[Any] = []
+        for link in link_rows:
+            if link.get("item_number") not in numbers:
+                numbers.append(link.get("item_number"))
+        for number in numbers:
+            mine = [link for link in link_rows if link.get("item_number") == number]
+            mine.sort(key=lambda link: 0 if link.get("role") == "locator" else 1)
+            blocks: list[dict[str, Any]] = []
+            for link in mine:
+                blocks += said(str(link.get("chat_id") or ""), str(link.get("bot_id") or ""))
+            threads.append(thread(number, None, blocks))
+    else:
+        for link in link_rows:
+            if link.get("bot_id") != bot_id:
+                continue
+            threads.append(thread(link.get("item_number"), link, said(str(link.get("chat_id") or ""), bot_id)))
+    threads.sort(key=lambda row: str(row["last_at"]), reverse=True)
+    return threads[:limit]

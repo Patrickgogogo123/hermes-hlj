@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -295,6 +296,36 @@ class FlowTests(Case):
         self.assertIn("DS", str(item["wait_event"]))
         self.assertIn("MODEL_NO_QUOTA", str(item["wait_event"]))
 
+    def test_retry_starts_again_only_what_failed(self):
+        number = start_item(self.config)
+        self.dispatch(number)
+        self.finish(number, {"qwen": "done", "ds": "failed", "glm": "done"})
+        botflow.converge(self.config, number)
+        self.assertEqual(botstore.item(self.db, number)["status"], "needs_you")
+        with mock.patch.object(botflow.bothost, "start", lambda config, turn_id: {"ok": True, "turn_id": turn_id}):
+            answer = botflow.retry(self.config, number)
+        self.assertTrue(answer["ok"])
+        self.assertEqual([(entry["bot"], entry["role"], entry["ok"]) for entry in answer["started"]], [("ds", "locator", True)])
+        link = botstore.links(self.db, number=number, bot_id="ds")[0]
+        self.assertEqual((link["state"], link["error_code"]), ("running", None))
+        self.assertEqual(botstore.item(self.db, number)["status"], "working")
+        said = [row for row in botstore.journal(self.db, link["chat_id"]) if row["kind"] == "message"][-1]
+        self.assertEqual(said["role"], "request")
+        self.assertEqual(said["body"]["from"], "m4")
+        # The first turn was never ended in this test; the retry added one of its own.
+        self.assertEqual(len(botstore.turns(self.db, statuses=("queued", "running"), chat_id=link["chat_id"])), 2)
+        # Nothing is failed any more, so there is nothing left to start again.
+        self.assertFalse(botflow.retry(self.config, number)["ok"])
+
+    def test_retry_says_no_when_nothing_failed_or_the_item_is_closed(self):
+        number = start_item(self.config)
+        self.dispatch(number)
+        self.assertFalse(botflow.retry(self.config, number)["ok"])
+        self.finish(number, {"qwen": "failed", "ds": "failed", "glm": "failed"})
+        botstore.set_status(self.db, number, "canceled", {"kind": "owner"}, "不需要了")
+        self.assertFalse(botflow.retry(self.config, number)["ok"])
+        self.assertEqual(botstore.links(self.db, number=number, bot_id="qwen")[0]["state"], "failed")
+
     def test_off_records_the_drafts_and_closes_the_item(self):
         number = start_item(self.config)
         self.config["bot_push"] = "off"
@@ -440,6 +471,87 @@ class TurnTests(Case):
         self.assertEqual(answered["status"], "skipped")
         self.assertEqual(botstore.item(self.db, number)["status"], "done")
         self.assertEqual([push["status"] for push in botstore.pushes(self.db, number)], ["skipped", "skipped"])
+
+
+class EndedTurnTests(Case):
+    """A turn that ends without a report must not leave its item waiting for a bot that is gone."""
+
+    def dispatch(self, number: int) -> list[dict[str, Any]]:
+        with mock.patch.object(botflow.bothost, "start", lambda config, turn_id: {"ok": True, "turn_id": turn_id}):
+            return botflow.dispatch(self.config, number)
+
+    def link(self, number: int, bot_id: str) -> dict[str, Any]:
+        return next(row for row in botstore.links(self.db, number=number, bot_id=bot_id) if row["role"] == "locator")
+
+    def test_a_process_that_is_gone_fails_its_link_and_stops_the_item(self):
+        number = start_item(self.config)
+        started = self.dispatch(number)
+        bot_id, turn_id = started[0]["bot"], started[0]["turn"]
+        botstore.claim_turn(self.db, turn_id, 4242)
+        with mock.patch.object(bothost.launcher, "alive", lambda pid: False):
+            ended = bothost.reap(self.config)
+        self.assertEqual([row["id"] for row in ended], [turn_id])
+        link = self.link(number, bot_id)
+        self.assertEqual((link["state"], link["error_code"]), ("failed", "BOT_CRASHED"))
+        item = botstore.item(self.db, number)
+        self.assertEqual(item["status"], "needs_you")
+        self.assertIn("BOT_CRASHED", str(item["wait_event"]))
+
+    def test_a_turn_the_owner_stops_fails_its_link(self):
+        number = start_item(self.config)
+        started = self.dispatch(number)
+        bot_id, turn_id = started[0]["bot"], started[0]["turn"]
+        botstore.claim_turn(self.db, turn_id, 4242)
+        with mock.patch.object(bothost.launcher, "alive", lambda pid: False):
+            stopped = bothost.stop(self.config, turn_id)
+        self.assertEqual((stopped["ok"], stopped["status"]), (True, "interrupted"))
+        link = self.link(number, bot_id)
+        self.assertEqual((link["state"], link["error_code"]), ("failed", "BOT_STOPPED"))
+
+    def test_a_link_that_already_ended_is_left_alone(self):
+        number = start_item(self.config)
+        started = self.dispatch(number)
+        bot_id, turn_id = started[0]["bot"], started[0]["turn"]
+        chat_id = self.link(number, bot_id)["chat_id"]
+        botstore.set_link(self.db, number, bot_id, "locator", chat_id, "done", {"root_cause": "超时", "summary": "下单超时"})
+        botstore.claim_turn(self.db, turn_id, 4242)
+        with mock.patch.object(bothost.launcher, "alive", lambda pid: False):
+            bothost.reap(self.config)
+        link = self.link(number, bot_id)
+        self.assertEqual((link["state"], link["error_code"]), ("done", None))
+
+    def test_a_link_with_no_turn_behind_it_is_failed(self):
+        number = start_item(self.config)
+        for row in self.dispatch(number):
+            botstore.finish_turn(self.db, row["turn"], "interrupted", error_code="BOT_CRASHED")
+        with mock.patch.object(bothost, "_age", lambda stamp: 9999.0):
+            bothost.reap(self.config)
+        self.assertEqual({row["state"] for row in botstore.links(self.db, number=number)}, {"failed"})
+        self.assertEqual(botstore.item(self.db, number)["status"], "needs_you")
+
+    def test_a_link_whose_turn_is_at_work_is_left_alone(self):
+        number = start_item(self.config)
+        started = self.dispatch(number)
+        for row in started:
+            botstore.claim_turn(self.db, row["turn"], 4242)
+        with mock.patch.object(bothost, "_age", lambda stamp: 9999.0), mock.patch.object(bothost.launcher, "alive", lambda pid: True):
+            bothost.reap(self.config)
+        self.assertEqual({row["state"] for row in botstore.links(self.db, number=number)}, {"running"})
+
+    def test_a_record_shorter_than_the_question_says_so(self):
+        self.assertEqual(bottools._cut("问题" * 150, 200), "问题" * 99 + "问题"[:1] + "…")
+        self.assertEqual(bottools._cut("短问题", 200), "短问题")
+
+
+class AliveTests(unittest.TestCase):
+    def test_asking_whether_a_process_is_alive_leaves_it_running(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(bothost.launcher.alive(child.pid))
+            self.assertIsNone(child.poll())
+        finally:
+            child.kill()
+            child.wait()
 
 
 if __name__ == "__main__":
