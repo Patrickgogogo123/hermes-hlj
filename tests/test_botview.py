@@ -88,14 +88,14 @@ class SidebarTests(TeamCase):
         self.running("qwen", "locator", item["number"])
         rows = botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)
         qwen = next(row for row in rows if row["id"] == "qwen")
-        self.assertEqual((qwen["status"], qwen["line"]), ("working", "正在回复 · 在 #1 中"))
+        self.assertEqual((qwen["status"], qwen["line"], qwen["place"]), ("working", "正在回复", "#1"))
         self.assertEqual(qwen["chat_id"], "home-qwen")
         self.assertEqual(qwen["model"], "qwen3.8-flash")
 
     def test_a_bot_talking_in_its_home_chat_has_no_place(self):
         self.running("m4", "talk")
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "m4")
-        self.assertEqual((row["status"], row["line"]), ("working", "正在回复"))
+        self.assertEqual((row["status"], row["line"], row["place"]), ("working", "正在回复", None))
 
     def test_an_open_question_needs_the_owner(self):
         item = self.item("图片打不开")
@@ -226,6 +226,25 @@ class TranscriptTests(TeamCase):
         blocks = botview.transcript(botstore.journal(self.db, "home-glm"), rows, [], now=NOW, alive=DEAD)
         self.assertEqual((blocks[-1]["label"], blocks[-1]["error_code"]), ("已中断", "BOT_CRASHED"))
 
+    def test_a_turn_whose_process_died_before_it_was_claimed_is_not_at_work(self):
+        turn = botstore.create_turn(self.db, "home-glm", "glm", "talk")
+        botstore.arm_turn(self.db, turn["id"], 777)
+        row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=DEAD) if row["id"] == "glm")
+        self.assertEqual(row["status"], "idle")
+        dead = botview.transcript(botstore.journal(self.db, "home-glm"), botstore.turns(self.db, statuses=botstore.TURN_STATES), [], now=NOW, alive=DEAD)[-1]
+        self.assertEqual((dead["label"], dead["error_code"]), ("已中断", "BOT_CRASHED"))
+        # One that is waiting with no process noted yet is between being made and being started.
+        botstore.create_turn(self.db, "home-glm", "glm", "talk")
+        self.assertEqual(botview.transcript(botstore.journal(self.db, "home-glm"), botstore.turns(self.db, statuses=botstore.TURN_STATES), [], now=NOW, alive=DEAD)[-1]["label"], "思考中")
+
+    def test_how_long_a_cut_short_turn_lasted_is_said(self):
+        turn = botstore.create_turn(self.db, "home-ds", "ds", "talk")
+        botstore.claim_turn(self.db, turn["id"], 4242)
+        self.sql("UPDATE turns SET started_at = ? WHERE id = ?", NOW.isoformat(), turn["id"])
+        botstore.finish_turn(self.db, turn["id"], "interrupted", error_code="BOT_STOPPED", error_message="被你停止")
+        self.sql("UPDATE turns SET ended_at = ? WHERE id = ?", (NOW + timedelta(seconds=80)).isoformat(), turn["id"])
+        self.assertEqual(self.chat_rows("home-ds")[-1]["label"], "1 分 20 秒后中断")
+
     def test_failed_and_interrupted_turns_carry_their_reason(self):
         turn = botstore.create_turn(self.db, "home-glm54", "glm54", "judge")
         botstore.claim_turn(self.db, turn["id"], 1)
@@ -284,17 +303,20 @@ class DetailTests(TeamCase):
         detail = botview.item_detail(item, botstore.events(self.db, item["number"]), [], botstore.asks(self.db, status=None), [], BOTS, now=NOW)
         lines = [event["line"] for event in detail["timeline"]]
         self.assertEqual(lines, [
-            "M4建了这件事", "M4把它交给了 Qwen", "Qwen交了报告",
-            "GLM 5.4裁定：采信 Qwen 和 GLM", "流程没有推送反馈群摘要",
+            "M4 建了这件事", "M4 把它交给了 Qwen", "Qwen 交了报告",
+            "GLM 5.4 裁定：采信 Qwen 和 GLM", "流程没有推送反馈群摘要",
         ])
         self.assertEqual((detail["comments"][0]["who"], detail["comments"][0]["text"]), ("你", "这个客户昨天才建的号"))
+
+    def test_a_name_in_chinese_reads_as_one_phrase_and_one_in_latin_is_set_off(self):
+        self.assertEqual([botview.said("你", "建了这件事"), botview.said("流程", "没有推送反馈群摘要"), botview.said("GLM 5.4", "交了报告")], ["你建了这件事", "流程没有推送反馈群摘要", "GLM 5.4 交了报告"])
 
     def test_a_sent_push_and_a_bot_status_change_read_correctly(self):
         item = self.item("x")
         botstore.add_event(self.db, item["number"], "push", {"kind": "bot", "bot": "glm54"}, {"target": "deep", "status": "sent"})
         botstore.set_status(self.db, item["number"], "working", {"kind": "flow"})
         detail = botview.item_detail(botstore.item(self.db, item["number"]), botstore.events(self.db, item["number"]), [], [], [], BOTS, now=NOW)
-        self.assertEqual([event["line"] for event in detail["timeline"]], ["M4建了这件事", "GLM 5.4推送了研发群报告", "流程：已计划 → 进行中"])
+        self.assertEqual([event["line"] for event in detail["timeline"]], ["M4 建了这件事", "GLM 5.4 推送了研发群报告", "流程：已计划 → 进行中"])
         self.assertEqual((detail["verdict"], detail["drafts"]["errors"], detail["judge"]), (None, [], None))
 
 

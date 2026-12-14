@@ -326,6 +326,11 @@ def start(config: dict[str, Any], task_id: str, operation_id: str) -> dict[str, 
 _CHILDREN: dict[int, subprocess.Popen] = {}
 
 
+def track(process: subprocess.Popen) -> None:
+    """Keep the handle of a process started here, so alive() can reap it once it ends."""
+    _CHILDREN[process.pid] = process
+
+
 def alive(pid: Any) -> bool:
     try:
         number = int(pid)
@@ -340,6 +345,12 @@ def alive(pid: Any) -> bool:
     except OSError:
         return False
     return True
+
+
+def collect_children() -> None:
+    """Ask each process started here whether it has ended. One that has is waited for, so none is left behind."""
+    for child in list(_CHILDREN.values()):
+        child.poll()
 
 
 def _supervisor_pid(config: dict[str, Any], task_id: str) -> int | None:

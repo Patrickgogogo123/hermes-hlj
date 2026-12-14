@@ -123,6 +123,21 @@ class TurnTests(StoreCase):
         self.assertTrue(botstore.stop_requested(self.db, turn["id"]))
         self.assertFalse(botstore.stop_requested(self.db, "missing"))
 
+    def test_stopping_a_turn_that_ended_changes_nothing(self):
+        turn = botstore.create_turn(self.db, self.chat_id, "m4", "talk")
+        botstore.finish_turn(self.db, turn["id"], "done")
+        self.assertIsNone(botstore.request_stop(self.db, turn["id"]))
+        self.assertFalse(botstore.stop_requested(self.db, turn["id"]))
+        self.assertIsNone(botstore.request_stop(self.db, "missing"))
+
+    def test_the_process_started_for_a_waiting_turn_is_noted_and_never_overwrites_the_one_that_claimed_it(self):
+        turn = botstore.create_turn(self.db, self.chat_id, "m4", "talk")
+        botstore.arm_turn(self.db, turn["id"], 4242)
+        self.assertEqual((botstore.turn(self.db, turn["id"])["status"], botstore.turn(self.db, turn["id"])["pid"]), ("queued", 4242))
+        botstore.claim_turn(self.db, turn["id"], 777)
+        botstore.arm_turn(self.db, turn["id"], 4242)
+        self.assertEqual(botstore.turn(self.db, turn["id"])["pid"], 777)
+
     def test_unknown_roles_and_origins_are_refused(self):
         with self.assertRaises(ValueError):
             botstore.create_turn(self.db, self.chat_id, "m4", "shout")

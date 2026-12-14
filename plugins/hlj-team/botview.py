@@ -130,7 +130,7 @@ def turn_status(turn: dict[str, Any], now: Any = None, alive: Callable[[Any], bo
     ended = turn.get("ended_at")
     if status in ("queued", "running"):
         elapsed = _seconds(started, now)
-        if status == "running" and alive is not None and turn.get("pid") and not alive(turn.get("pid")):
+        if alive is not None and turn.get("pid") and not alive(turn["pid"]):
             return {"status": "interrupted", "label": "已中断", "elapsed": elapsed, "error_code": "BOT_CRASHED", "started_at": started}
         thinking = not turn.get("steps")
         return {"status": "running", "label": "思考中" if thinking else "处理中…", "elapsed": elapsed, "started_at": started}
@@ -138,18 +138,24 @@ def turn_status(turn: dict[str, Any], now: Any = None, alive: Callable[[Any], bo
     if status == "done":
         label = f"已工作 {duration(elapsed)}" if elapsed is not None else "已结束"
     elif status == "failed":
-        label = f"{duration(elapsed)} 后失败" if elapsed is not None else "失败"
+        label = f"{duration(elapsed)}后失败" if elapsed is not None else "失败"
     elif status == "interrupted":
-        label = f"{duration(elapsed)} 后中断" if elapsed is not None else "已中断"
+        label = f"{duration(elapsed)}后中断" if elapsed is not None else "已中断"
     else:
         label = STATUS_LABEL.get(status, status)
-    return {"status": status, "label": label, "elapsed": elapsed, "started_at": started, "error_code": turn.get("error_code"), "error_message": turn.get("error_message")}
+    return {"status": status, "label": label, "elapsed": elapsed, "started_at": started, "error_code": turn.get("error_code"), "error_label": reason(turn.get("error_code")), "error_message": turn.get("error_message")}
+
+
+def live(turn: dict[str, Any], alive: Callable[[Any], bool] | None = None) -> bool:
+    """Whether a turn is waiting or at work in a process that still exists."""
+    if turn.get("status") not in ("queued", "running"):
+        return False
+    # Waiting with no process noted yet is between being made and being started.
+    return alive is None or not turn.get("pid") or bool(alive(turn.get("pid")))
 
 
 def _live(turn: dict[str, Any], alive: Callable[[Any], bool] | None) -> bool:
-    if turn.get("status") == "queued":
-        return True
-    return turn.get("status") == "running" and (alive is None or not turn.get("pid") or alive(turn.get("pid")))
+    return live(turn, alive)
 
 
 # ---------------------------------------------------------------- the bot list
@@ -171,18 +177,18 @@ def sidebar(
         if mine:
             latest = max(mine, key=lambda turn: str(turn.get("created_at") or ""))
             place = f"#{latest['item_number']}" if latest.get("item_number") else None
-            status, line = "working", "正在回复" + (f" · 在 {place} 中" if place else "")
+            status, line = "working", "正在回复"
         elif open_asks:
-            status, line = "active", "等待你的回答"
+            status, line, place = "active", "等待你的回答", None
         else:
             last = next((turn for turn in reversed(finished) if turn.get("bot_id") == bot_id), None)
             status = "failed" if last is not None and last.get("status") != "done" else ("active" if unread else "idle")
-            line = "上一轮没有完成" if status == "failed" else str(bot.get("purpose") or "")
+            line, place = "上一轮没有完成" if status == "failed" else str(bot.get("purpose") or ""), None
         rows.append({
             "id": bot_id, "name": bot["name"], "purpose": bot.get("purpose") or "", "role": bot.get("role") or "",
             "model": bot.get("model") or "", "provider": bot.get("provider") or "", "color": bot.get("color") or "",
             "avatar": bot.get("avatar") or "", "chat_id": f"home-{bot_id}",
-            "status": status, "line": line, "needs_you": len(open_asks), "unread": unread,
+            "status": status, "line": line, "place": place, "needs_you": len(open_asks), "unread": unread,
         })
     return rows
 
@@ -200,7 +206,9 @@ def stage(item: dict[str, Any], item_links: list[dict[str, Any]], open_asks: lis
     if status == "waiting":
         return str(item.get("wait_event") or "等待中")
     if status == "needs_you":
-        return str(open_asks[0].get("question") or "") if open_asks else "需要你看一下"
+        if open_asks:
+            return str(open_asks[0].get("question") or "")
+        return str(item.get("wait_event") or "需要你看一下")
     return str(item.get("close_note") or STATUS_LABEL.get(str(status), ""))
 
 
@@ -310,26 +318,31 @@ def transcript(
 
 # ---------------------------------------------------------------- one item
 
+def said(who: str, words: str) -> str:
+    """A name written in Latin letters is set off from Chinese with a space; a Chinese one reads as one phrase."""
+    return f"{who} {words}" if who and who[-1].isascii() and who[-1].isalnum() else who + words
+
+
 def event_line(event: dict[str, Any], names: dict[str, str]) -> str:
     who = actor_label(event.get("actor"), names)
     kind, data = event.get("kind"), event.get("data") or {}
     if kind == "made":
-        return f"{who}建了这件事"
+        return said(who, "建了这件事")
     if kind == "status":
         line = f"{who}：{STATUS_LABEL.get(str(data.get('from')), data.get('from'))} → {STATUS_LABEL.get(str(data.get('to')), data.get('to'))}"
         return line + (f"（{data['note']}）" if data.get("note") else "")
     if kind == "handoff":
-        return f"{who}把它交给了 {names.get(str(data.get('to')), data.get('to'))}"
+        return said(who, f"把它交给了 {names.get(str(data.get('to')), data.get('to'))}")
     if kind == "answer":
-        return f"{names.get(str(data.get('to')), data.get('to'))}把答复交给了 {who}"
+        return said(who, f"把答复交给了 {names.get(str(data.get('to')), data.get('to'))}")
     if kind == "report":
-        return f"{who}交了报告"
+        return said(who, "交了报告")
     if kind == "verdict":
-        return f"{who}裁定：{data.get('summary') or '已裁定'}"
+        return said(who, f"裁定：{data.get('summary') or '已裁定'}")
     if kind == "compose":
-        return f"{who}写好了两段稿子"
+        return said(who, "写好了两段稿子")
     if kind == "push":
-        return f"{who}{'推送了' if data.get('status') == 'sent' else '没有推送'}{ {'feedback': '反馈群摘要', 'deep': '研发群报告'}.get(str(data.get('target')), '') }"
+        return said(who, f"{'推送了' if data.get('status') == 'sent' else '没有推送'}{ {'feedback': '反馈群摘要', 'deep': '研发群报告'}.get(str(data.get('target')), '') }")
     if kind == "commented":
         return str(data.get("text") or "")
     return f"{who}：{kind}"
@@ -373,7 +386,7 @@ def item_detail(
         "drafts": {"feedback": str(drafts.get("feedback") or ""), "report": str(drafts.get("report") or ""), "errors": list(drafts.get("errors") or [])},
         "pushes": push_rows, "asks": open_asks,
         "comments": [
-            dict(event, text=str((event.get("data") or {}).get("text") or ""), who=actor_label(event.get("actor"), names), clock=clock(event.get("at"), now))
+            {"text": str((event.get("data") or {}).get("text") or ""), "who": actor_label(event.get("actor"), names), "clock": clock(event.get("at"), now)}
             for event in event_rows if event.get("kind") == "commented"
         ],
         "timeline": [

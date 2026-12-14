@@ -437,6 +437,12 @@ def claim_turn(path: str | Path, turn_id: str, pid: int) -> dict[str, Any] | Non
     return dict(row)
 
 
+def arm_turn(path: str | Path, turn_id: str, pid: int) -> None:
+    """Note the process started for a waiting turn, so one that dies before it claims the turn is not left waiting."""
+    with session(path) as conn:
+        conn.execute("UPDATE turns SET pid = ? WHERE id = ? AND status = 'queued'", (int(pid), turn_id))
+
+
 def count_step(path: str | Path, turn_id: str) -> None:
     with session(path) as conn:
         conn.execute("UPDATE turns SET steps = steps + 1, updated_at = ? WHERE id = ?", (now(), turn_id))
@@ -458,10 +464,14 @@ def finish_turn(path: str | Path, turn_id: str, status: str, *, error_code: str 
 
 
 def request_stop(path: str | Path, turn_id: str) -> dict[str, Any] | None:
-    """Ask a running turn to stop; one that has not started yet ends right here."""
+    """Ask a running turn to stop; one that has not started yet ends right here. A turn that ended is left alone: None."""
     stamp = now()
     with session(path) as conn:
-        conn.execute("UPDATE turns SET stop_requested = 1, updated_at = ? WHERE id = ?", (stamp, turn_id))
+        changed = conn.execute(
+            "UPDATE turns SET stop_requested = 1, updated_at = ? WHERE id = ? AND status IN ('queued', 'running')", (stamp, turn_id)
+        ).rowcount
+        if changed != 1:
+            return None
         conn.execute(
             "UPDATE turns SET status = 'interrupted', ended_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
             (stamp, stamp, turn_id),
