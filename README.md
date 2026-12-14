@@ -117,6 +117,7 @@ $HERMES_HOME/
 | `HLJ_WORKER_MODEL` | 否 | 默认 `glm-5.3` |
 | `HLJ_RELAY_WIRE_API` | 否 | 仅 Codex 使用：`chat` 或 `responses` |
 | `HLJ_HPLUS_COOKIE` / `HLJ_HPLUS_TOKEN` | 否 | H+ 客资实时查询 |
+| `HLJ_DWS_HOST` / `HLJ_DWS_PORT` / `HLJ_DWS_USER` / `HLJ_DWS_PASSWORD` | 否 | 数仓只读账号，Worker 查库里的副本数据用，见[数仓查表](#数仓查表) |
 | `HLJ_FEEDBACK_WEBHOOK_URL` / `HLJ_DEEP_WEBHOOK_URL` | 否 | 反馈群/研发群群机器人 |
 | `HLJ_WORKER_DASHBOARD_PORT` | 否 | 默认 `9120` |
 
@@ -130,6 +131,18 @@ python3 plugins/hlj-team/skills/sls-log-query/scripts/agent_scope_sls_key.py imp
 
 密钥落在 `~/.config/hlj-ai-agents/agent-scope-sls-key`（目录 700、文件 600）；也可以改用环境变量 `AGENT_SCOPE_SLS_API_KEY`。
 `./doctor.sh` 会检查它。没有密钥时查询一律 `401 SLS_QUERY_UNAUTHORIZED`，任务以 `SLS_QUERY_FAILED` 结束。
+
+## 数仓查表
+
+Worker 可以用 `skills/hlj-db-query` 查业务库在数仓里的**副本**（`emr_dlf.hlj_ods.*`），用来核对某个客户、订单、单据在库里的状态、归属和记录。副本每天凌晨同步一次：**当天发生的数据看不到**，所以它补的是日志之外的"库里当时是什么样"，实时的客资仍在 H+ 查询那一侧。
+
+- 账号用数仓的只读账号，写进 `$HERMES_HOME/.env` 的 `HLJ_DWS_HOST` / `HLJ_DWS_PORT` / `HLJ_DWS_USER` / `HLJ_DWS_PASSWORD`；主机、用户、密码三项齐全才启用，缺任何一项查表工具都报"未配置"。账号本身对业务数据只有查询权限。
+- 密码和日志查询密钥走同一条路：只在内存里传给 Worker 子进程，不进仓库、日志和报告。
+- 脚本自己再拦一层：只放行单条 `SELECT`（或 `WITH … SELECT`），只能查 `emr_dlf` 下的副本表，每次最多 200 行、30 秒，每个任务最多 25 次；输出里的手机号、身份证、令牌已打码。
+- 每次结果开头带所用表的"数据截至"时间。**数仓里查不到，不等于没有入库**，可能只是还没同步。
+- 本机 `python3` 需要装了 `pymysql`。
+
+用法见 [skills/hlj-db-query/SKILL.md](plugins/hlj-team/skills/hlj-db-query/SKILL.md)。
 
 ## Worker 引擎
 
@@ -186,6 +199,7 @@ Worker 的结论在发给任何群之前依次过两道关，都在 worker 里�
 - **危险建议**：让顾问直接改库、删数据、在线上执行写操作。这类建议改成交给研发处理。
 
 没通过时把修改要求交回同一个会话修，最多 2 轮；仍不过，任务判失败，只发失败通知。
+复核不过的第一轮，会先让同一个会话写一段不超过 150 字的反思（哪些结论缺证据、修正前先核实什么），修复要求连同这段反思一起发回；反思存在 `workdir/reflection.json`，`verification-attempts.json` 里也留了记录。
 
 ### 独立复核（默认关闭）
 
@@ -292,7 +306,7 @@ Worker 仍可基于 SLS 日志给出结论，但会明确标注"代码证据缺�
 
 - `.env`、任务库、`codex-home`、`zcode-data` 权限均为 `600/700`，且被 `.gitignore` 排除。
 - 花名名单和企微 ID 在 `config/private/*.yaml`，同样被 `.gitignore` 排除；单测会确认仓库里没有企微 ID。
-- Worker 子进程只继承白名单环境变量（`GLM_API_KEY`、`HLJ_HPLUS_*`，以及只在内存里传递的日志查询密钥 `AGENT_SCOPE_SLS_API_KEY`，供 Worker 自查日志用），不会拿到整份环境。
+- Worker 子进程只继承白名单环境变量（`GLM_API_KEY`、`HLJ_HPLUS_*`，以及只在内存里传递的日志查询密钥 `AGENT_SCOPE_SLS_API_KEY` 和数仓只读账号 `HLJ_DWS_*`，供 Worker 自查日志和查表用），不会拿到整份环境。
 - 日志与报告在落盘前会脱敏手机号、身份证、token。
 - 提交前请运行 `./scripts/audit-local-refs.sh` 和 `python3 -m unittest discover -s tests`。
 

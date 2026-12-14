@@ -364,6 +364,165 @@ class WorkerSlsKeyTest(unittest.TestCase):
             self.assertEqual(module.zcode_starts(str(new), str(zcode)), (True, "ZCode CLI 0.18.0 on Node v26.12.1"))
 
 
+class WorkerDwsCredsTest(unittest.TestCase):
+    """The read-only warehouse lookup gets its connection the way the log query gets its key."""
+
+    def setUp(self) -> None:
+        # Whatever this machine has in its own environment must not leak into the test.
+        self.saved = {name: os.environ.pop(name, None) for name in ("HLJ_DWS_HOST", "HLJ_DWS_PORT", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")}
+
+    def tearDown(self) -> None:
+        for name, value in self.saved.items():
+            if value is not None:
+                os.environ[name] = value
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.worker = load("plugins/hlj-team/bin/worker.py")
+
+    def test_the_connection_is_handed_over_only_as_a_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            self.assertEqual(self.worker._with_dws_creds({}, str(home)), {})
+            (home / ".env").write_text("HLJ_DWS_HOST=warehouse.example\nHLJ_DWS_USER=reader\n", encoding="utf-8")
+            # No password: nothing is handed over, so the script says "未配置" instead of failing halfway.
+            self.assertEqual(self.worker._with_dws_creds({}, str(home)), {})
+            (home / ".env").write_text(
+                "HLJ_DWS_HOST=warehouse.example\nHLJ_DWS_PORT=9030\nHLJ_DWS_USER=reader\nHLJ_DWS_PASSWORD=" + "pw" * 8 + "\n",
+                encoding="utf-8")
+            result = self.worker._with_dws_creds({"PATH": "/usr/bin"}, str(home))
+            self.assertEqual(sorted(result), ["HLJ_DWS_HOST", "HLJ_DWS_PASSWORD", "HLJ_DWS_PORT", "HLJ_DWS_USER", "PATH"])
+            self.assertEqual(len(result["HLJ_DWS_PASSWORD"]), 16)
+            self.assertEqual(result["PATH"], "/usr/bin")
+
+    def test_the_task_dir_gets_the_lookup_skill_and_the_prompt_names_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plugin = root / "plugin"
+            (plugin / "skills" / "sls-log-query").mkdir(parents=True)
+            (plugin / "skills" / "sls-log-query" / "SKILL.md").write_text("---\nname: sls-log-query\n---\n", encoding="utf-8")
+            workdir = root / "task"
+            workdir.mkdir()
+            self.worker._install_task_skill(workdir, plugin)
+            # A deployment without the skill installs nothing and keeps working.
+            self.assertFalse((workdir / "skills" / "hlj-db-query").exists())
+            shutil.copytree(ROOT / "plugins/hlj-team/skills/hlj-db-query", plugin / "skills" / "hlj-db-query")
+            self.worker._install_task_skill(workdir, plugin)
+            script = workdir / "skills" / "hlj-db-query" / "scripts" / "dws_query.py"
+            self.assertTrue(script.is_file())
+            self.assertEqual(script.stat().st_mode & 0o777, 0o600)
+        request = {"task_type": "auto", "environment": "prod", "service": "hplus", "trace_id": None,
+                   "keyword": None, "minutes": 60, "limit": 20, "question": "这个客户进库了吗"}
+        prompt = self.worker._prompt({"operation": "new", "request": request}, Path("."))
+        self.assertIn("skills/hlj-db-query/SKILL.md 存在时", prompt)
+        self.assertIn("当天的数据看不到", prompt)
+
+
+class DbQueryGuardTest(unittest.TestCase):
+    """The lookup script is the second lock: one SELECT on the warehouse copies, nothing else."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.script = load("plugins/hlj-team/skills/hlj-db-query/scripts/dws_query.py")
+        cls.table = "emr_dlf.hlj_ods.a__b__c"
+
+    def _refused(self, sql: str) -> str:
+        with self.assertRaises(self.script.Refused) as caught:
+            self.script.prepare(sql)
+        return str(caught.exception)
+
+    def test_one_select_on_the_copies_runs_with_a_limit_and_a_timeout(self) -> None:
+        statement, tables, note = self.script.prepare(f"SELECT id FROM {self.table} WHERE id = 1")
+        self.assertEqual(tables, [self.table])
+        self.assertEqual(statement, f"SELECT /*+ SET_VAR(query_timeout=30) */ id FROM {self.table} WHERE id = 1 LIMIT 200")
+        self.assertIn("已加上 LIMIT 200", note)
+        statement, _, note = self.script.prepare(f"SELECT id FROM {self.table} LIMIT 5000;")
+        self.assertTrue(statement.endswith(" LIMIT 200"), statement)
+        self.assertIn("已从 5000 改为 200", note)
+
+    def test_ordinary_select_shapes_pass(self) -> None:
+        other = "emr_dlf.hlj_ods.x__y__z"
+        for sql in (
+            f"SELECT a.id, a.update_time FROM {self.table} AS a JOIN {other} z ON a.id = z.id WHERE a.name = 'x; DROP TABLE t' LIMIT 5",
+            f"SELECT a.id, b.id FROM {self.table} a, {other} b WHERE a.id = b.id LIMIT 3",
+            f"SELECT * FROM (SELECT id FROM {self.table} t WHERE t.id > 5) x WHERE x.id IN (SELECT u.id FROM {other} u)",
+            f"WITH c AS (SELECT id FROM {self.table}) SELECT c.id FROM c LIMIT 10",
+            f"SELECT EXTRACT(YEAR FROM created_at), SUBSTRING(name FROM 2 FOR 3), REPLACE(name, 'a', 'b') FROM {self.table} LIMIT 1",
+            f"SELECT COALESCE((SELECT MAX(id) FROM {self.table} t), 0) FROM {other} u LIMIT 1",
+            f"-- a note\nSELECT id FROM {self.table} /* block */ WHERE id = 1 LIMIT 10 OFFSET 20",
+            f"SELECT `id`, `update` FROM {self.table} LIMIT 1",
+            "SELECT 1",
+        ):
+            statement, tables, _ = self.script.prepare(sql)
+            self.assertIn("/*+ SET_VAR(query_timeout=30) */", statement, sql)
+            self.assertEqual(self.table in tables, self.table in sql, sql)
+            self.assertEqual(other in tables, other in sql, sql)
+        statement = self.script.prepare(f"SELECT id FROM {self.table} LIMIT 10 OFFSET 20")[0]
+        self.assertTrue(statement.endswith("LIMIT 10 OFFSET 20"))
+        # MySQL order: LIMIT offset, count.
+        statement, _, note = self.script.prepare(f"SELECT id FROM {self.table} LIMIT 5, 5000")
+        self.assertTrue(statement.endswith("LIMIT 5, 200"), statement)
+        self.assertIn("已从 5000 改为 200", note)
+
+    def test_anything_that_is_not_one_read_only_select_is_refused(self) -> None:
+        for sql, fragment in (
+            (f"DELETE FROM {self.table}", "只放行 SELECT"),
+            (f"UPDATE {self.table} SET a = 1", "只放行 SELECT"),
+            (f"DROP TABLE {self.table}", "只放行 SELECT"),
+            ("SHOW TABLES", "只放行 SELECT"),
+            (f"DESC {self.table}", "只放行 SELECT"),
+            (f"SELECT 1; DELETE FROM {self.table}", "一条语句"),
+            (f"SELECT id FROM {self.table}; -- done\nDELETE FROM {self.table}", "一条语句"),
+            ("SELECT * FROM information_schema.tables", "表名要写全"),
+            ("SELECT * FROM internal.mysql.user", "表名要写全"),
+            (f"SELECT * FROM {self.table}, mysql.user", "表名要写全"),
+            ("SELECT * FROM (SELECT * FROM mysql.user) x", "表名要写全"),
+            ("SELECT COALESCE((SELECT MAX(id) FROM mysql.user t), 0)", "表名要写全"),
+            (f"WITH c AS (SELECT 1) DELETE FROM {self.table}", "WITH 后面只能跟 SELECT"),
+            (f"SELECT * FROM {self.table} INTO OUTFILE '/tmp/x'", "不允许的关键字"),
+            ("SELECT SLEEP(100)", "不允许的关键字"),
+            ("SELECT 1 /*! ; DELETE FROM t */", "可执行注释"),
+            ("SELECT * FROM customer", "表名要写全"),
+            (f"SELECT z.id FROM {self.table} a WHERE z.x = 1", "不是本语句里定义过的表别名"),
+            ("SELECT * FROM emr_dlf.temp.t", "表名要写全"),
+            ("SELECT * FROM emr_dlf.hlj_ods_bak.t", "表名要写全"),
+            ("SELECT 'abc", "没闭合"),
+            (f"SELECT * FROM {self.table} LIMIT 5000, 5", "OFFSET"),
+            ("", "SQL 为空"),
+        ):
+            self.assertIn(fragment, self._refused(sql), sql)
+
+    def test_output_masks_personal_numbers_and_secret_columns(self) -> None:
+        self.assertEqual(self.script.mask_text("客户 13812345678，身份证 110101199003071234"), "客户 138****5678，身份证 1101**********1234")
+        self.assertEqual(self.script.mask_text("update_time 2026-12-04 00:34:44"), "update_time 2026-12-04 00:34:44")
+        rendered = self.script.render([(1, "abc", "x" * 500)], ["id", "password_hash", "remark"])
+        self.assertIn("| 1 | *** | ", rendered)
+        self.assertNotIn("abc", rendered)
+        # A result too large to read is cut, row by row.
+        cut = self.script.render([(n, "y" * self.script.MAX_CELL_CHARS, "z" * self.script.MAX_CELL_CHARS) for n in range(self.script.MAX_ROWS)],
+                                 ["id", "text", "more"])
+        self.assertIn("只显示前", cut)
+        self.assertLess(len(cut), self.script.MAX_OUTPUT_CHARS + 300)
+
+    def test_every_alias_is_a_tuple_of_prefixes(self) -> None:
+        # A one-element alias written without its comma is a string, and iterates per character.
+        for alias, prefixes in self.script.DB_ALIASES.items():
+            self.assertIsInstance(prefixes, tuple, alias)
+            for prefix in prefixes:
+                self.assertTrue(prefix.endswith("__") and prefix.isascii(), (alias, prefix))
+
+    def test_without_a_connection_nothing_is_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_DWS_")}
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "plugins/hlj-team/skills/hlj-db-query/scripts/dws_query.py"), "query", "--sql", "SELECT 1"],
+                cwd=tmp, capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(result.returncode, 3)
+            self.assertIn("数仓连接未配置", result.stdout)
+            # The per-task counter was still written, so repeated calls stay bounded.
+            self.assertTrue((Path(tmp) / ".dws-usage.json").is_file())
+
+
 class PrivatePartsTest(unittest.TestCase):
     """The roster and WeCom IDs are not in the repository; the installer splices them back in."""
 
@@ -954,6 +1113,7 @@ class WorkerGateTest(unittest.TestCase):
         self.reviews: list[str] = []
         self.repairs: list[str] = []
         self.repair_prompts: list[str] = []
+        self.reflection_prompts: list[str] = []
         self.worker._run_zcode = self._fake_review
         self.worker._run_codex = self._fake_repair
 
@@ -967,6 +1127,12 @@ class WorkerGateTest(unittest.TestCase):
         return answer, "review-session"
 
     def _fake_repair(self, *_: Any, prompt_override: str = "", **__: Any) -> tuple[str, str]:
+        if prompt_override.startswith("你上一轮的输出没有通过独立复核"):
+            # Reflexion: a separate turn in the same session; it must not consume a queued repair.
+            if getattr(self, "reflection_fails", False):
+                raise self.worker.WorkerError("ZCODE_TIMEOUT", "反思超时")
+            self.reflection_prompts.append(prompt_override)
+            return "上一轮把查无证据当成了结论，修正前先核对时间线与反证清单。", "session-1"
         self.repair_prompts.append(prompt_override)
         return (self.repairs.pop(0) if self.repairs else VALID_DEBUG_OUTPUT), "session-1"
 
@@ -1053,6 +1219,29 @@ class WorkerGateTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "passed")
         self.assertEqual([attempt["supervisor"] for attempt in self._attempts()], ["rejected", "passed"])
         self.assertIn("把根因改成假设，或给出日志依据", self.repair_prompts[0])
+
+    def test_a_rejected_review_triggers_one_reflection_and_the_repair_carries_it(self) -> None:
+        self.reviews += [VERDICT_REJECT, VERDICT_PASS]
+        _summary, _report, _session, verdict = self._run()
+        self.assertEqual(verdict["status"], "passed")
+        self.assertEqual(len(self.reflection_prompts), 1)
+        self.assertIn("复核意见", self.reflection_prompts[0])
+        self.assertIn("你写过的反思", self.repair_prompts[0])
+        self.assertIn("时间线", self.repair_prompts[0])
+        self.assertTrue(self._attempts()[1]["reflection"])
+        saved = json.loads((self.work / "reflection.json").read_text(encoding="utf-8"))
+        self.assertIn("时间线", saved["reflection"])
+
+    def test_reflection_failure_leaves_the_repair_untouched(self) -> None:
+        # The reflection turn itself errors out; _reflect must swallow it and the repair runs as before.
+        self.reflection_fails = True
+        self.reviews += [VERDICT_REJECT, VERDICT_PASS]
+        _summary, _report, _session, verdict = self._run()
+        self.assertEqual(verdict["status"], "passed")
+        self.assertEqual(len(self.reflection_prompts), 0)
+        self.assertEqual(len(self.repair_prompts), 1)
+        self.assertNotIn("你写过的反思", self.repair_prompts[0])
+        self.assertFalse(self._attempts()[1]["reflection"])
 
     def test_still_rejected_after_the_repair_is_returned_as_unverified_not_raised(self) -> None:
         self.reviews += [VERDICT_REJECT, VERDICT_REJECT]
@@ -1285,6 +1474,136 @@ class FixedRuleGateTest(unittest.TestCase):
         self.assertRegex(template, r"supervisor_max_rounds: 0\n")
         source = (ROOT / "plugins/hlj-team/__init__.py").read_text(encoding="utf-8")
         self.assertNotIn('"supervisor_max_rounds", 1', source)
+
+
+class ImageAttachmentTest(RouterDispatchTest):
+    """Screenshots attached in WeCom travel from Hermes's cache to the Worker's --attach / -i flags."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.saved_home = self.plugin._hermes_home
+        self.hermes_home = self.ctx.root / "hermes-home"
+        self.cache_dir = self.hermes_home / "cache" / "images"
+        self.cache_dir.mkdir(parents=True)
+        self.plugin._hermes_home = lambda: self.hermes_home
+        self.plugin._TURN_IMAGES.clear()
+
+    def tearDown(self) -> None:
+        self.plugin._hermes_home = self.saved_home
+        self.plugin._TURN_IMAGES.clear()
+        super().tearDown()
+
+    def _make_cached_image(self, name: str = "img_1.png") -> Path:
+        path = self.cache_dir / name
+        path.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-bytes")
+        return path
+
+    def test_cached_image_from_pre_llm_call_reaches_request_and_clears_next_turn(self) -> None:
+        img = self._make_cached_image("shot.png")
+        multimodal_msg = [
+            {"type": "text", "text": f"付不了款\n\n[Image attached at: {img}]"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+        self.ctx.hooks["pre_llm_call"](platform="wecom", user_message=multimodal_msg, session_id="s")
+        self.assertTrue(self._dispatch(question="付不了款")["ok"])
+        self.assertEqual(self._last_request().get("image_paths"), [str(img.resolve())])
+
+        # Next text-only turn must not inherit the earlier screenshot.
+        self.ctx.hooks["pre_llm_call"](platform="wecom", user_message="另一个问题", session_id="s")
+        self.assertTrue(self._dispatch(question="另一个问题")["ok"])
+        self.assertNotIn("image_paths", self._last_request())
+
+    def test_screenshot_only_message_dispatches_with_default_question(self) -> None:
+        img = self._make_cached_image("only.jpeg")
+        self.ctx.hooks["pre_llm_call"](
+            platform="wecom",
+            user_message=f"What do you see in this image?\n\n[Image attached at: {img}]",
+            session_id="s",
+        )
+        result = self._dispatch(question="")
+        self.assertTrue(result["ok"], result)
+        req = self._last_request()
+        self.assertEqual(req["question"], "（仅截图，无文字）")
+        self.assertEqual(req["image_paths"], [str(img.resolve())])
+
+    def test_paths_outside_hermes_image_cache_are_rejected(self) -> None:
+        secret = self.hermes_home / ".env"
+        secret.write_text("GLM_API_KEY=secret\n", encoding="utf-8")
+        outside_img = self.ctx.root / "outside.png"
+        outside_img.write_bytes(b"\x89PNG\r\n\x1a\noutside")
+        escaped_link = self.cache_dir / "link.png"
+        escaped_link.symlink_to(outside_img)
+
+        self.assertTrue(self._dispatch(
+            question="看图",
+            image_paths=[str(secret), str(outside_img), str(escaped_link)],
+        )["ok"])
+        self.assertNotIn("image_paths", self._last_request())
+
+    def test_worker_stages_attachments_and_passes_attach_flag_on_initial_turn_only(self) -> None:
+        worker = load("plugins/hlj-team/bin/worker.py")
+        img = self._make_cached_image("cashier.jpeg")
+        outside = self.ctx.root / "bad.jpeg"
+        outside.write_bytes(b"outside")
+        workdir = self.ctx.root / "work" / "t1"
+        workdir.mkdir(parents=True)
+        task = {
+            "operation": "new",
+            "request": {
+                "task_type": "debug", "environment": "prod", "service": "hplus",
+                "minutes": 60, "limit": 20, "question": "（仅截图，无文字）",
+                "image_paths": [str(img), str(outside)],
+            },
+        }
+        staged = worker._stage_attachments(task, workdir, str(self.hermes_home))
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0].parent.resolve(), (workdir / "attachments").resolve())
+        self.assertEqual(task["request"]["attachments"], ["attachments/screenshot.jpeg"])
+
+        prompt = worker._prompt(task, self.ctx.root)
+        self.assertIn("附件截图", prompt)
+        self.assertIn("先看附件截图", prompt)
+
+        seen_argvs: list[list[str]] = []
+        fake_node = self.ctx.root / "node"
+        fake_zcode = self.ctx.root / "zcode.cjs"
+        fake_node.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_zcode.write_text("", encoding="utf-8")
+        args = types.SimpleNamespace(
+            auth_env=[], codex_home=str(self.ctx.root / "codex"), zcode_data_dir=str(self.ctx.root / "zcode"),
+            hermes_home=str(self.hermes_home), model="glm-5.3", zcode_node_bin=str(fake_node),
+            zcode_bin=str(fake_zcode), timeout=120, db=str(self.ctx.root / "tasks.sqlite3"),
+            task_id="t1", operation_id="op1", fallback_base_url="", fallback_model="", fallback_auth_env="",
+        )
+
+        class FakeProc:
+            def __init__(self, argv, stdout, **kw):
+                seen_argvs.append(list(argv))
+                stdout.write(json.dumps({"type": "turn.completed", "sessionId": "s1", "payload": {"response": "ok"}}) + "\n")
+                stdout.flush()
+
+            def wait(self, timeout=None):
+                return 0
+
+        orig_popen = worker.subprocess.Popen
+        orig_set_sess = worker.store.set_codex_session
+        orig_prog = worker._progress
+        worker.subprocess.Popen = FakeProc
+        worker.store.set_codex_session = lambda *a, **k: None
+        worker._progress = lambda *a, **k: None
+        try:
+            worker._run_zcode(task, workdir, args, self.ctx.root / "wh", self.ctx.root / "codex", self.ctx.root)
+            worker._run_zcode(task, workdir, args, self.ctx.root / "wh", self.ctx.root / "codex", self.ctx.root, resume_session="s1")
+            worker._run_zcode(task, workdir, args, self.ctx.root / "wh", self.ctx.root / "codex", self.ctx.root, prompt_override="review", review=True)
+        finally:
+            worker.subprocess.Popen = orig_popen
+            worker.store.set_codex_session = orig_set_sess
+            worker._progress = orig_prog
+
+        self.assertIn("--attach", seen_argvs[0])
+        self.assertIn(str(staged[0]), seen_argvs[0])
+        self.assertNotIn("--attach", seen_argvs[1])
+        self.assertNotIn("--attach", seen_argvs[2])
 
 
 if __name__ == "__main__":

@@ -41,6 +41,9 @@ _MASK_PATTERNS = (
 
 _FEEDBACK_WEBHOOK_ENV = "HLJ_FEEDBACK_WEBHOOK_URL"
 _DEEP_WEBHOOK_ENV = "HLJ_DEEP_WEBHOOK_URL"
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_MAX_IMAGES = 6
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 CODEX_MAX_ATTEMPTS = 3
 OUTPUT_REPAIR_MAX_ATTEMPTS = 2
 DEFAULT_FALLBACK_BASE_URL = "https://api.deepseek.com/v1"
@@ -219,6 +222,25 @@ def _split_oversized(paragraph: str, max_bytes: int) -> list[str]:
     if current:
         pieces.append(current)
     return pieces or [""]
+
+
+_DWS_ENV_NAMES = ("HLJ_DWS_HOST", "HLJ_DWS_PORT", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")
+
+
+def _with_dws_creds(env: dict[str, str], hermes_home: str) -> dict[str, str]:
+    """The read-only warehouse connection for the Worker's own table lookups, in memory only.
+
+    Read with the Worker's own HOME for the same reason as the log-query key.
+    A partial configuration is handed over as nothing, so the lookup script
+    reports "未配置" instead of connecting halfway.
+    """
+    result = dict(env)
+    values = {name: _dotenv_value(hermes_home, name).strip() for name in _DWS_ENV_NAMES}
+    if all(values[name] for name in ("HLJ_DWS_HOST", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")):
+        for name, value in values.items():
+            if value:
+                result[name] = value
+    return result
 
 
 def _webhook_chunks(text: str, max_bytes: int = 3500) -> list[str]:
@@ -639,6 +661,11 @@ def _install_task_skill(workdir: Path, plugin_dir: Path, hermes_home: str = "") 
             hlj_destination = workdir / "skills" / "hlj-sls-troubleshooting"
             _copy_skill_tree(hlj_source, hlj_destination)
             break
+    # The read-only warehouse lookup follows the same rule: installed when the
+    # deployment has the skill, absent otherwise. The prompt's word is "如存在".
+    db_source = plugin_dir / "skills" / "hlj-db-query"
+    if (db_source / "SKILL.md").is_file():
+        _copy_skill_tree(db_source, workdir / "skills" / "hlj-db-query")
     return destination
 
 
@@ -1738,6 +1765,48 @@ def _escalate(
     return new_summary, new_report, record
 
 
+def _reflection_prompt(summary: str, fixes: list[str]) -> str:
+    """Reflexion, step one: name what went wrong before rewriting anything."""
+    return (
+        "你上一轮的输出没有通过独立复核。不要重新分析，也不要重新输出报告；"
+        "只写一段不超过 150 字的反思：哪些结论缺证据或与材料矛盾、复核意见为什么成立、"
+        "修正时要先核实什么。直接输出这段反思文本，不要 JSON，不要重写报告。\n"
+        "复核意见：\n- " + "\n- ".join(fixes[:5])
+        + "\n你上一轮的结论摘要：" + summary[:600]
+    )
+
+
+def _reflect(
+    task: dict[str, Any], workdir: Path, args: argparse.Namespace,
+    worker_home: Path, codex_home: Path, repository_root: Path,
+    session_id: str | None, summary: str, report: str, fixes: list[str],
+    route: dict[str, Any] | None,
+) -> str:
+    """One reflection pass in the worker's own session, kept for the repair round.
+
+    Returns "" on any failure (session missing, engine error, or the session
+    answering with a full result instead of a reflection); the repair then runs
+    exactly as it would have without reflection."""
+    if not session_id:
+        return ""
+    try:
+        raw, _resumed = _run_codex(
+            task, workdir, args, worker_home, codex_home, repository_root,
+            prompt_override=_reflection_prompt(summary, fixes),
+            resume_session=session_id,
+            route=route,
+        )
+    except WorkerError:
+        return ""
+    text = raw.strip()
+    if not text or _FEEDBACK_MARKER in text or _REPORT_MARKER in text:
+        # The session answered with a full result instead of a reflection; do not use it.
+        return ""
+    text = text[:600]
+    _atomic_json(workdir / "reflection.json", {"reflection": mask_text(text)})
+    return text
+
+
 def _unverified_summary(task: dict[str, Any], verdict: dict[str, Any]) -> tuple[str, str]:
     """(feedback text, notice for the report) when a result failed its review.
 
@@ -1788,6 +1857,8 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
         "提问人": request.get("reported_by") or None,
         "question": request.get("question") or None,
     }
+    if request.get("attachments"):
+        request_summary["附件截图"] = list(request["attachments"])
     followup = task.get("followup_prompt") if task["operation"] == "followup" else None
     task_instructions = {
         "consultation": (
@@ -1801,7 +1872,8 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
         "debug": (
             "这是排障任务。请先阅读 hlj-sls-troubleshooting 和 sls-log-query。若 sls-query-result.json 存在，先阅读它，"
             "但它只是起点，不能只读它。必须按下面的顺序做，每一步都不能跳："
-            "①先抓线索：从请求和顾问原话里提取发生时间（精确到分钟）、订单号（F 履约单号优先，其次 S 单号/付款单号）、"
+            "①先抓线索：先看附件截图（如有，已随消息附上并保存在 attachments/ 下），从截图、请求和顾问原话里提取报错文案、页面名称、"
+            "发生时间（精确到分钟）、订单号（F 履约单号优先，其次 S 单号/付款单号）、"
             "客户标识（手机号/姓名/微信号；日志里手机号是打码的，不能用后缀搜），写进报告的“线索”一节；哪样都没有就记“无”，用提问时间当锚点。"
             "②必须自己再查一轮日志（查询密钥已在环境变量 AGENT_SCOPE_SLS_API_KEY，用 skills/sls-log-query 的脚本以 python3 运行）："
             "先对涉及的服务各查一次当天的关键字 JVM running for（pod 启动时间+镜像版本），得到当天谁在几点发版/重启，"
@@ -1812,13 +1884,17 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
             "平台级故障（查 stargate 网关当小时的错误高峰——网络层故障没有重启迹象，时间线查不到）；"
             "跨服务依赖（本服务正常时，沿登录校验、上下游调用链上溯——上游挂了，下游看起来也会“正常”）；"
             "日志缺失（相关日志过期或查不到时，如实写“日志不足以排除故障”）。"
-            "查无对应证据时，按服务器问题判、置信度写 0.3 以下，依据写明“待查发版记录与网关日志”；不得因为查无证据而判成使用咨询。"
+            "反过来，若目标业务接口明确返回 code=0 正常、查不到对应报错，也不能单凭“十来分钟前发过版”或“别的接口 504”就套成服务器问题："
+            "先追跨服务上游，页面疑似缺按钮、点不了或展示空白时再查前端仓库 hplus-f 确认是未实现入口（需求）还是前端缺陷；"
+            "提问后二三十分钟且对不上客户/单号/金额的报错不得当作“提问后的复现”；未查询的时间段不得断言“已恢复”。"
+            "只有本服务、跨服务上游和前端入口都查过仍查无对应证据（或关键日志已过期）时，才按服务器问题判、置信度写 0.3 以下，依据写明“待查发版记录与网关日志”；不得因为查无证据而判成使用咨询。"
             "④读到异常就追调用链：网关 503/504/超时指向哪个下游服务，下游自己有什么异常，"
             "再用 rg 在代码快照里找对应类和调用方，确认谁依赖谁、断了影响谁；"
             "不要因为“只是某个服务的错误”就断定它与现象无关。"
             "遇到规则性拦截/业务提示文案，不要停在“规则如此”："
+            "先确认这条守卫文案在日志里真的被触发过（0 命中不得当根因）；"
             "用文案原文 rg 找到守卫代码，追问“命中拦截之后，被拦的对象有没有路径走到终态”（补偿任务、渠道失效回调、人工入口，挨个查）；"
-            "再查这段拦截逻辑的引入与修复历史（相关仓库有没有 fix/* 分支在飞、这段文案或守卫是否被回滚/拆过）——"
+            "再查这段拦截逻辑的引入与修复历史——本地工作树可能落后于线上镜像，工作树 rg 搜不到文案或看不清引入时间时，必须用 git log -S 或查近 7 天合并/fix 分支提交确认是否刚引入或已被热修/回滚——"
             "研发自己拆掉或回滚过的行为，就是缺陷；拦截把正常主流程的用户逼进无路可走，也是缺陷。"
             "⑤按顾问措辞校准方向（最后一步校准，不改变前面查到的证据）："
             "原话含受阻/紧急表述（打不开、上传不了、点不了、搜不到、系统异常、客户在等、加急、着急、异常、试了很多遍）→ 不判使用咨询；"
@@ -1867,7 +1943,8 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
     return (
         "你是 HLJ 的专用后台 Worker。"
         "请先阅读当前工作目录 skills/hlj-code-search/SKILL.md 和 request.json。"
-        "请检查 skills/hlj-sls-troubleshooting/SKILL.md 和 skills/sls-log-query/SKILL.md 是否存在，并按任务需要使用。"
+        "请检查 skills/hlj-sls-troubleshooting/SKILL.md 和 skills/sls-log-query/SKILL.md 是否存在，并按任务需要使用；"
+        "skills/hlj-db-query/SKILL.md 存在时，需要核对库里数据（客户、订单、单据在库里的状态、归属、记录）可以用它查数仓副本（副本每天凌晨同步，当天的数据看不到）。"
         "如果 skills/technical-writing/SKILL.md 存在，也先阅读它；研发群文本要使用平实、短句、证据优先的中文。"
         "如果 hplus-query-result.json 存在，优先使用其中的 H+ 客资搜索结果回答负责人、归属、城市和入库问题；如果 hplus-query-error.json 存在，说明 H+ 数据未取得。"
         + (" 再阅读 sls-query-result.json。" if task_type == "debug" else "")
@@ -2300,6 +2377,92 @@ def _available_routes(args: argparse.Namespace) -> list[dict[str, Any]]:
     return routes
 
 
+def _stage_attachments(task: dict[str, Any], workdir: Path, hermes_home: str) -> list[Path]:
+    """Copy validated cached screenshots into ``workdir/attachments`` and return their paths.
+
+    Only regular image files inside Hermes's image cache directories are accepted from
+    ``request.image_paths``, so an untrusted path in a task record cannot pull arbitrary files
+    into the Worker prompt.
+    """
+    request = task.get("request") or {}
+    attach_dir = (workdir / "attachments").resolve()
+    staged: list[Path] = []
+
+    raw_existing = request.get("attachments") or []
+    if isinstance(raw_existing, list):
+        for rel in raw_existing:
+            text = str(rel or "").strip()
+            if not text or "\x00" in text:
+                continue
+            try:
+                candidate = (workdir / text).resolve(strict=True)
+            except OSError:
+                continue
+            if candidate.is_file() and candidate.is_relative_to(attach_dir) and candidate.suffix.lower() in _IMAGE_EXTS:
+                if candidate not in staged:
+                    staged.append(candidate)
+
+    raw_paths = request.get("image_paths") or []
+    if isinstance(raw_paths, list) and raw_paths and len(staged) < _MAX_IMAGES:
+        base = Path(hermes_home).expanduser().resolve() if hermes_home else (Path.home() / ".hermes").resolve()
+        roots = ((base / "cache" / "images").resolve(), (base / "image_cache").resolve())
+        valid_sources: list[Path] = []
+        for raw in raw_paths:
+            text = str(raw or "").strip()
+            if not text or "\x00" in text:
+                continue
+            try:
+                src = Path(text).expanduser().resolve(strict=True)
+            except OSError:
+                continue
+            if not src.is_file() or src.suffix.lower() not in _IMAGE_EXTS:
+                continue
+            if not any(src.is_relative_to(root) for root in roots):
+                continue
+            try:
+                size = src.stat().st_size
+            except OSError:
+                continue
+            if 0 < size <= _MAX_IMAGE_BYTES and src not in valid_sources:
+                valid_sources.append(src)
+            if len(staged) + len(valid_sources) >= _MAX_IMAGES:
+                break
+        if valid_sources:
+            attach_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(attach_dir, 0o700)
+            total = len(staged) + len(valid_sources)
+            for idx, src in enumerate(valid_sources, len(staged) + 1):
+                suffix = src.suffix.lower() or ".png"
+                name = f"screenshot{suffix}" if total == 1 else f"screenshot_{idx}{suffix}"
+                dst = attach_dir / name
+                shutil.copy2(src, dst)
+                os.chmod(dst, 0o600)
+                staged.append(dst)
+
+    if staged:
+        request["attachments"] = [f"attachments/{p.name}" for p in staged]
+    return staged
+
+
+def _task_attachments(task: dict[str, Any], workdir: Path) -> list[Path]:
+    attach_dir = (workdir / "attachments").resolve()
+    raw = (task.get("request") or {}).get("attachments") or []
+    paths: list[Path] = []
+    if isinstance(raw, list):
+        for rel in raw:
+            text = str(rel or "").strip()
+            if not text or "\x00" in text:
+                continue
+            try:
+                candidate = (workdir / text).resolve(strict=True)
+            except OSError:
+                continue
+            if candidate.is_file() and candidate.is_relative_to(attach_dir) and candidate.suffix.lower() in _IMAGE_EXTS:
+                if candidate not in paths:
+                    paths.append(candidate)
+    return paths[:_MAX_IMAGES]
+
+
 def _run_zcode(
     task: dict[str, Any], workdir: Path, args: argparse.Namespace,
     worker_home: Path, codex_home: Path, repository_root: Path,
@@ -2317,6 +2480,8 @@ def _run_zcode(
     if not review:
         # The Worker runs its own log-query round with the skill's script; the key travels in memory only.
         env = _with_sls_key(env, PLUGIN_DIR, args.hermes_home)
+        # Same route for the read-only warehouse lookup.
+        env = _with_dws_creds(env, args.hermes_home)
     if route.get("provider_config"):
         provider_config = Path(str(route["provider_config"])).expanduser()
         if not provider_config.is_file():
@@ -2352,6 +2517,9 @@ def _run_zcode(
         ]
         if session_to_resume:
             argv.extend(["--resume", str(session_to_resume)])
+        elif not review and not prompt_override:
+            for img in _task_attachments(task, workdir):
+                argv.extend(["--attach", str(img)])
         state: dict[str, Any] = {"offset": 0, "session_id": "", "response": "", "marks": []}
         try:
             with events_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
@@ -2482,7 +2650,11 @@ def _run_codex(
                 prompt,
             ]
         else:
-            argv = common + [prompt]
+            attach_args: list[str] = []
+            if not prompt_override:
+                for img in _task_attachments(task, workdir):
+                    attach_args.extend(["-i", str(img)])
+            argv = common + attach_args + [prompt]
         try:
             with events_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
                 os.chmod(events_path, 0o600)
@@ -2688,7 +2860,7 @@ def _validate_and_repair(
             verdict["escalation"] = escalation
         return summary, report, [], [], verdict
 
-    def record(attempt: int, feedback: str, report: str, errors: list[str], verdict: dict[str, Any] | None) -> None:
+    def record(attempt: int, feedback: str, report: str, errors: list[str], verdict: dict[str, Any] | None, reflection: str = "") -> None:
         attempts.append(
             {
                 "attempt": attempt,
@@ -2699,6 +2871,7 @@ def _validate_and_repair(
                 "supervisor": (verdict or {}).get("status"),
                 "escalation": ((verdict or {}).get("escalation") or {}).get("status"),
                 "triage": ((verdict or {}).get("triage") or {}).get("status"),
+                "reflection": mask_text(reflection)[:600] if reflection else "",
             }
         )
         _atomic_json(workdir / "verification-attempts.json", {"task_type": task_type, "attempts": attempts})
@@ -2725,6 +2898,7 @@ def _validate_and_repair(
         return accept(summary, report, verdict or _supervisor_disabled())
 
     last_errors = errors
+    reflection = ""
     repairs_left, review_repairs_left = OUTPUT_REPAIR_MAX_ATTEMPTS, review_rounds
     for attempt in range(1, OUTPUT_REPAIR_MAX_ATTEMPTS + 1):
         by_review = not runtime
@@ -2733,15 +2907,24 @@ def _validate_and_repair(
         repairs_left -= 1
         if by_review:
             review_repairs_left -= 1
+            if not reflection:
+                # Reflexion: once, on the first review-driven repair, have the same
+                # session name what went wrong; later rounds reuse it without new calls.
+                reflection = _reflect(
+                    task, workdir, args, worker_home, codex_home, repository_root,
+                    session_id, summary, report, [e for e in last_errors if e.startswith("SUPERVISOR_REJECTED")] or last_errors, route,
+                )
         _progress(
             args, "repairing",
             f"输出未通过{'独立复核' if by_review else '后台校验'}，正在同一会话修复（第 {attempt} 轮）",
         )
+        reflection_block = f"\n\n你写过的反思（修复前先按它自查）：\n{reflection}" if reflection else ""
         repair_prompt = (
             "上一轮输出没有通过后台校验。请在同一会话中重新检查日志、代码和原始请求，"
             "只输出修正后的完整结果，不要解释修复过程。必须严格使用两段协议：\n"
             f"{_FEEDBACK_MARKER}\n<反馈群简短结论>\n{_REPORT_MARKER}\n<研发群完整报告>\n\n"
             "校验错误如下，请逐条修正：\n- " + "\n- ".join(last_errors[:6])
+            + reflection_block
             + "\n\n反馈群摘要不得暴露内部工具、重试或原始错误；研发报告必须区分事实、推测、证据、影响和建议。"
         )
         try:
@@ -2754,11 +2937,11 @@ def _validate_and_repair(
             session_id = resumed_session or session_id
         except WorkerError as exc:
             last_errors = [f"REPAIR_CODEX_FAILED: {exc.code}"]
-            record(attempt, "", errors=last_errors)
+            record(attempt, "", errors=last_errors, reflection=reflection)
             runtime = last_errors
             continue
         summary, report, errors, runtime, verdict = check(raw_output)
-        record(attempt, summary, report, errors, verdict)
+        record(attempt, summary, report, errors, verdict, reflection=reflection)
         if not errors:
             return accept(summary, report, verdict or _supervisor_disabled())
         last_errors = errors
@@ -2851,6 +3034,7 @@ def main() -> int:
     _progress(args, "preparing", "准备技能和代码仓库上下文")
 
     try:
+        _stage_attachments(task, workdir, args.hermes_home)
         _atomic_json(workdir / "request.json", task["request"])
         _install_task_skill(workdir, plugin_dir, args.hermes_home)
         _install_code_context(workdir, repository_root)

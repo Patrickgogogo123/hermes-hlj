@@ -21,15 +21,101 @@ from . import store
 _PLUGIN_DIR = Path(__file__).resolve().parent
 _ENVIRONMENTS = {"test", "pre", "prod"}
 _AUTH_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_MAX_IMAGES = 6
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_IMAGE_HINT_PATTERNS = (
+    re.compile(r"\[Image attached at:\s*([^\]]+)\]"),
+    re.compile(r"image_url:\s*([^\s\]~]+)"),
+)
+_TURN_IMAGES: dict[str, list[str]] = {}
 _ROUTER_INTENT_CONTEXT = (
     "企业微信反馈群里的消息默认都是要处理的问题：只要消息在说某个功能用不了、结果不对、看不懂、或者想要一个改进，"
     "就把原话原样交给 team_dispatch，由后台 Worker 去查。不要自己先判断它是故障、规则还是需求——"
     "这由 Worker 查过日志和代码之后来定。"
+    "如果本轮消息附带了截图（[Image attached at: ...]），一并把路径传给 team_dispatch 的 image_paths；"
+    "只有截图没有文字时也派单。"
     "只有两种情况不派单：一是消息明确不是在说问题（寒暄、表情、确认收到、对上一条回复的致谢）；"
     "二是用户在问一个已经有结论的任务的进展，这时用 team_task 查状态。"
     "拿不准是不是问题时，按问题处理，派单。"
     "历史上下文只用于解析明确的指代，不得把新消息自动继承成上一条 Worker 任务。"
 )
+
+
+def _message_text(user_message: Any) -> str:
+    if isinstance(user_message, str):
+        return user_message
+    if isinstance(user_message, list):
+        parts = [str(block.get("text") or "") for block in user_message if isinstance(block, dict) and block.get("type") == "text"]
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_image_hints(text: str) -> list[str]:
+    found: list[str] = []
+    for pattern in _IMAGE_HINT_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            raw = match.group(1).strip().strip('"').strip("'")
+            if raw and raw not in found:
+                found.append(raw)
+    return found
+
+
+def _image_cache_roots(hermes_home: Path) -> tuple[Path, ...]:
+    base = hermes_home.expanduser().resolve()
+    return ((base / "cache" / "images").resolve(), (base / "image_cache").resolve())
+
+
+def _safe_cached_images(raw_paths: list[str], hermes_home: Path) -> list[str]:
+    roots = _image_cache_roots(hermes_home)
+    accepted: list[str] = []
+    for raw in raw_paths:
+        text = str(raw or "").strip()
+        if not text or "\x00" in text:
+            continue
+        try:
+            candidate = Path(text).expanduser().resolve(strict=True)
+        except OSError:
+            continue
+        if not candidate.is_file() or candidate.suffix.lower() not in _IMAGE_EXTS:
+            continue
+        if not any(candidate.is_relative_to(root) for root in roots):
+            continue
+        try:
+            size = candidate.stat().st_size
+        except OSError:
+            continue
+        if size <= 0 or size > _MAX_IMAGE_BYTES:
+            continue
+        resolved = str(candidate)
+        if resolved not in accepted:
+            accepted.append(resolved)
+        if len(accepted) >= _MAX_IMAGES:
+            break
+    return accepted
+
+
+def _turn_image_key(identity: dict[str, str] | None, session_id: str | None = None) -> str:
+    if identity:
+        return f"{identity['platform']}:{identity['chat_id']}:{identity['user_id']}"
+    return str(session_id or "")
+
+
+def _remember_turn_images(kwargs: dict[str, Any]) -> None:
+    if str(kwargs.get("platform") or "").lower() not in {"wecom", "wecom_callback"}:
+        return
+    identity, _ = _identity()
+    key = _turn_image_key(identity, str(kwargs.get("session_id") or ""))
+    if not key:
+        return
+    text = _message_text(kwargs.get("user_message"))
+    paths = _safe_cached_images(_extract_image_hints(text), _hermes_home())
+    if paths:
+        _TURN_IMAGES[key] = paths
+        if len(_TURN_IMAGES) > 64:
+            _TURN_IMAGES.pop(next(iter(_TURN_IMAGES)))
+    else:
+        _TURN_IMAGES.pop(key, None)
 
 
 def _response_policy(ctx) -> dict[str, Any]:
@@ -91,7 +177,11 @@ def _deliver_worker_result(ctx, **kwargs: Any) -> dict[str, str] | None:
 
 
 def _before_llm_call(ctx, **kwargs: Any) -> dict[str, Any] | None:
-    return _deliver_worker_result(ctx, **kwargs) or _response_policy_prompt(ctx, **kwargs)
+    delivered = _deliver_worker_result(ctx, **kwargs)
+    if delivered:
+        return delivered
+    _remember_turn_images(kwargs)
+    return _response_policy_prompt(ctx, **kwargs)
 
 
 def _rewrite_feedback_output(ctx, response_text: str = "", platform: str = "", **_: Any) -> str | None:
@@ -543,6 +633,16 @@ def register(ctx) -> None:
         if error:
             return _json_result({"ok": False, "error": error})
         question = str(args.get("question") or "").strip()
+        raw_images: list[str] = []
+        if isinstance(args.get("image_paths"), list):
+            raw_images.extend(str(item) for item in args["image_paths"] if item)
+        raw_images.extend(_extract_image_hints(question))
+        turn_key = _turn_image_key(identity, session_id)
+        if turn_key and turn_key in _TURN_IMAGES:
+            raw_images.extend(_TURN_IMAGES[turn_key])
+        image_paths = _safe_cached_images(raw_images, _hermes_home())
+        if not question and image_paths:
+            question = "（仅截图，无文字）"
         task_type = _normalize_task_type(args.get("task_type"), question)
         if task_type not in {"auto", "consultation", "debug", "requirement"}:
             return _json_result({"ok": False, "error": "task_type 仅支持 auto、consultation、debug、requirement。"})
@@ -585,6 +685,8 @@ def register(ctx) -> None:
             "reported_at": store.beijing_now(),
             "reported_by": _reporter_name(),
         }
+        if image_paths:
+            request["image_paths"] = image_paths
         op_id = uuid.uuid4().hex
         try:
             created = store.create_task(config["db"], identity, request, operation_id=op_id)
@@ -701,7 +803,12 @@ def register(ctx) -> None:
                 "keyword": {"type": "string", "description": "错误关键词；与 trace_id 至少提供一个"},
                 "minutes": {"type": "integer", "minimum": 1, "maximum": 10080, "default": 60},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
-                "question": {"type": "string", "description": "顾问原话，原样照抄、不要改写或总结；用户接着补充时把几轮原话拼在一起"},
+                "question": {"type": "string", "description": "顾问原话，原样照抄、不要改写或总结；用户接着补充时把几轮原话拼在一起；只有截图没文字时可留空或填「（仅截图，无文字）」"},
+                "image_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "本轮消息附带的本地截图路径（来自消息中的 [Image attached at: ...]）；没有截图则省略",
+                },
             },
             "required": ["question"],
             "additionalProperties": False,
