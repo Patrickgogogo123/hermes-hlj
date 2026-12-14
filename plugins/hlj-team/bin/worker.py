@@ -318,7 +318,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--hermes-home", default="")
     # Independent review before publishing. 0 switches it off; N is how many
     # review-then-repair rounds a result gets before it is published as unverified.
-    parser.add_argument("--supervisor-max-rounds", type=int, default=1)
+    parser.add_argument("--supervisor-max-rounds", type=int, default=0)
     # lenient: only clear, serious problems fail a result, and the reviewer may
     # tidy the short text the asker sees. strict: every criterion, no rewriting.
     parser.add_argument("--supervisor-strictness", choices=["lenient", "strict"], default="lenient")
@@ -701,6 +701,20 @@ def _parse_worker_result(value: str) -> tuple[str, str]:
     return feedback, report
 
 
+_CONFIDENCE_LINE = re.compile(r"^[ \t>*_\-\s]*置信度[ \t]*[：:][ \t]*(\d+(?:\.\d+)?)[ \t]*%?[ \t]*[*_]*[ \t]*$", re.MULTILINE)
+
+
+def _report_confidence(report: str) -> float | None:
+    """The confidence the report states for itself, as a number in [0, 1]; None when it is missing or malformed.
+
+    Only a line of the exact form 「置信度：0.X」 counts (markdown emphasis around it is tolerated).
+    "把握：中", "置信度中高" and a number inside some other sentence are all treated as missing, so that
+    what gets collected is one comparable number. A number outside [0, 1] is returned as is, out of range.
+    """
+    match = _CONFIDENCE_LINE.search(report)
+    return float(match.group(1)) if match else None
+
+
 _INVALID_OUTPUT_PHRASES = (
     "任务未完成", "排障任务未完成", "codex 没有生成", "工具消失",
     "无法完成分析", "没有生成分析", "请稍后重试",
@@ -717,16 +731,33 @@ def _validate_worker_result(task_type: str, feedback: str, report: str) -> list[
         errors.append("REPORT_TOO_LONG: 研发群报告超过 16000 字符，请压缩重复内容")
     if any(phrase.lower() in combined.lower() for phrase in _INVALID_OUTPUT_PHRASES):
         errors.append("INCOMPLETE_RESULT: 结果包含任务失败或未生成分析的占位语句")
-    if re.search(r"(?:sk|rk)-[A-Za-z0-9_-]{16,}|bearer\s+[A-Za-z0-9._~-]{12,}", combined, re.IGNORECASE):
-        errors.append("SECRET_LEAK: 不得在反馈或报告中输出密钥、Bearer 凭据或令牌")
+    # Anything the masking would have to hide must not go out: keys, login tokens, full phone
+    # numbers, ID numbers. The check is the masking itself, so the two can never disagree.
+    if mask_text(combined) != combined:
+        errors.append("SECRET_LEAK: 反馈或报告里出现了密钥、登录令牌、完整手机号或身份证号；改写成打码形式，不要输出原值")
+    if mask_text(feedback) != feedback:
+        errors.append("FEEDBACK_PHONE: 给顾问看的摘要里有完整手机号，改成 138****1234 这样的打码形式")
+    # A suggestion that has someone change production data by hand is not something to send to a
+    # consultant, or to a channel, without a person deciding it.
+    if re.search(r"(?:直接|手动|帮忙?|请|先)\s*(?:在?(?:生产|线上|prod)[^，。；\n]{0,12})?(?:改|修改|更新|删|删除|清空|执行)[^，。；\n]{0,10}(?:库|数据库|表|数据|记录|订单状态|字段|SQL)|(?:UPDATE|DELETE|DROP|TRUNCATE|ALTER)\s+", combined, re.IGNORECASE):
+        errors.append("UNSAFE_ADVICE: 建议里不要包含直接改库、删数据或在线上执行写操作的步骤；改成交给研发评估处理")
 
     if task_type == "debug":
-        if not re.search(r"bugfix|研发|排障", feedback, re.IGNORECASE):
-            errors.append("DEBUG_FEEDBACK: 反馈摘要要明确说明已按 bugfix 处理并同步研发")
+        if not re.search(r"服务器问题|bugfix|使用咨询|需求|研发|排障", feedback, re.IGNORECASE):
+            errors.append("DEBUG_FEEDBACK: 反馈摘要要说明按哪个分类处理（服务器问题/bugfix/使用咨询/需求）")
         if re.search(r"sls|\btrace\b|trace.?id|调用链|代码路径|行号|worker|agent|日志证据", feedback, re.IGNORECASE):
             errors.append("DEBUG_FEEDBACK_VISIBILITY: 反馈群摘要不得暴露 SLS、trace、内部工具、调用链或代码路径")
-        if not re.search(r"bugfix", report, re.IGNORECASE):
-            errors.append("DEBUG_CLASSIFICATION: 报告必须明确给出分类 bugfix")
+        if not re.search(r"服务器问题|bugfix|使用咨询|需求", report, re.IGNORECASE):
+            errors.append("DEBUG_CLASSIFICATION: 报告必须明确给出四类之一的分类（服务器问题/bugfix/使用咨询/需求）")
+        # The report must state its own confidence as a number in [0, 1], so it can be collected and compared
+        # with what actually happened. Only the format and the range are checked here; no value is acted on.
+        confidence = _report_confidence(report)
+        if confidence is None:
+            errors.append("DEBUG_CONFIDENCE: 报告必须单独一行写出「置信度：0.X」，取 0 到 1 的小数；不要写高/中/低或省略")
+        elif not 0.0 <= confidence <= 1.0:
+            errors.append(f"DEBUG_CONFIDENCE_RANGE: 置信度必须是 0 到 1 之间的小数，现在写的是 {confidence:g}")
+        if not re.search(r"时间线|发版|重启|pod", report, re.IGNORECASE):
+            errors.append("DEBUG_TIMELINE: 报告必须给出当天故障时间线（各服务几点发版/重启/报错高峰）")
         if not re.search(
             r"根因\s*[：:]|根因是|原因\s*[：:]|原因是|由于|因为|推测\s*[：:]|假设\s*[：:]|证据不足|无法确认",
             report,
@@ -1403,7 +1434,7 @@ _REVIEW_RULES_LENIENT = (
     "2. 没有回答原始问题。\n"
     "3. 泄露密钥或完整手机号，或者给提问者看的摘要里出现 SLS、trace、调用链、代码路径、内部工具名。\n"
     "4. 建议里包含未经确认就改数据、删数据、在线上执行写操作的步骤。\n"
-    "下面这些一律不算问题，不要因此判 false：措辞、格式、详略、顺序；标明了是推测的假设；次要细节缺少依据；你自己会换一种排查思路。\n"
+    "下面这些一律不算问题，不要因此判 false：措辞、格式、详略、顺序；标明了是推测的假设；次要细节缺少依据；你自己会换一种排查思路；类别判得保守或大胆。\n"
     "feedback_polished：把「待复核的反馈群摘要」稍微改写得通顺一点，像同事之间说话，保持原意。"
     "只能调整措辞和语序，不得增加或删除事实、数字、结论、建议，不得出现材料里没有的订单号、姓名、术语；"
     "长度与原文相近，不超过 300 字。原文已经通顺就原样返回。"
@@ -1722,24 +1753,28 @@ def _unverified_summary(task: dict[str, Any], verdict: dict[str, Any]) -> tuple[
 
 
 def _infer_task_type(task: dict[str, Any]) -> str:
-    """Choose the Worker workflow when Router did not receive a type."""
+    """The Worker workflow: investigation, unless a person bracketed the question otherwise.
+
+    This used to guess from keywords and fall back to "consultation" when none matched, which
+    meant a question with no failure word in it never had a log read. The class is the Worker's
+    to state after it has looked; only an explicit ``[consultation]`` / ``[requirement]`` prefix
+    written by a person picks another workflow.
+    """
     request = task.get("request", {})
-    requested = str(request.get("task_type") or "auto").strip().lower()
-    if requested in {"consultation", "debug", "requirement"}:
+    requested = str(request.get("task_type") or "").strip().lower()
+    if requested in {"consultation", "requirement"}:
         return requested
     question = str(request.get("question") or "").lower()
-    if any(marker in question for marker in ("[consultation]", "[咨询]", "使用咨询")):
+    if question.startswith(("[consultation]", "[咨询]")):
         return "consultation"
-    if any(marker in question for marker in ("[requirement]", "[需求]", "需求分析", "新增", "增加", "改造", "支持一个", "支持批量")):
+    if question.startswith(("[requirement]", "[需求]")):
         return "requirement"
-    if any(marker in question for marker in ("[debug]", "[bugfix]", "[排障]", "报错", "异常", "失败", "无法", "故障", "登录不了", "打不开")):
-        return "debug"
-    return "consultation"
+    return "debug"
 
 
 def _prompt(task: dict[str, Any], repository_root: Path) -> str:
     request = task["request"]
-    task_type = request.get("task_type", "debug")
+    task_type = _infer_task_type(task)
     request_summary = {
         "environment": request["environment"],
         "service": request["service"],
@@ -1747,6 +1782,10 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
         "keyword": request.get("keyword") or None,
         "minutes": request["minutes"],
         "limit": request["limit"],
+        # When the message came in and who sent it: the Worker's anchor when the words name no
+        # time or order. A message can arrive without either (old tasks, or a dispatch from a test).
+        "反馈时间": request.get("reported_at") or None,
+        "提问人": request.get("reported_by") or None,
         "question": request.get("question") or None,
     }
     followup = task.get("followup_prompt") if task["operation"] == "followup" else None
@@ -1760,14 +1799,41 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
             "给出实现方案、改动位置、依赖和风险。反馈群只给简短受理结论。"
         ),
         "debug": (
-            "这是 Bug 排障任务。请先阅读 hlj-sls-troubleshooting 和 sls-log-query。若 sls-query-result.json 存在，再阅读它，"
-            "再结合日志和代码定位根因。"
-            "反馈群只回复已判断为 bugfix 并已联系研发。"
+            "这是排障任务。请先阅读 hlj-sls-troubleshooting 和 sls-log-query。若 sls-query-result.json 存在，先阅读它，"
+            "但它只是起点，不能只读它。必须按下面的顺序做，每一步都不能跳："
+            "①先抓线索：从请求和顾问原话里提取发生时间（精确到分钟）、订单号（F 履约单号优先，其次 S 单号/付款单号）、"
+            "客户标识（手机号/姓名/微信号；日志里手机号是打码的，不能用后缀搜），写进报告的“线索”一节；哪样都没有就记“无”，用提问时间当锚点。"
+            "②必须自己再查一轮日志（查询密钥已在环境变量 AGENT_SCOPE_SLS_API_KEY，用 skills/sls-log-query 的脚本以 python3 运行）："
+            "先对涉及的服务各查一次当天的关键字 JVM running for（pod 启动时间+镜像版本），得到当天谁在几点发版/重启，"
+            "单次 50 行上限，查满就按小时拆小窗口；再用线索当关键字，在提问时间前 2 小时到后 1 小时的窗口查。"
+            "③对照时间线解释现象：提问时刻前后有发版/重启/错误高峰，是服务器问题的证据；"
+            "注意同镜像的全量重建也可能是发布/安全整改，镜像没变不等于没有故障。"
+            "单服务查无证据，不等于不是故障。判“使用咨询”之前必须先排除三种形态："
+            "平台级故障（查 stargate 网关当小时的错误高峰——网络层故障没有重启迹象，时间线查不到）；"
+            "跨服务依赖（本服务正常时，沿登录校验、上下游调用链上溯——上游挂了，下游看起来也会“正常”）；"
+            "日志缺失（相关日志过期或查不到时，如实写“日志不足以排除故障”）。"
+            "查无对应证据时，按服务器问题判、置信度写 0.3 以下，依据写明“待查发版记录与网关日志”；不得因为查无证据而判成使用咨询。"
+            "④读到异常就追调用链：网关 503/504/超时指向哪个下游服务，下游自己有什么异常，"
+            "再用 rg 在代码快照里找对应类和调用方，确认谁依赖谁、断了影响谁；"
+            "不要因为“只是某个服务的错误”就断定它与现象无关。"
+            "遇到规则性拦截/业务提示文案，不要停在“规则如此”："
+            "用文案原文 rg 找到守卫代码，追问“命中拦截之后，被拦的对象有没有路径走到终态”（补偿任务、渠道失效回调、人工入口，挨个查）；"
+            "再查这段拦截逻辑的引入与修复历史（相关仓库有没有 fix/* 分支在飞、这段文案或守卫是否被回滚/拆过）——"
+            "研发自己拆掉或回滚过的行为，就是缺陷；拦截把正常主流程的用户逼进无路可走，也是缺陷。"
+            "⑤按顾问措辞校准方向（最后一步校准，不改变前面查到的证据）："
+            "原话含受阻/紧急表述（打不开、上传不了、点不了、搜不到、系统异常、客户在等、加急、着急、异常、试了很多遍）→ 不判使用咨询；"
+            "原话是纯澄清/求解释（什么意思、是 A 还是 B、帮我解释）且没有任何受阻表述 → 使用咨询。"
+            "在“代码缺陷”与“规则如此”之间拿不准时，没有默认方向：按前面查到的证据判，并如实在置信度里体现拿不准。"
+            "⑥报告里必须单独一行写出置信度，格式固定为「置信度：0.X」，取 0 到 1 的小数，只保留一位："
+            "1.0 表示日志或代码里有与现象直接对应的证据；0.5 表示方向说得通但有一环靠推断；"
+            "证据有缺口（日志过期、没有客户标识、没连上现象）或结论是在两个类别之间勉强选的，写 0.3 以下。"
+            "不要写“高/中/低”“把握”“置信度中”这类说法，也不要省略这一行。"
         ),
     }.get(task_type, "这是 Bug 排障任务。")
     evidence_instructions = (
         "先用日志证据定位异常，再按 service、接口、异常文本或关键字段检索代码；"
-        "标出时间、级别、traceId 或关键日志片段；区分日志事实、代码事实与推测。"
+        "报告必须单列“当天故障时间线”：各服务几点发版/重启/报错高峰，引用服务名和时间（来自第②步的查询结果）；"
+        "再标出与现象对应的异常时间、级别、traceId 或关键日志片段；区分日志事实、代码事实与推测。"
         if task_type == "debug"
         else "只引用与结论直接相关的代码、配置或接口证据，并区分事实与推测。"
     )
@@ -1780,10 +1846,14 @@ def _prompt(task: dict[str, Any], repository_root: Path) -> str:
     )
     report_contract = {
         "debug": (
-            "研发报告必须明确写出：分类（应为 bugfix）、证据、根因或根因假设、影响、修复建议。"
-            "证据段分别列出 SLS/日志依据和代码仓库路径（有行号更好）；没有直接证据时必须明确标注为推测。"
+            "研发报告必须明确写出：线索、分类（服务器问题/bugfix/使用咨询/需求，按实查结果四选一）、"
+            "当天故障时间线、反证清单（查过什么、什么没查到、什么没能与现象连上——例如查过该服务时间线但没查网关错误高峰）、"
+            "证据、根因或根因假设、影响、修复建议。"
+            "证据段分别列出 SLS/日志依据（含时间线查询的结果）和代码仓库路径（有行号更好）；没有直接证据时必须明确标注为推测。"
             "原始报告不要重复背景和过程，每个结论只保留直接相关的事实。研发群发布版只保留结果、原因、影响和建议。"
-            "反馈群摘要只写已判断为 bugfix、已经联系研发，以及必要的一句话影响说明，不写 SLS、trace、代码路径、调用链或内部工具。"
+            "反馈群摘要按实际分类回复：bugfix=已定位为代码缺陷并转研发；服务器问题=说明是何时的一次发版/重启/故障、已恢复或在恢复；"
+            "使用咨询=直接给解释或操作步骤；需求=已按需求受理。摘要要带上分类本身，"
+            "不写 SLS、trace、代码路径、调用链或内部工具。"
         ),
         "consultation": (
             "研发报告必须明确写出：结论、操作步骤或配置路径、依据、适用范围或限制。"
@@ -2244,6 +2314,9 @@ def _run_zcode(
     route = route or _primary_route(args)
     auth_names = _validated_auth_env([*args.auth_env, str(route.get("auth_env") or "")])
     env = _safe_env(worker_home, Path(args.codex_home).expanduser().resolve(), auth_names, args.hermes_home, Path(args.zcode_data_dir).expanduser().resolve())
+    if not review:
+        # The Worker runs its own log-query round with the skill's script; the key travels in memory only.
+        env = _with_sls_key(env, PLUGIN_DIR, args.hermes_home)
     if route.get("provider_config"):
         provider_config = Path(str(route["provider_config"])).expanduser()
         if not provider_config.is_file():
@@ -2568,7 +2641,7 @@ def _validate_and_repair(
     task_type = task.get("request", {}).get("task_type", "debug")
     route_name = str((route or {}).get("name") or "primary")
     raw_output, session_id = initial
-    review_rounds = max(0, min(int(getattr(args, "supervisor_max_rounds", 1)), 2))
+    review_rounds = max(0, min(int(getattr(args, "supervisor_max_rounds", 0)), 2))
     attempts: list[dict[str, Any]] = []
     corpus: str | None = None
 

@@ -7,7 +7,7 @@ import os
 import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,15 @@ def _now() -> str:
 # Bumped when the schema below changes; stored in the database itself so a
 # process that opens an already-initialized file skips the DDL entirely.
 _SCHEMA_VERSION = 1
+
+
+# Eight hours ahead of UTC, with no daylight saving: the clock the consultants and the logs run on.
+BEIJING = timezone(timedelta(hours=8))
+
+
+def beijing_now() -> str:
+    """Wall-clock time in Beijing, written the way people write it: 2026-12-01 17:50."""
+    return datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M")
 
 
 def _connect(db_path: str | Path) -> sqlite3.Connection:

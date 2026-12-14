@@ -9,7 +9,12 @@ This worker only investigates logs through the shared AgentScope service. The Ro
 
 The supported environments are `test`, `pre`, and `prod`. Every query must include a service and at least one exact condition (`trace_id` or `keyword`). The query window is at most seven days and the result limit is at most 50. Do not scan logs without a condition.
 
-Use only the query result supplied in the task directory. Do not use Alibaba Cloud SDK credentials, local fallback scripts, cache refresh, write APIs, or other external services. State what the logs prove, distinguish inference from evidence, and mention gaps when the result is incomplete.
+The pre-queried `sls-query-result.json` is only the starting point, never the whole investigation. The Worker must run at least one query round itself with this same script (`python3 skills/sls-log-query/scripts/agent_scope_sls_query.py --environment prod --service <名> --keyword <词> --from "<yyyy-MM-dd HH:mm:ss>" --to "…" --limit 50`); the query key is provided in the environment variable `AGENT_SCOPE_SLS_API_KEY`, never read from files. A debug task must query at minimum:
+
+1. the deploy/restart timeline: keyword `JVM running for` for every involved service over the question's day (each hit is a pod start carrying its image version); when a query returns the 50-line cap, split the window by hour;
+2. the clue: the order number, traceId or the exact error text, in a window from 2 hours before to 1 hour after the question.
+
+Do not use Alibaba Cloud SDK credentials, direct gateway calls without this wrapper (raw gateway responses are unmasked), local fallback scripts, cache refresh, write APIs, or other external services. State what the logs prove, distinguish inference from evidence, and mention gaps when the result is incomplete.
 
 ## Query key
 
