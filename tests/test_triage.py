@@ -349,7 +349,6 @@ class WorkerSignalTest(unittest.TestCase):
             triage_mode="auto", triage_base_url="", triage_auth_env="",
             triage_workers="", triage_judge_model="", triage_timeout=60,
             triage_providers=json.dumps(PROVIDERS, ensure_ascii=False),
-            screen_mode="off", screen_app="", screen_model="", screen_fallback_models="",
             publish_mode="off", publish_model="",
         )
         (self.work / "request.json").write_text(json.dumps(REQUEST, ensure_ascii=False), encoding="utf-8")
@@ -357,16 +356,12 @@ class WorkerSignalTest(unittest.TestCase):
         self.real = {
             "run": self.worker.triage.run,
             "chat": self.worker.triage.chat,
-            "capture": self.worker.screen.capture,
-            "read_text": self.worker.screen.read_text,
             "triage": self.worker._triage,
         }
 
     def tearDown(self) -> None:
         self.worker.triage.run = self.real["run"]
         self.worker.triage.chat = self.real["chat"]
-        self.worker.screen.capture = self.real["capture"]
-        self.worker.screen.read_text = self.real["read_text"]
         self.worker._triage = self.real["triage"]
         for name in KEY_ENV:
             os.environ.pop(name, None)
@@ -546,109 +541,6 @@ class WorkerSignalTest(unittest.TestCase):
         self.args.publish_mode = "on"
         self.assertEqual(self.worker._publish_summary(self.task, self.work, self.args, SUMMARY, REPORT, self._corpus()), SUMMARY)
 
-    # --- the WeCom window -------------------------------------------------
-
-    def test_the_window_is_not_read_when_the_mode_is_off(self) -> None:
-        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
-        self.assertFalse((self.work / "wecom-window-text.md").exists())
-
-    def test_a_missing_configuration_is_recorded_and_never_raises(self) -> None:
-        self.args.screen_mode = "on"
-        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
-        self.assertFalse((self.work / "wecom-window-text.md").exists())
-        self.assertEqual(json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))["error_code"], "SCREEN_NOT_CONFIGURED")
-
-    def test_only_the_text_of_the_window_is_kept(self) -> None:
-        self.args.screen_mode = "on"
-        self._keys("minimax", "zhipu")
-        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
-        self.worker.screen.read_text = lambda image, base_url, key, model, timeout: "客户说订单 C33012184nODXv2 付不了款，手机号 13800138000"
-        path = self.worker._capture_wecom_text(self.task, self.work, self.args)
-        self.assertIsNotNone(path)
-        text = path.read_text(encoding="utf-8")
-        self.assertIn("C33012184nODXv2", text)
-        self.assertNotIn("13800138000", text)
-        self.assertEqual(list(self.work.rglob("*.png")), [])
-        result = json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["model"], "MiniMax-M4")
-        self.assertEqual(result["failed_models"], [])
-
-    def test_the_window_falls_back_to_the_next_model(self) -> None:
-        self.args.screen_mode = "on"
-        self._keys("minimax", "zhipu")
-        tried: list[str] = []
-
-        def read_text(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
-            tried.append(model)
-            if model == "MiniMax-M4":
-                raise self.worker.screen.ScreenError("HTTP_402")
-            return "客户说订单 C33012184nODXv2 付不了款"
-
-        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
-        self.worker.screen.read_text = read_text
-        path = self.worker._capture_wecom_text(self.task, self.work, self.args)
-        self.assertEqual(tried, ["MiniMax-M4", "glm-5.3-flash"])
-        self.assertIn("读取模型：glm-5.3-flash", path.read_text(encoding="utf-8"))
-        result = json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))
-        self.assertEqual(result["model"], "glm-5.3-flash")
-        self.assertEqual(result["failed_models"], [{"model": "MiniMax-M4", "error_code": "HTTP_402"}])
-
-    def test_a_model_without_a_credential_is_skipped(self) -> None:
-        self.args.screen_mode = "on"
-        self._keys("zhipu")
-        tried: list[str] = []
-
-        def read_text(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
-            tried.append(model)
-            return "客户说订单 C33012184nODXv2 付不了款"
-
-        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
-        self.worker.screen.read_text = read_text
-        self.assertIsNotNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
-        self.assertEqual(tried, ["glm-5.3-flash"])
-
-    def test_the_fallback_can_be_switched_off(self) -> None:
-        self.args.screen_mode = "on"
-        self.args.screen_fallback_models = "none"
-        self._keys("minimax", "zhipu")
-
-        def boom(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
-            raise self.worker.screen.ScreenError("HTTP_402")
-
-        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
-        self.worker.screen.read_text = boom
-        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
-        result = json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))
-        self.assertEqual([item["model"] for item in result["failed_models"]], ["MiniMax-M4"])
-
-    def test_every_model_failing_is_still_only_a_missing_evidence(self) -> None:
-        self.args.screen_mode = "on"
-        self._keys("minimax", "zhipu")
-
-        def boom(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
-            raise self.worker.screen.ScreenError("HTTP_500")
-
-        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
-        self.worker.screen.read_text = boom
-        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
-        self.assertFalse((self.work / "wecom-window-text.md").exists())
-        result = json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual([item["model"] for item in result["failed_models"]], ["MiniMax-M4", "glm-5.3-flash"])
-
-    def test_a_failed_capture_costs_the_task_nothing(self) -> None:
-        self.args.screen_mode = "on"
-        self._keys("minimax", "zhipu")
-
-        def boom(app: str) -> bytes:
-            raise self.worker.screen.ScreenError("SCREEN_WINDOW_NOT_FOUND")
-
-        self.worker.screen.capture = boom
-        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
-        self.assertFalse((self.work / "wecom-window-text.md").exists())
-        self.assertEqual(json.loads((self.work / "screen-result.json").read_text(encoding="utf-8"))["error_code"], "SCREEN_WINDOW_NOT_FOUND")
-
     # --- the gate ---------------------------------------------------------
 
     def test_the_signal_reaches_the_verdict_without_changing_the_result(self) -> None:
@@ -741,40 +633,6 @@ class WorkerSignalTest(unittest.TestCase):
             [("裁定", "glm-5.4", "MODEL_RATE_LIMITED"), ("定位", "三模型定位", "TRIAGE_CONFLICT")],
         )
 
-    def test_a_window_read_that_degraded_says_which_model_it_left(self) -> None:
-        self.args.screen_mode = "on"
-        self._keys("minimax", "zhipu")
-
-        def read_text(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
-            if model == "MiniMax-M4":
-                raise self.worker.screen.ScreenError("MODEL_NO_QUOTA")
-            return "客户说订单 C33012184nODXv2 付不了款"
-
-        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
-        self.worker.screen.read_text = read_text
-        path = self.worker._capture_wecom_text(self.task, self.work, self.args)
-        self.assertIsNotNone(path)
-        self.assertEqual(
-            [(entry["stage"], entry["model"], entry["code"], entry["note"]) for entry in self._signals()],
-            [("截屏", "MiniMax-M4", "MODEL_NO_QUOTA", "已降级到下一个模型")],
-        )
-        self.assertIn("已降级到下一个模型", self.worker._signal_report(self.work))
-
-    def test_a_window_nobody_could_read_says_so(self) -> None:
-        self.args.screen_mode = "on"
-        self._keys("minimax", "zhipu")
-
-        def boom(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
-            raise self.worker.screen.ScreenError("MODEL_RATE_LIMITED")
-
-        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
-        self.worker.screen.read_text = boom
-        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
-        self.assertEqual(
-            [(entry["model"], entry["note"]) for entry in self._signals()],
-            [("MiniMax-M4", "已降级到下一个模型"), ("glm-5.3-flash", "没有可用的模型，本次不读窗口")],
-        )
-
     def test_a_publish_model_without_quota_is_named_and_the_original_is_kept(self) -> None:
         self.args.publish_mode = "on"
         self._keys("zhipu")
@@ -809,8 +667,8 @@ class WorkerSignalTest(unittest.TestCase):
     def test_a_corrupted_record_neither_crashes_nor_hides_a_new_failure(self) -> None:
         (self.work / "signal-errors.json").write_text("{not json", encoding="utf-8")
         self.assertEqual(self.worker._signal_report(self.work), "")
-        self.worker._signal_error(self.work, self.args, "screen", "m", "SCREEN_EMPTY_READ")
-        self.assertEqual([entry["code"] for entry in self._signals()], ["SCREEN_EMPTY_READ"])
+        self.worker._signal_error(self.work, self.args, "publish", "m", "PUBLISH_ERROR")
+        self.assertEqual([entry["code"] for entry in self._signals()], ["PUBLISH_ERROR"])
 
     def test_a_route_that_ran_out_of_quota_and_degraded_is_reported(self) -> None:
         real_run = self.worker._run_codex

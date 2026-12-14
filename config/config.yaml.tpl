@@ -84,15 +84,6 @@ plugins:
           # 留空使用内置裁定模型 glm-5.4@zhipu（只在不一致或校验不过时兜底判一次）。
           triage_judge_model: ""
           triage_timeout: 120
-          # 企业微信窗口截屏：视觉模型读出窗口里的文字，截图不落盘，只把文字写进证据。
-          # off 关闭；auto 表示配置了端点和密钥才截；on 表示一定要截（失败也不影响任务）。
-          screen_mode: off
-          # 窗口所属应用名，留空默认「企业微信」。
-          screen_app: ""
-          # 留空使用内置 MiniMax-M4@minimax。
-          screen_model: ""
-          # 第一个模型读不出来时依次尝试；留空使用内置 glm-5.3-flash@zhipu，写 none 关闭降级。
-          screen_fallback_models: ""
           # 推送文案：裁定模型把反馈群摘要改写得更像同事说话，改写稿必须过运行时校验，
           # 不过就推原文案。off 关闭；auto 表示配置了端点和密钥才改写。
           publish_mode: off

@@ -25,7 +25,6 @@ if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
 import clues
-import screen
 import store
 import triage
 
@@ -363,12 +362,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--triage-timeout", type=int, default=120)
     # Which endpoint and credential a provider alias stands for, as JSON.
     parser.add_argument("--triage-providers", default="")
-    # WeCom window: a vision model reads the messages, the picture is not kept.
-    parser.add_argument("--screen-mode", choices=["off", "auto", "on"], default="off")
-    parser.add_argument("--screen-app", default="")
-    parser.add_argument("--screen-model", default="")
-    # Tried in order when the first model cannot read the window; "none" switches that off.
-    parser.add_argument("--screen-fallback-models", default="")
     # The pushed feedback text, rewritten by the judge model and re-checked.
     parser.add_argument("--publish-mode", choices=["off", "auto", "on"], default="off")
     parser.add_argument("--publish-model", default="")
@@ -834,7 +827,7 @@ _IDENTIFIERS = (
     ("traceId", re.compile(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})(?![0-9A-Za-z])")),
     ("userId/customerId", re.compile(r"(?i)(?:user_?id|customer_?id|客户\s?i[cd]|客户编号|用户编号|uid)\s*[=:：是为]*\s*#?\s*(\d{5,10})")),
 )
-_EVIDENCE_FILES = ("request.json", "sls-query-result.json", "hplus-query-result.json", "hplus-query-error.json", "wecom-window-text.md")
+_EVIDENCE_FILES = ("request.json", "sls-query-result.json", "hplus-query-result.json", "hplus-query-error.json")
 _EVIDENCE_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".txt", ".py"}
 
 
@@ -904,7 +897,7 @@ def _unsupported_identifiers(corpus: str, *texts: str) -> list[str]:
 def _review_material(workdir: Path) -> str:
     """The evidence a reviewer may rely on, already masked, capped to keep the review affordable."""
     parts: list[str] = []
-    for name in ("request.json", "wecom-window-text.md", "sls-query-result.json", "hplus-query-result.json"):
+    for name in ("request.json", "sls-query-result.json", "hplus-query-result.json"):
         path = workdir / name
         if path.is_file():
             parts.append(f"### {name}\n{_read_text_cached(path)}")
@@ -914,7 +907,7 @@ def _review_material(workdir: Path) -> str:
     return text
 
 
-# --- Extra signals: three-model localization, the WeCom window, the pushed text
+# --- Extra signals: three-model localization, the pushed text
 #
 # Nothing in this block may cost a task its result. Every failure is turned
 # into a record carrying a code, the Worker's own analysis is published
@@ -937,10 +930,6 @@ _DEFAULT_PROVIDERS: dict[str, dict[str, str]] = {
     "zhipu": {"base_url": "https://open.bigmodel.cn/api/paas/v4", "auth_env": "ZHIPU_API_KEY"},
     "minimax": {"base_url": "https://api.minimaxi.com/v1", "auth_env": "MINIMAX_API_KEY"},
 }
-# The window is read by the first model that can; the rest are tried in order.
-_DEFAULT_SCREEN_MODEL = "MiniMax-M4@minimax"
-_DEFAULT_SCREEN_FALLBACKS = "glm-5.3-flash@zhipu"
-
 # What an extra signal failed with, in words. A signal that stops working must
 # be visible: which model, and why, including when it quietly degraded.
 _SIGNAL_MESSAGES = {
@@ -964,17 +953,6 @@ _SIGNAL_MESSAGES = {
     "TRIAGE_INSUFFICIENT": "证据不足，未采信",
     "TRIAGE_CONFLICT": "没能裁定",
     "TRIAGE_FAILED": "没有取得结果",
-    "SCREEN_NOT_CONFIGURED": "没有配置端点或密钥",
-    "SCREEN_WINDOW_NOT_FOUND": "找不到窗口或没有辅助功能权限",
-    "SCREEN_BOUNDS_TIMEOUT": "查询窗口位置超时",
-    "SCREEN_CAPTURE_FAILED": "截屏失败或没有屏幕录制权限",
-    "SCREEN_CAPTURE_TIMEOUT": "截屏超时",
-    "SCREEN_EMPTY_IMAGE": "截图为空",
-    "SCREEN_EMPTY_READ": "没有读出文字",
-    "SCREEN_BAD_APP_NAME": "应用名不合法",
-    "SCREEN_NO_OSASCRIPT": "这台机器没有 osascript",
-    "SCREEN_NO_SCREENCAPTURE": "这台机器没有 screencapture",
-    "SCREEN_ERROR": "截屏或读图失败",
     "PUBLISH_ERROR": "调用失败",
     "PUBLISH_REJECTED": "改写稿没过校验，已推原文案",
     # The Worker's own engine route: this is the one that can cost the task.
@@ -996,24 +974,9 @@ _SIGNAL_MESSAGES = {
 _SIGNAL_STAGES = {
     "triage": ("定位", "validating"),
     "judge": ("裁定", "validating"),
-    "screen": ("截屏", "preparing"),
     "publish": ("推送文案", "reporting"),
     "route": ("主线路", "provider_fallback"),
 }
-
-
-def _atomic_text(path: Path, text: str) -> None:
-    """Write a text file the way _atomic_json writes JSON: private and atomic."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        os.chmod(temp, 0o600)
-        handle.write(text)
-    os.replace(temp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
 
 
 def _model_timeout(args: argparse.Namespace) -> int:
@@ -1310,83 +1273,6 @@ def _triage_section(record: dict[str, Any] | None) -> str:
         reason = str(judge.get("reason") or "")[:200]
         lines.append(f"裁定：{decision}；理由：{reason}")
     return "\n".join(lines)
-
-
-def _screen_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
-    """The window-reading models in order: the configured one, then its fallbacks."""
-    primary = str(getattr(args, "screen_model", "") or "").strip() or _DEFAULT_SCREEN_MODEL
-    raw = str(getattr(args, "screen_fallback_models", "") or "").strip()
-    if not raw:
-        raw = _DEFAULT_SCREEN_FALLBACKS
-    if raw.lower() == "none":
-        raw = ""
-    items = [primary] + [item.strip() for item in raw.split(";") if item.strip()]
-    specs = [_model_settings(item) for item in items]
-    return [spec for spec in specs if spec["model"]]
-
-
-def _capture_wecom_text(task: dict[str, Any], workdir: Path, args: argparse.Namespace) -> Path | None:
-    """Read the WeCom window once. Only the text is kept; the picture is not.
-
-    The picture is taken once, lives in a private temporary directory for the
-    length of one call, and never reaches the task directory, a log line or a
-    record. The models are tried in order and the first one that reads it wins;
-    every model that could not read it is reported, including the one that made
-    the signal degrade to the next model.
-    """
-    mode = str(getattr(args, "screen_mode", "off") or "off")
-    if mode == "off":
-        return None
-    path = workdir / "wecom-window-text.md"
-    if path.is_file():
-        return path
-    specs = [spec for spec in _screen_specs(args) if all(_endpoint_for(args, spec))]
-    if not specs:
-        if mode == "on":
-            _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": "SCREEN_NOT_CONFIGURED", "failed_models": []})
-            _signal_error(workdir, args, "screen", "窗口读取", "SCREEN_NOT_CONFIGURED")
-        return None
-    app = str(getattr(args, "screen_app", "") or "").strip() or screen.DEFAULT_APP
-    _progress(args, "preparing", "正在读取企业微信窗口里的消息")
-    try:
-        image = screen.capture(app)
-    except Exception as exc:
-        code = str(getattr(exc, "code", "") or "SCREEN_ERROR")
-        _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": code, "failed_models": []})
-        _signal_error(workdir, args, "screen", "窗口截取", code)
-        return None
-    failed: list[dict[str, str]] = []
-    for index, spec in enumerate(specs):
-        base_url, key = _endpoint_for(args, spec)
-        model = str(spec["model"])
-        note = "已降级到下一个模型" if index < len(specs) - 1 else "没有可用的模型，本次不读窗口"
-        try:
-            text = screen.read_text(image, base_url, key, model, _model_timeout(args))
-        except Exception as exc:
-            code = str(getattr(exc, "code", "") or "SCREEN_ERROR")
-            failed.append({"model": model, "error_code": code})
-            _signal_error(workdir, args, "screen", model, code, note=note)
-            continue
-        body = mask_text(text).strip()
-        if not body:
-            failed.append({"model": model, "error_code": "SCREEN_EMPTY_READ"})
-            _signal_error(workdir, args, "screen", model, "SCREEN_EMPTY_READ", note=note)
-            continue
-        _atomic_text(path, f"# 企业微信窗口文字\n\n应用：{app}\n读取模型：{model}\n\n{body}\n")
-        _atomic_json(
-            workdir / "screen-result.json",
-            {"status": "ok", "app": app, "model": model, "characters": len(body), "failed_models": failed},
-        )
-        return path
-    _atomic_json(
-        workdir / "screen-result.json",
-        {
-            "status": "failed",
-            "error_code": failed[0]["error_code"] if failed else "SCREEN_ERROR",
-            "failed_models": failed,
-        },
-    )
-    return None
 
 
 def _publish_summary(
@@ -3038,7 +2924,6 @@ def main() -> int:
         _atomic_json(workdir / "request.json", task["request"])
         _install_task_skill(workdir, plugin_dir, args.hermes_home)
         _install_code_context(workdir, repository_root)
-        _capture_wecom_text(task, workdir, args)
         query_env = _safe_env(worker_home, codex_home, args.auth_env, args.hermes_home, Path(args.zcode_data_dir).expanduser().resolve())
         query_env = _with_sls_key(query_env, plugin_dir, args.hermes_home)
         _query_hplus_customer(task, workdir, query_env, args)
