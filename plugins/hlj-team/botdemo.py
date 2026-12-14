@@ -184,7 +184,7 @@ def _judge(db: Path, number: int, title: str, verdict: dict[str, Any], drafts: d
     botstore.set_link(db, number, "glm54", "judge", chat["id"], "running" if confirm else "done")
     botstore.add_event(db, number, "verdict", {"kind": "bot", "bot": "glm54"}, verdict)
     if confirm:
-        _turn(db, chat["id"], "glm54", "judge", number, steps, "裁定好了，两段稿子也写好了。推不推到群里，等你一句话。", took=11)
+        _turn(db, chat["id"], "glm54", "judge", number, steps, "裁定好了，两段稿子也写好了，等确认后推送。", took=11)
         ask = botstore.create_ask(db, number, "glm54", chat["id"], "这两段稿子推到群里吗？", ["推送", "不推送"], 0, kind="push_confirm")
         botstore.append(db, chat["id"], "card", None, {"card": "ask", "ask": ask["id"]})
         return

@@ -467,8 +467,8 @@ class Toolbox:
         if self.number is not None:
             # Cut with a mark, so a reader can tell that the record is shorter than the question.
             botstore.set_status(self.db, self.number, "needs_you", {"kind": "bot", "bot": self.bot["id"]}, note=_cut(question, 200))
-            botstore.set_item(self.db, self.number, wait_event=f"{self.bot['name']} 有问题要你回答：{_cut(question, 120)}")
-        self.finished, self.outcome = True, f"我有个问题要你回答：{question}"
+            botstore.set_item(self.db, self.number, wait_event=f"{self.bot['name']} 有个问题待答：{_cut(question, 120)}")
+        self.finished, self.outcome = True, f"有个问题需要确认：{question}"
         return {"ok": True, "detail": question[:120], "ask": ask["id"]}
 
     def _submit_report(self, args: Mapping[str, Any]) -> dict[str, Any]:

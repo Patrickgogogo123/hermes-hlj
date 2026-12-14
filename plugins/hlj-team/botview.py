@@ -160,13 +160,44 @@ def _live(turn: dict[str, Any], alive: Callable[[Any], bool] | None) -> bool:
 
 # ---------------------------------------------------------------- the bot list
 
+def _standing(
+    role: str, bot_id: str, links: list[dict[str, Any]], open_items: set[Any], ruled: set[Any], purpose: str,
+) -> tuple[str, str]:
+    """What a bot that is not at work is doing: waiting for a ruling, done with its own, or nothing.
+
+    Only an item still open counts. A judge whose turn ended with its verdict
+    in is done with its ruling even while its link waits for the push to be
+    settled; a locator that handed in its report waits until the judge rules.
+    """
+    # A judge's link stays at work until the push is settled, long after its turn ended.
+    handed_in = [link for link in links if link.get("bot_id") == bot_id and link.get("state") in (("done", "running") if role == "judge" else ("done",))]
+    latest = max(handed_in, key=lambda link: str(link.get("finished_at") or link.get("dispatch_at") or ""), default=None)
+    number = (latest or {}).get("item_number")
+    if latest is None or number not in open_items:
+        return "idle", purpose
+    if role == "judge":
+        return "ruled", "已裁定"
+    if role == "locator" and number not in ruled:
+        return "waiting", "等裁定"
+    return "idle", purpose
+
+
 def sidebar(
     bots: list[dict[str, Any]], chat_rows: list[dict[str, Any]], turn_rows: list[dict[str, Any]],
     ask_rows: list[dict[str, Any]], now: Any = None, alive: Callable[[Any], bool] | None = None,
+    link_rows: list[dict[str, Any]] | None = None, item_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """One row per bot: its status mark, the one line under its name, and what it needs from its owner."""
+    """One row per bot: its status mark and the one line under its name.
+
+    No bot is ever shown as waiting for a person. A bot is at work, waiting
+    for the judge to rule on an item it reported on, done with its own
+    ruling, idle, or left over from a round that did not finish.
+    """
     live = [turn for turn in turn_rows if _live(turn, alive)]
     finished = sorted((turn for turn in turn_rows if turn.get("status") in ("done", "failed", "interrupted")), key=lambda turn: str(turn.get("ended_at") or ""))
+    links = list(link_rows or [])
+    open_items = {row.get("number") for row in (item_rows or []) if str(row.get("status")) not in ("done", "canceled")}
+    ruled = {link.get("item_number") for link in links if link.get("role") == "judge" and link.get("state") == "done"}
     rows: list[dict[str, Any]] = []
     for bot in bots:
         bot_id = bot["id"]
@@ -174,16 +205,17 @@ def sidebar(
         my_chats = [row for row in chat_rows if row.get("bot_id") == bot_id]
         unread = sum(int(row.get("unread") or 0) for row in my_chats)
         open_asks = [row for row in ask_rows if row.get("bot_id") == bot_id and row.get("status") == "open"]
+        place = None
         if mine:
             latest = max(mine, key=lambda turn: str(turn.get("created_at") or ""))
             place = f"#{latest['item_number']}" if latest.get("item_number") else None
             status, line = "working", "正在回复"
-        elif open_asks:
-            status, line, place = "active", "等待你的回答", None
         else:
             last = next((turn for turn in reversed(finished) if turn.get("bot_id") == bot_id), None)
-            status = "failed" if last is not None and last.get("status") != "done" else ("active" if unread else "idle")
-            line, place = "上一轮没有完成" if status == "failed" else str(bot.get("purpose") or ""), None
+            if last is not None and last.get("status") != "done":
+                status, line = "failed", "上一轮没有完成"
+            else:
+                status, line = _standing(str(bot.get("role") or ""), bot_id, links, open_items, ruled, str(bot.get("purpose") or ""))
         rows.append({
             "id": bot_id, "name": bot["name"], "purpose": bot.get("purpose") or "", "role": bot.get("role") or "",
             "model": bot.get("model") or "", "provider": bot.get("provider") or "", "color": bot.get("color") or "",

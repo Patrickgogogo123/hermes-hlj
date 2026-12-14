@@ -419,9 +419,9 @@ class ChatTest(PanelCase):
         self.assertEqual((chat["blocks"][1]["status"], chat["blocks"][1]["steps"][0]["label"]), ("done", "桩回合正在干活"))
         self.assertEqual((chat["blocks"][2]["role"], chat["blocks"][2]["text"]), ("bot", "桩回合答复"))
         self.assertIsNone(chat["live_turn"])
-        # What a bot said is unread until the owner has seen the chat.
+        # What a bot said is unread until the owner has seen the chat; unread words are no status.
         qwen = next(bot for bot in self.panel.get("/api/state")[1]["bots"] if bot["id"] == "qwen")
-        self.assertEqual((qwen["status"], qwen["unread"]), ("active", 1))
+        self.assertEqual((qwen["status"], qwen["unread"]), ("idle", 1))
         self.assertEqual(self.panel.post("/api/chats/home-qwen/read", {})[1], {"ok": True})
         self.assertEqual(self.panel.get("/api/chats/home-qwen")[1]["chat"]["unread"], 0)
         self.assertEqual(self.panel.post("/api/chats/nobody/read", {})[0], 404)
@@ -737,9 +737,10 @@ class DemoTest(PanelCase):
         bots = {bot["id"]: bot for bot in state["bots"]}
         self.assertEqual((bots["m4"]["status"], bots["m4"]["line"], bots["m4"]["place"]), ("working", "正在回复", None))
         self.assertEqual((bots["ds"]["status"], bots["ds"]["line"], bots["ds"]["place"]), ("working", "正在回复", "#6"))
-        self.assertEqual((bots["glm54"]["status"], bots["glm54"]["line"], bots["glm54"]["needs_you"]), ("active", "等待你的回答", 1))
-        # Qwen's report in #5 is unread, DS and GLM are at work in #6.
-        self.assertEqual((bots["qwen"]["status"], bots["glm"]["status"]), ("active", "working"))
+        # GLM 5.4 ruled on #4 and its push is still to be confirmed: no bot waits for a person.
+        self.assertEqual((bots["glm54"]["status"], bots["glm54"]["line"], bots["glm54"]["needs_you"]), ("ruled", "已裁定", 1))
+        # Qwen handed in its report on #6 and waits for the ruling; DS and GLM are at work in #6.
+        self.assertEqual((bots["qwen"]["status"], bots["qwen"]["line"], bots["glm"]["status"]), ("waiting", "等裁定", "working"))
         # One open question on DS's side and one push waiting for a word on GLM 5.4's.
         self.assertEqual([(bot["id"], bot["needs_you"]) for bot in state["bots"] if bot["needs_you"]], [("ds", 1), ("glm54", 1)])
         code, health = panel.get("/api/health")

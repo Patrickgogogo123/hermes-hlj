@@ -97,7 +97,6 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .avatar img{display:block;width:100%;height:100%;border-radius:inherit;object-fit:cover}
 .avatar.sm{width:26px;height:26px;border-radius:9px}
 .avatar.none{border:1px dashed var(--line-strong)}
-.badge{position:absolute;right:-6px;bottom:-6px;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--ask);color:#fff;font-size:11px;font-weight:700;line-height:18px;text-align:center;box-shadow:0 0 0 2px var(--card)}
 
 /* ---- the flow: who is above whom, and the pipes between them */
 .main{display:flex;flex-direction:column;min-height:0;min-width:0}
@@ -133,8 +132,10 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .node-state i{width:8px;height:8px;border-radius:50%;background:var(--idle)}
 .node.working .node-state{color:var(--working)}
 .node.working .node-state i{width:11px;height:11px;background:transparent;border:1.5px solid var(--working);border-right-color:transparent;animation:spin .8s linear infinite}
-.node.active .node-state{color:var(--ask)}
-.node.active .node-state i{background:var(--ask)}
+.node.waiting .node-state{color:var(--accent)}
+.node.waiting .node-state i{background:var(--accent)}
+.node.ruled .node-state{color:var(--success)}
+.node.ruled .node-state i{background:var(--success)}
 .node.failed .node-state{color:var(--fail)}
 .node.failed .node-state i{background:var(--fail)}
 .node-thread{font-size:12.5px;line-height:18px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -234,8 +235,6 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .sec{margin-bottom:14px;padding:14px 16px 16px;border:1px solid var(--line);border-radius:16px;background:var(--card);box-shadow:var(--shadow)}
 .sec h2{display:flex;align-items:baseline;gap:8px;margin:0 0 10px;font-size:12px;font-weight:650;letter-spacing:.04em;color:var(--muted)}
 .sec h2 .r{margin-left:auto}
-.sec-ask{border-color:color-mix(in srgb,var(--ask) 34%,var(--line))}
-.sec-ask h2{color:var(--ask)}
 .card{border:1px solid var(--line);border-radius:14px;background:var(--card);margin-bottom:10px;overflow:hidden}
 .prose{font-size:14px;line-height:1.7;white-space:pre-wrap}
 .meta{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:8px;font-size:12px;color:var(--muted)}
@@ -271,23 +270,6 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .cform{display:flex;gap:8px;margin-top:10px}
 .cform textarea{flex:1;min-height:36px;padding:7px 10px;border:1px solid var(--input);border-radius:10px;background:var(--bg);color:var(--ink);resize:vertical;outline:none}
 .cform textarea:focus{border-color:var(--accent)}
-.qcard{margin:8px 0 12px;border:1px solid var(--line);border-radius:14px;background:var(--bg);overflow:hidden}
-.qtext{padding:14px 16px 10px;font-size:14px;font-weight:500;line-height:1.6}
-.qopts{display:flex;flex-direction:column;gap:2px;padding:0 8px 6px}
-.qopt{display:flex;align-items:center;gap:10px;width:100%;padding:8px;border:0;border-radius:8px;background:transparent;color:var(--ink);font-size:14px;text-align:left}
-.qopt:hover{background:var(--raised)}
-.qopt[aria-checked="true"]{background:var(--accent-soft)}
-.qopt .mark{flex:none;width:16px;height:16px;border:1.5px solid var(--muted);border-radius:50%}
-.qopt[aria-checked="true"] .mark{border:5px solid var(--accent)}
-.qopt .rec{flex:none;white-space:nowrap;margin-left:auto;padding:0 8px;border-radius:999px;background:var(--ask-soft);color:var(--ask);font-size:12px;font-weight:600;line-height:20px}
-.qother{display:block;width:calc(100% - 16px);margin:2px 8px 8px;padding:8px 10px;border:1px solid var(--input);border-radius:8px;background:var(--card);color:var(--ink);resize:vertical;min-height:60px}
-.qfoot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 14px 12px;border-top:1px solid var(--line)}
-.qnote{margin-right:auto;font-size:12px;color:var(--faint)}
-.qdone{margin:8px 0 12px;padding:10px 14px;border-radius:12px;background:var(--raised);font-size:13px;line-height:1.6;color:var(--muted)}
-.qdone b{font-weight:600;color:var(--ink)}
-.qwho{display:flex;align-items:center;gap:8px;margin:12px 0 0;font-size:13px;color:var(--muted)}
-.qwho b{font-weight:600;color:var(--ink)}
-.qwho .button{height:26px;margin-left:auto;padding:0 9px;font-size:12px}
 
 /* ---- over everything: a dialog, a picture, a word */
 .overlay{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:24px;background:var(--overlay)}
@@ -378,7 +360,7 @@ const GROUP_LABEL={needs_you:'需要你',working:'进行中',waiting:'等待中'
 const LINK_LABEL={queued:'排队中',running:'进行中',done:'已交报告',failed:'失败',skipped:'未参与'};
 const TYPE_LABEL={debug:'排障',consultation:'使用咨询',requirement:'需求分析'};
 const ROLE={intake:'采集 · 分发',locator:'定位',judge:'裁定 · 推送'};
-const STATE={working:'正在回复',active:'等你回答',idle:'空闲',failed:'上一轮没完成'};
+const STATE={working:'正在回复',waiting:'等裁定',ruled:'已裁定',idle:'空闲',failed:'上一轮没完成'};
 // The lanes of the flow, top to bottom. A bot whose part is not one of these stands in the middle lane.
 const LANES=[['intake','1','采集 · 分发'],['locator','2','定位'],['judge','3','裁定 · 推送']];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({"&":'&amp;',"<":'&lt;',">":'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -396,13 +378,13 @@ const EVERY=m=>m%60===0?(m/60)+' 小时':m+' 分钟';
 
 const S={bots:[],items:[],counts:{},ready:null,source:null,serverNow:null,loading:true,failures:0,pauseUntil:0,busy:false,
   view:'flow',item:null,itemData:null,sheet:null,sheetAuto:null,sheetScroll:0,dialogs:{},dialogAt:{},dialogBusy:{},
-  open:new Set(),askSel:{},askText:{},comment:'',sideClosed:false,flowSig:'',itemSig:'',sideSig:'',sheetSig:'',mainKey:''};
+  open:new Set(),comment:'',sideClosed:false,flowSig:'',itemSig:'',sideSig:'',sheetSig:'',mainKey:''};
 
 function botById(id){return S.bots.find(b=>b.id===id)||null;}
 function nameOf(id){const b=botById(id);return b?b.name:(id==='flow'?'流程':String(id||''));}
 // A request written before the page showed who was speaking began with the sender's own name.
 function words(b){const name=nameOf(b.who),text=String(b.text||'');return b.role==='request'&&name&&text.startsWith(name)?text.slice(name.length).replace(/^[\s，,：:]+/,''):text;}
-function avatar(bot,cls,badge){return '<span class="avatar'+(cls?' '+cls:'')+(bot?'':' none')+'">'+(bot?'<img src="'+esc(bot.avatar_src||'')+'" alt="" title="'+esc(bot.name)+'">':'')+(badge?'<span class="badge">'+esc(badge)+'</span>':'')+'</span>';}
+function avatar(bot,cls){return '<span class="avatar'+(cls?' '+cls:'')+(bot?'':' none')+'">'+(bot?'<img src="'+esc(bot.avatar_src||'')+'" alt="" title="'+esc(bot.name)+'">':'')+'</span>';}
 
 // ---- text the bots write
 function inline(s){
@@ -452,13 +434,13 @@ function thumb(b){
   if(!last)return '在 #'+esc(th.item)+' 里干活';
   return '<b>'+esc(nameOf(last.who))+'</b>：'+esc(plain(words(last)));
 }
-// What a node says about itself: a question waiting for the owner comes first, then work, then a failed round, then nothing.
-function nodeState(b){const st=b.needs_you?'active':(b.status==='working'?'working':b.status==='failed'?'failed':'idle');return {cls:st,label:STATE[st]};}
+// What a node says about itself, straight from the team: at work, waiting for the ruling, done with its own, idle, or a round that did not finish.
+function nodeState(b){const st=STATE[b.status]?b.status:'idle';return {cls:st,label:STATE[st]};}
 function nodeHtml(b){
   const d=S.dialogs[b.id],th=d&&d.threads&&d.threads[0],state=nodeState(b);
   const where=th?'<span class="mono">#'+esc(th.item)+'</span> '+esc(th.title):(b.place?'<span class="mono">'+esc(b.place)+'</span> 正在回复':esc(b.purpose));
   return '<button type="button" class="node '+state.cls+'" data-bot="'+esc(b.id)+'" aria-current="'+(S.sheet===b.id)+'">'+
-    '<span class="node-top">'+avatar(b,'',b.needs_you)+'<span class="node-id"><span class="node-name">'+esc(b.name)+'</span><span class="node-role">'+esc(ROLE[b.role]||b.role)+'</span></span><span class="node-state"><i></i>'+esc(state.label)+'</span></span>'+
+    '<span class="node-top">'+avatar(b,'')+'<span class="node-id"><span class="node-name">'+esc(b.name)+'</span><span class="node-role">'+esc(ROLE[b.role]||b.role)+'</span></span><span class="node-state"><i></i>'+esc(state.label)+'</span></span>'+
     '<span class="node-thread">'+where+'</span><span class="node-thumb">'+thumb(b)+'</span>'+
     '<span class="node-foot"><span class="mono">'+esc(b.model)+'</span><span class="node-more">看对话'+icon('right')+'</span></span></button>';
 }
@@ -494,7 +476,7 @@ function drawPipes(){
 }
 function renderFlow(force){
   const flow=$('#flow');if(!flow)return;
-  const key=JSON.stringify([S.loading,S.sheet,S.bots.map(b=>[b.id,nodeState(b).cls,b.needs_you,b.place,b.name,b.model,b.purpose]),S.bots.map(b=>thumb(b))]);
+  const key=JSON.stringify([S.loading,S.sheet,S.bots.map(b=>[b.id,b.status,b.place,b.name,b.model,b.purpose]),S.bots.map(b=>thumb(b))]);
   if(!force&&key===S.flowSig)return;S.flowSig=key;
   const ls=lanes();
   flow.innerHTML='<div class="flow-head"><div><h2>流程</h2><p>M4 读反馈群，把问题切成事项往下派；三个定位员各查各的；GLM 5.4 对照三份报告裁定、写稿。点开任何一个 bot，看它和别的 bot 说了什么。</p></div><button type="button" class="ghost" data-act="add-bot">'+icon('plus')+'加一个 bot</button></div>'+
@@ -522,8 +504,9 @@ function sayHtml(b){
 }
 function blockHtml(b,t){
   if(b.type==='turn')return turnHtml(b);
+  // A question still waiting for an answer is not shown: no bot here waits for a person.
   if(b.type==='ask'){
-    if(b.ask_state==='open')return '<div class="notice">'+icon('alert')+'<span>'+esc(nameOf(b.who))+' 有个问题在等你：'+esc(b.question)+'</span><button type="button" class="link" data-item="'+esc(t.item)+'">去事项里回答</button></div>';
+    if(b.ask_state==='open')return '';
     return '<div class="notice done">'+icon('check')+'<span>'+esc(nameOf(b.who))+' 问过：'+esc(b.question)+'（已经答了）</span></div>';
   }
   if(b.type==='message')return sayHtml(b);
@@ -569,15 +552,6 @@ function openSheet(id){if(!botById(id))return;S.sheet=id;S.sheetAuto=null;S.shee
 function closeSheet(){S.sheet=null;S.sheetAuto=null;S.sheetSig='';renderSheet(true);renderFlow(false);}
 
 // ---- one item
-function askHtml(b){
-  if(b.ask_state!=='open')return '<div class="qdone">'+esc(b.question)+'<br><b>你的回答：</b>'+esc(b.answer&&b.answer.text||'（跳过）')+'</div>';
-  const sel=S.askSel[b.ask],text=S.askText[b.ask]||'';
-  return '<div class="qcard"><div class="qtext">'+esc(b.question)+'</div><div class="qopts" role="radiogroup" aria-label="选项">'+
-    b.options.map((o,i)=>'<button type="button" class="qopt" role="radio" aria-checked="'+(sel===i)+'" data-choice="'+i+'" data-ask="'+esc(b.ask)+'"><span class="mark"></span>'+esc(o)+(b.recommended===i?'<span class="rec">推荐</span>':'')+'</button>').join('')+
-    '<button type="button" class="qopt" role="radio" aria-checked="'+(sel==='other')+'" data-choice="other" data-ask="'+esc(b.ask)+'"><span class="mark"></span>其他…</button></div>'+
-    (sel==='other'?'<textarea class="qother" data-ask-text="'+esc(b.ask)+'" placeholder="你的回答…" maxlength="4000">'+esc(text)+'</textarea>':'')+
-    '<div class="qfoot">'+(isDemo()?'<span class="qnote">演示模式只用来查看</span>':'<button type="button" class="button" data-skip="'+esc(b.ask)+'">跳过</button><button type="button" class="button primary" data-send="'+esc(b.ask)+'">发送</button>')+'</div></div>';
-}
 // A redraw must not take the box the owner is typing in away from under the cursor.
 function keepTyping(root){
   const el=document.activeElement;
@@ -600,25 +574,22 @@ function reportHtml(r){
 function renderItem(){
   const page=$('#item-page'),d=S.itemData;if(!page)return;
   if(!d){page.innerHTML='<div class="empty"><p>正在读取这件事…</p></div>';return;}
-  const key=JSON.stringify([d.status,d.version,d.reports,d.judge,d.verdict,d.asks,d.pushes,d.timeline,d.comments,d.drafts,S.askSel]);
+  const key=JSON.stringify([d.status,d.version,d.reports,d.judge,d.verdict,d.asks,d.pushes,d.timeline,d.comments,d.drafts]);
   if(key===S.itemSig)return;S.itemSig=key;
   const sec=(title,inner,right,cls)=>'<section class="sec'+(cls?' '+cls:'')+'"><h2>'+title+(right?'<span class="r">'+right+'</span>':'')+'</h2>'+inner+'</section>';
   const ask=d.asks.find(a=>a.kind==='push_confirm');
-  const judgeChip=d.judge?esc(d.judge.reason||(ask?'等你确认推送':LINK_LABEL[d.judge.state]||d.judge.state)):'';
-  const questions=d.asks.filter(a=>a.kind==='question');
-  const answers=questions.length?sec('等你回答',questions.map(a=>{const who=botById(a.bot_id)||null;return '<p class="qwho">'+avatar(who,'sm')+'<b>'+esc(nameOf(a.bot_id))+'</b> 问你<button type="button" class="button" data-bot="'+esc(a.bot_id)+'">看它的对话</button></p>'+askHtml({ask:a.id,question:a.question,options:a.options||[],recommended:a.recommended,ask_state:a.status});}).join(''),'','sec-ask'):'';
+  const judgeChip=d.judge?esc(d.judge.reason||(ask?'已裁定':LINK_LABEL[d.judge.state]||d.judge.state)):'';
   const failed=d.reports.some(r=>r.state==='failed')||(d.judge&&d.judge.state==='failed');
   const typing=keepTyping(page);
   const shots=d.screenshots.length?'<div class="shots">'+d.screenshots.map(u=>'<img src="'+esc(u)+'" alt="截图" data-zoom>').join('')+'</div>':'';
   page.innerHTML='<div class="page-head">'+sic(d.status,d.group==='working')+'<span class="num">#'+d.number+'</span><h2>'+esc(d.title)+'</h2><span class="chip '+esc(d.status)+'">'+esc(d.status_label)+'</span>'+(d.task_type?'<span class="chip planned">'+esc(TYPE_LABEL[d.task_type]||d.task_type)+'</span>':'')+
     '<div class="acts">'+(failed&&d.group!=='closed'&&!isDemo()?'<button type="button" class="button primary" data-act="retry-item">'+icon('retry')+'重试失败的环节</button>':'')+(d.group!=='closed'?'<button type="button" class="button" data-act="done">'+icon('check')+'完成</button><button type="button" class="button danger" data-act="cancel">取消事项</button>':'')+'<button type="button" class="button" data-act="back">返回流程</button></div></div>'+
-    answers+
     sec('提问', '<p class="prose">'+esc(d.description||'（没有更多描述）')+'</p><div class="meta">'+(d.group_name?'<span>群 <b>'+esc(d.group_name)+'</b></span>':'')+(d.reporter?'<span>提问者 <b>'+esc(d.reporter)+'</b></span>':'')+(d.happened_at?'<span>时间 <b>'+esc(d.happened_at)+'</b></span>':'')+'</div>'+shots+(d.done_means?'<p class="note">完成的标准：'+esc(d.done_means)+'</p>':'')+(d.seen?'<details class="note"><summary class="link">M4 在截图里看到的</summary><p class="prose" style="margin-top:6px">'+esc(d.seen)+'</p></details>':''))+
     sec('三份报告', d.reports.length?'<div class="reports">'+d.reports.map(reportHtml).join('')+'</div>':'<p class="note" style="margin:0">'+(d.status==='planned'?'还没有派发。':'定位 bot 还没有接手。')+'</p>')+
     sec('裁定', d.judge?'<div class="card" style="margin:0"><div style="padding:12px 14px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+avatar(botById(d.judge.bot)||null,'sm')+'<b>'+esc(d.judge.name)+'</b><span class="chip '+esc(d.judge.state==='done'?'done':d.judge.state==='failed'?'failed':ask?'waiting':'working')+'">'+judgeChip+'</span><span style="flex:1"></span><button type="button" class="button" data-bot="'+esc(d.judge.bot)+'">看它的对话</button></div>'+(d.verdict?'<p class="prose" style="margin-top:10px">'+esc(d.verdict.summary||'')+'</p>'+(d.verdict.chosen&&d.verdict.chosen.length?'<p class="note">采信：'+esc(d.verdict.chosen.map(c=>nameOf(c)).join('、'))+'</p>':'')+(d.verdict.reasoning?'<p class="note">依据：'+esc(d.verdict.reasoning)+'</p>':'')+(typeof d.verdict.confidence==='number'?'<p class="note">置信度 '+esc(d.verdict.confidence)+'</p>':''):'')+'</div></div>':'<p class="note" style="margin:0">'+(d.status==='planned'?'定位报告到齐后才会裁定。':'定位报告到齐后，GLM 5.4 会在这里裁定。')+'</p>')+
     sec('稿子与推送', d.drafts.feedback||d.drafts.report?'<div class="drafts"><div class="draft"><div class="dh">反馈群摘要<span class="chip planned">回给提问的同事</span></div><pre>'+esc(d.drafts.feedback)+'</pre></div><div class="draft"><div class="dh">研发群报告<span class="chip planned">带证据的精简版</span></div><pre>'+esc(d.drafts.report)+'</pre></div></div>'+(d.drafts.errors.length?'<ul class="errors">'+d.drafts.errors.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':'')+
       '<div class="pushes">'+(d.pushes.length?d.pushes.map(p=>'<span class="chip '+(p.status==='sent'?'done':p.status==='failed'?'failed':p.status==='skipped'?'canceled':'waiting')+'">'+esc(p.target==='feedback'?'反馈群摘要':'研发群报告')+'：'+esc({draft:'待确认',approved:'发送中',sent:'已发送',failed:'发送失败',skipped:'没有推送'}[p.status]||p.status)+'</span>').join(''):'')+
-      (ask&&!isDemo()?'<button type="button" class="button primary" data-immediate data-choice="0" data-ask="'+esc(ask.id)+'">推送到群</button><button type="button" class="button" data-immediate data-choice="1" data-ask="'+esc(ask.id)+'">不推送</button>':'')+(ask&&isDemo()?'<span class="note" style="margin:0">等你确认后才推送</span>':'')+'</div>':'<p class="note" style="margin:0">'+(d.verdict?'稿子还没有写好。':'裁定之后才写稿。')+'</p>')+
+      (ask&&!isDemo()?'<button type="button" class="button primary" data-immediate data-choice="0" data-ask="'+esc(ask.id)+'">推送到群</button><button type="button" class="button" data-immediate data-choice="1" data-ask="'+esc(ask.id)+'">不推送</button>':'')+(ask&&isDemo()?'<span class="note" style="margin:0">确认后才推送</span>':'')+'</div>':'<p class="note" style="margin:0">'+(d.verdict?'稿子还没有写好。':'裁定之后才写稿。')+'</p>')+
     sec('经过', d.timeline.length?'<ol class="timeline">'+d.timeline.map(e=>'<li><b>'+esc(e.who)+'</b>'+(/^[：:]/.test(e.line.slice(e.who.length).trim())?'':' ')+esc(e.line.startsWith(e.who)?e.line.slice(e.who.length).trim():e.line)+'<span class="when">'+esc(e.clock)+'</span></li>').join('')+'</ol>':'<p class="note" style="margin:0">还没有记录。</p>')+
     sec('评论', d.comments.map(c=>'<div class="comment"><b>'+esc(c.who)+' · '+esc(c.clock)+'</b>'+esc(c.text)+'</div>').join('')+'<div class="cform"><textarea id="comment-text" rows="2" maxlength="2000" placeholder="添加评论…" aria-label="评论">'+esc(S.comment)+'</textarea><button type="button" class="button" data-act="comment">评论</button></div>');
   restoreTyping(page,typing);
@@ -645,7 +616,7 @@ let toastTimer=null;
 function status(text,error){const el=$('#toast');if(!el)return;el.textContent=text||'';el.hidden=!text;el.classList.toggle('error',!!error);clearTimeout(toastTimer);if(text)toastTimer=setTimeout(()=>{el.hidden=true;},5000);}
 async function answerAsk(id,choice,text){
   if(S.busy)return;S.busy=true;status('');
-  try{const out=await api('/api/asks/'+encodeURIComponent(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({choice,text})});if(!out.ok)throw new Error(out.error||'没有答上');delete S.askSel[id];delete S.askText[id];S.itemSig='';S.sheetSig='';await refreshItem();for(const b of S.bots)refreshDialogue(b.id,true);}
+  try{const out=await api('/api/asks/'+encodeURIComponent(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({choice,text})});if(!out.ok)throw new Error(out.error||'没有答上');S.itemSig='';S.sheetSig='';await refreshItem();for(const b of S.bots)refreshDialogue(b.id,true);}
   catch(e){status(e.message||'没有答上',true);}
   finally{S.busy=false;}
 }
@@ -737,16 +708,8 @@ document.addEventListener('click',async e=>{
   if(b.dataset.bot){openSheet(b.dataset.bot);return;}
   if(b.dataset.item){openItem(Number(b.dataset.item));return;}
   if(b.dataset.turnToggle){const id=b.dataset.turnToggle;if(S.open.has(id))S.open.delete(id);else S.open.add(id);renderSheet(true);return;}
-  if(b.dataset.choice!==undefined&&b.dataset.ask!==undefined){
-    const id=b.dataset.ask,choice=b.dataset.choice;
-    // Only the two buttons of a push confirmation answer at once; a question is picked first, then sent.
-    if(b.dataset.immediate!==undefined){await answerAsk(id,choice==='other'?null:Number(choice),'');return;}
-    S.askSel[id]=choice==='other'?'other':Number(choice);
-    S.itemSig='';renderItem();
-    const t=document.querySelector('[data-ask-text="'+CSS.escape(id)+'"]');if(t)t.focus();return;
-  }
-  if(b.dataset.skip!==undefined){await answerAsk(b.dataset.skip,null,'');return;}
-  if(b.dataset.send!==undefined){const id=b.dataset.send,sel=S.askSel[id];if(sel===undefined||sel===null)return status('先选一个选项。',true);await answerAsk(id,sel==='other'?null:sel,sel==='other'?(S.askText[id]||'').trim():'');return;}
+  // The two buttons of a push confirmation answer at once.
+  if(b.dataset.immediate!==undefined&&b.dataset.ask!==undefined){await answerAsk(b.dataset.ask,Number(b.dataset.choice),'');return;}
   if(b.dataset.auto&&b.tagName==='BUTTON'){await act(async()=>{const out=await api('/api/automations/'+encodeURIComponent(b.dataset.id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:b.dataset.auto})});if(out&&out.ok&&S.sheet)await refreshAuto(S.sheet);return out;});return;}
   if(b.dataset.act){await doAct(b.dataset.act);return;}
   if(b.id==='theme'){const root=document.documentElement,next=root.dataset.theme==='dark'?'light':'dark';root.dataset.theme=next;try{localStorage.setItem('hlj-theme',next);}catch(_){ }paintTheme();return;}
@@ -757,7 +720,6 @@ document.addEventListener('change',async e=>{
   await act(async()=>{const out=await api('/api/automations/'+encodeURIComponent(sel.dataset.id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'every',every_minutes:Number(sel.value)})});if(out&&out.ok&&S.sheet)await refreshAuto(S.sheet);return out;});
 });
 document.addEventListener('input',e=>{
-  if(e.target.hasAttribute('data-ask-text')){S.askText[e.target.getAttribute('data-ask-text')]=e.target.value;}
   if(e.target.id==='comment-text'){S.comment=e.target.value;}
 });
 document.addEventListener('toggle',e=>{if(e.target.classList&&e.target.classList.contains('side-closed'))S.sideClosed=e.target.open;},true);

@@ -280,7 +280,7 @@ def decide_push(config: Mapping[str, Any], number: int, verdict: Mapping[str, An
     ask = botstore.create_ask(db, number, catalog.JUDGE, chat_id, PUSH_QUESTION, PUSH_OPTIONS, 0, kind="push_confirm")
     botstore.append(db, chat_id, "card", None, {"card": "ask", "ask": ask["id"]})
     botstore.set_status(db, number, "needs_you", {"kind": "bot", "bot": catalog.JUDGE}, note=PUSH_QUESTION)
-    botstore.set_item(db, number, wait_event=f"两段稿子等你确认：{PUSH_QUESTION}")
+    botstore.set_item(db, number, wait_event=f"两段稿子待确认：{PUSH_QUESTION}")
     return {"status": "ask", "ask": ask["id"]}
 
 

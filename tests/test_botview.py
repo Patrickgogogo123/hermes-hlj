@@ -75,7 +75,7 @@ class TeamCase(unittest.TestCase):
 
     def side(self) -> dict[str, Any]:
         rows = self.all_rows()
-        return {key: rows[key] for key in ("chat_rows", "turn_rows", "ask_rows")}
+        return {key: rows[key] for key in ("chat_rows", "turn_rows", "ask_rows", "link_rows", "item_rows")}
 
     def listing(self) -> dict[str, Any]:
         rows = self.all_rows()
@@ -97,13 +97,39 @@ class SidebarTests(TeamCase):
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "m4")
         self.assertEqual((row["status"], row["line"], row["place"]), ("working", "正在回复", None))
 
-    def test_an_open_question_needs_the_owner(self):
+    def test_an_open_question_is_counted_but_never_a_status(self):
         item = self.item("图片打不开")
         botstore.create_ask(self.db, item["number"], "glm54", "home-glm54", "这两段稿子推吗？", ["推送", "不推送"], 0, kind="push_confirm")
         rows = botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)
         judge = next(row for row in rows if row["id"] == "glm54")
-        self.assertEqual((judge["status"], judge["line"], judge["needs_you"]), ("active", "等待你的回答", 1))
+        self.assertEqual((judge["status"], judge["line"], judge["needs_you"]), ("idle", judge["purpose"], 1))
         self.assertEqual(sum(row["needs_you"] for row in rows), 1)
+
+    def test_a_locator_that_handed_in_its_report_waits_for_the_ruling(self):
+        item = self.item("订单列表为空")
+        for bot_id in catalog.LOCATORS:
+            botstore.set_link(self.db, item["number"], bot_id, "locator", f"item-{item['number']}-{bot_id}", "done", {"summary": "查到了"})
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual([(rows[bot_id]["status"], rows[bot_id]["line"]) for bot_id in catalog.LOCATORS], [("waiting", "等裁定")] * len(catalog.LOCATORS))
+        # The judge rules: the locators are done waiting, and the judge says so.
+        botstore.set_link(self.db, item["number"], "glm54", "judge", f"item-{item['number']}-glm54", "done", {"summary": "采信 Qwen"})
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual([rows[bot_id]["status"] for bot_id in catalog.LOCATORS], ["idle"] * len(catalog.LOCATORS))
+        self.assertEqual((rows["glm54"]["status"], rows["glm54"]["line"]), ("ruled", "已裁定"))
+
+    def test_a_judge_whose_link_waits_for_the_push_has_ruled(self):
+        item = self.item("稿子待确认")
+        botstore.set_link(self.db, item["number"], "glm54", "judge", f"item-{item['number']}-glm54", "running")
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual((rows["glm54"]["status"], rows["glm54"]["line"]), ("ruled", "已裁定"))
+
+    def test_a_closed_item_leaves_its_bots_idle(self):
+        item = self.item("已经结掉的")
+        botstore.set_link(self.db, item["number"], "qwen", "locator", f"item-{item['number']}-qwen", "done", {"summary": "查到了"})
+        botstore.set_link(self.db, item["number"], "glm54", "judge", f"item-{item['number']}-glm54", "done", {"summary": "采信 Qwen"})
+        botstore.set_status(self.db, item["number"], "done", {"kind": "flow"}, "已推送")
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual((rows["qwen"]["status"], rows["glm54"]["status"]), ("idle", "idle"))
 
     def test_a_turn_whose_process_is_gone_is_not_at_work(self):
         self.running("ds", "talk")
@@ -121,10 +147,10 @@ class SidebarTests(TeamCase):
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "ds")
         self.assertEqual(row["status"], "idle")
 
-    def test_unread_words_show_as_active(self):
+    def test_unread_words_are_counted_but_never_a_status(self):
         botstore.append(self.db, "home-glm", "message", "bot", {"text": "报告写好了。"})
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "glm")
-        self.assertEqual((row["status"], row["unread"]), ("active", 1))
+        self.assertEqual((row["status"], row["unread"]), ("idle", 1))
         self.assertEqual([row["id"] for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)], ["m4", "qwen", "ds", "glm", "glm54"])
 
 

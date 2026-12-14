@@ -135,7 +135,7 @@ def _rows(db: Path) -> dict[str, list[dict[str, Any]]]:
 
 def _listing(config: dict[str, Any], rows: dict[str, list[dict[str, Any]]], now: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     team = bothost.bots(config)
-    side = botview.sidebar(team, rows["chats"], rows["live"] + rows["ended"], rows["asks"], now, _alive)
+    side = botview.sidebar(team, rows["chats"], rows["live"] + rows["ended"], rows["asks"], now, _alive, rows["links"], rows["items"])
     listing = botview.item_rows(rows["items"], rows["links"], rows["asks"], rows["live"], team, now, _alive)
     return side, listing
 
