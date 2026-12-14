@@ -35,7 +35,10 @@ DEFAULT_JUDGE = {"model": "glm-5.4", "provider": "zhipu", "params": {"enable_thi
 
 MAX_CANDIDATES = 3
 EVIDENCE_CHARS = 12000
-ANSWER_TOKENS = 900
+# A thinking model spends this budget on reasoning before it writes a word of the
+# answer. At 900 a thinking worker returned no text at all, which reads as
+# "this model named nowhere" instead of "this model ran out of room".
+ANSWER_TOKENS = 3000
 
 _SECRET = re.compile(r"\b(?:sk|rk)-[A-Za-z0-9._-]{16,}\b")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -231,8 +234,21 @@ def parse_verdict(text: str, labels: list[str]) -> dict[str, Any] | None:
     }
 
 
+def _symbol_key(symbol: str) -> str:
+    """The method a symbol names, however it was written.
+
+    "PayCallback.onCallback", "onCallback" and "onCallback()" are one place.
+    Treating them as three turns a real agreement into a fake disagreement, and
+    a fake disagreement costs a judge call that may not be needed at all.
+    """
+    text = str(symbol or "").strip().lower()
+    for separator in ("::", "#", "."):
+        text = text.rsplit(separator, 1)[-1]
+    return text.strip().rstrip("()").strip()
+
+
 def _key(file: str, symbol: str) -> tuple[str, str]:
-    return (file.strip().lstrip("./").lower(), symbol.strip().lower())
+    return (file.strip().lstrip("./").lower(), _symbol_key(symbol))
 
 
 def cluster(by_model: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -245,6 +261,9 @@ def cluster(by_model: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
                 "file": candidate["file"], "symbol": candidate["symbol"], "lines": candidate["lines"],
                 "models": [], "reasons": [],
             })
+            if len(str(candidate["symbol"])) > len(str(group["symbol"])):
+                # Same place, two spellings: show the most specific one.
+                group["symbol"] = candidate["symbol"]
             if model not in group["models"]:
                 group["models"].append(model)
             reason = candidate["reason"]

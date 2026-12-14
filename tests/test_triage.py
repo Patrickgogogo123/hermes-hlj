@@ -192,6 +192,37 @@ class LocalizationTest(unittest.TestCase):
         record = self._run()
         self.assertNotIn("sk-testkey0123456789abcdef", json.dumps(record, ensure_ascii=False))
 
+    def test_the_same_method_written_two_ways_is_one_candidate(self) -> None:
+        clusters = self.triage.cluster({
+            "a": [{"file": "order/PayCallback.java", "symbol": "PayCallback.onCallback", "lines": "10-20", "reason": "日志里出现该方法"}],
+            "b": [{"file": "order/PayCallback.java", "symbol": "onCallback", "lines": "12-18", "reason": "回调没有到达"}],
+            "c": [{"file": "order/PayCallback.java", "symbol": "onCallback()", "lines": "", "reason": "回调没有到达"}],
+        })
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(clusters[0]["count"], 3)
+        self.assertEqual(clusters[0]["symbol"], "PayCallback.onCallback")
+
+    def test_different_files_stay_different_candidates(self) -> None:
+        clusters = self.triage.cluster({
+            "a": [{"file": "order/PayCallback.java", "symbol": "onCallback", "lines": "", "reason": "回调没有到达"}],
+            "b": [{"file": "order/PayRetry.java", "symbol": "onCallback", "lines": "", "reason": "重试了三次"}],
+        })
+        self.assertEqual(len(clusters), 2)
+
+    def test_two_models_spelling_one_place_differently_still_agree(self) -> None:
+        self.answers["deepseek-v4.1-flash-1017"] = answer(("order/PayCallback.java", "PayCallback.onCallback"))
+        self.answers["qwen3.8-flash"] = answer(("order/PayCallback.java", "onCallback"))
+        self.answers["glm-5.3-flash"] = answer(("order/PayRetry.java", "retry"))
+        record = self._run()
+        self.assertEqual(record["status"], "majority")
+        self.assertEqual(record["top"]["count"], 2)
+        self.assertEqual(record["judge"]["status"], "not_run")
+
+    def test_the_answer_budget_leaves_room_for_a_thinking_model(self) -> None:
+        # Measured on the real endpoints: at 900 tokens a thinking worker and the
+        # judge both returned an empty answer, and the whole signal was lost.
+        self.assertGreaterEqual(self.triage.ANSWER_TOKENS, 3000)
+
     def test_a_candidate_must_exist_in_the_snapshot_and_cite_real_identifiers(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
