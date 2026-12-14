@@ -562,6 +562,19 @@ def _has_log_query_key(config: dict[str, Any]) -> bool:
         return False
 
 
+def has_code_snapshots(root: Any) -> bool:
+    """Whether the snapshot directory holds anything to read. An empty one, or one that holds
+    nothing but its README, is the same as none: the Worker can only go by the logs."""
+    text = str(root or "").strip()
+    if not text:
+        return False
+    try:
+        path = Path(text).expanduser()
+        return path.is_dir() and any(child.is_dir() for child in path.iterdir())
+    except OSError:
+        return False
+
+
 def readiness(config: dict[str, Any]) -> dict[str, Any]:
     """What to say before a question is sent: which engine will answer, and what is missing.
 
@@ -588,7 +601,7 @@ def readiness(config: dict[str, Any]) -> dict[str, Any]:
             problems.append("ZCode 还没有模型配置")
         problems.append("也没有可用的 Codex：跑 ./install.sh 后再试")
     warnings: list[str] = []
-    if not Path(config.get("repository_root") or "").expanduser().is_dir():
+    if not has_code_snapshots(config.get("repository_root")):
         warnings.append("没有代码快照，这次只能依据日志")
     if not _has_log_query_key(config):
         warnings.append("本机没有日志查询密钥，排障查不了 SLS")

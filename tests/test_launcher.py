@@ -330,7 +330,7 @@ class RunTest(unittest.TestCase):
 
 class ReadinessTest(unittest.TestCase):
     def files(self, home: Path) -> dict[str, Any]:
-        (home / "hlj-team" / "repos").mkdir(parents=True)
+        (home / "hlj-team" / "repos" / "hplus").mkdir(parents=True)
         for name in ("zcode.cjs", "node", "codex"):
             path = home / "bin" / name
             path.parent.mkdir(exist_ok=True)
@@ -384,6 +384,18 @@ class ReadinessTest(unittest.TestCase):
                 state = launcher.readiness(config)
         self.assertTrue(state["ready"])
         self.assertEqual(len(state["warnings"]), 2)
+
+    def test_an_empty_snapshot_directory_is_no_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hlj-snapshots-") as tmp:
+            empty = Path(tmp) / "repos"
+            empty.mkdir()
+            self.assertFalse(launcher.has_code_snapshots(empty))
+            (empty / "README.md").write_text("an index is not code", encoding="utf-8")
+            self.assertFalse(launcher.has_code_snapshots(empty))
+            (empty / "crm" / "hplus").mkdir(parents=True)
+            self.assertTrue(launcher.has_code_snapshots(empty))
+            self.assertFalse(launcher.has_code_snapshots(Path(tmp) / "nowhere"))
+            self.assertFalse(launcher.has_code_snapshots(""))
 
 
 if __name__ == "__main__":

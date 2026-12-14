@@ -22,6 +22,7 @@ import unittest
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDED_DIRS = {".git", "tests", "__pycache__", "repos"}
@@ -304,6 +305,27 @@ class WorkerSlsKeyTest(unittest.TestCase):
                 result = module._with_sls_key({}, ROOT / "plugins" / "hlj-team", "")
                 self.assertEqual(sorted(result), ["AGENT_SCOPE_SLS_API_KEY"])
                 self.assertTrue(result["AGENT_SCOPE_SLS_API_KEY"])
+        finally:
+            if previous is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous
+
+    def test_a_blank_key_in_the_environment_does_not_hide_the_key_file(self) -> None:
+        # The template's empty AGENT_SCOPE_SLS_API_KEY line must not reach a Worker as "set, but blank":
+        # that read as a present key and left every query unauthorised.
+        module = self._worker()
+        previous = os.environ.get("HOME")
+        try:
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"AGENT_SCOPE_SLS_API_KEY": ""}):
+                os.environ["HOME"] = tmp
+                key_dir = Path(tmp) / ".config" / "hlj-ai-agents"
+                key_dir.mkdir(parents=True, mode=0o700)
+                key_file = key_dir / "agent-scope-sls-key"
+                key_file.write_text("cd" * 32 + "\n", encoding="ascii")
+                key_file.chmod(0o600)
+                result = module._with_sls_key({}, ROOT / "plugins" / "hlj-team", "")
+                self.assertEqual(result, {"AGENT_SCOPE_SLS_API_KEY": "cd" * 32})
         finally:
             if previous is None:
                 os.environ.pop("HOME", None)
@@ -815,6 +837,17 @@ class AdoptHomeTest(unittest.TestCase):
             self.assertNotIn("old-fallback-key", result.stdout + result.stderr)
             self.assertFalse(home.exists())
             self.assertEqual((old / ".env").read_text(encoding="utf-8"), "DEEPSEEK_API_KEY=old-fallback-key\nHLJ_WORKER_TIMEOUT=1234\n")
+
+    def test_code_snapshots_live_under_the_home_never_inside_a_checkout(self) -> None:
+        # A linked worktree can be removed; a manifest pointing into it would leave the Worker without code.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home, repo = root / "home", root / "repo"
+            (repo / "repos").mkdir(parents=True)
+            values = self.module.detect(repo, home, {"HLJ_ZCODE_BIN": "", "HLJ_CODEX_BIN": "", "HOME": str(root / "userhome")}, True)
+            self.assertEqual(values["HLJ_REPO_ROOT"], str(home / "repos"))
+            values = self.module.detect(repo, home, {"HLJ_REPO_ROOT": str(root / "elsewhere"), "HLJ_ZCODE_BIN": "", "HLJ_CODEX_BIN": ""}, True)
+            self.assertEqual(values["HLJ_REPO_ROOT"], str(home / "repos"))
 
 
 class InstallScriptTest(unittest.TestCase):

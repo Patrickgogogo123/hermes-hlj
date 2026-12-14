@@ -47,7 +47,8 @@ def check_file() -> None:
 
 def read_key() -> str:
     env_key = os.environ.get(API_KEY_ENV)
-    if env_key is not None:
+    # A blank value is the template's empty line exported into the environment; it names no key.
+    if env_key is not None and env_key.strip():
         return validate_key(env_key)
     check_directory()
     check_file()

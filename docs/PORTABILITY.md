@@ -43,7 +43,8 @@
 2. macOS 默认安装位置（`/Applications/ZCode.app`、`ChatGPT.app`）
 3. PATH（`node`、`codex`）
 4. `~/.local/share/zcode-node`、`/usr/local`、`/opt/homebrew` 下的 `node-*/bin/node`
-5. 代码快照：`~/Documents/Codex/repos/git.hunliji.com`、`~/hlj-repos`、`$HLJ_HOME/repos`、仓库下的 `repos/`
+5. 代码快照：`~/Documents/Codex/repos/git.hunliji.com`、`~/hlj-repos`、`$HLJ_HOME/repos`；都没有时新建 `$HLJ_HOME/repos`。
+   不会指向某个仓库检出里的 `repos/`：检出可能是随时会删的工作树。
 
 探测结果写入 `$HLJ_HOME/hlj-team/install-manifest.json`，启动器、面板和 `doctor.sh` 都读它。
 

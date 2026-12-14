@@ -124,7 +124,11 @@ def check(home: Path, network: bool = False) -> list[Check]:
     else:
         add("INFO", "relay url", "none: the ZCode engine uses the desktop ZCode's model settings")
 
-    add("PASS" if Path(config["repository_root"]).expanduser().is_dir() else "WARN", "code snapshots", str(config["repository_root"]))
+    snapshots = str(config["repository_root"])
+    if launcher.has_code_snapshots(snapshots):
+        add("PASS", "code snapshots", snapshots)
+    else:
+        add("WARN", "code snapshots", f"{snapshots} holds no repositories: the Worker can only go by logs; put snapshots there or set HLJ_REPO_ROOT in .env")
 
     status, detail = query_key_status()
     add(status, "AgentScope query key", detail)

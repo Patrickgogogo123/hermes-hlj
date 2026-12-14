@@ -340,8 +340,10 @@ def main() -> int:
     args = parser.parse_args()
     HOME = Path(args.home).expanduser().resolve()
     # The home's own settings come first, so its port is honoured unless the caller named one.
+    # An empty line exports nothing: left in the environment it would read as a set, blank key.
     for key, value in launcher.load_env(HOME / ".env").items():
-        os.environ.setdefault(key, value)
+        if value.strip():
+            os.environ.setdefault(key, value)
     HOST = args.host or os.environ.get("HLJ_PANEL_HOST", HOST)
     PORT = args.port or int(os.environ.get("HLJ_PANEL_PORT", PORT))
     if args.snapshot:
@@ -532,7 +534,7 @@ summary:hover{color:var(--text)}
   .dialog.no-stream .stream{display:none}
 }
 @media (max-width:680px){
-  .topbar{gap:8px;padding:0 12px}.topbar .lead,.topbar #ready,.topbar #updated{display:none}#rail-toggle{display:inline-flex}
+  .topbar{gap:8px;padding:0 12px}.topbar .lead,.topbar #ready,.topbar #updated,.topbar #notes{display:none}#rail-toggle{display:inline-flex}
   .topbar h1{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
   .button{white-space:nowrap}
   .layout{grid-template-columns:minmax(0,1fr)}
@@ -554,6 +556,7 @@ summary:hover{color:var(--text)}
   <p class="lead">问题从这里进来，每个 agent 走到哪一步都看得见；结论只留在这里，不发到任何群。</p>
   <span id="source" class="pill">连接中</span>
   <span id="ready" class="pill"></span>
+  <span id="notes" class="pill warn" role="status" hidden></span>
   <span id="updated" class="muted" role="status" aria-live="polite" style="font-size:12px"></span>
   <button id="theme" class="icon-button" aria-label="切换配色"></button>
   <button id="new" class="button primary" type="button"></button>
@@ -696,6 +699,10 @@ function renderTop(){
   const ready=$('#ready'),r=S.ready;
   if(!r){ready.innerHTML='';ready.hidden=true;}
   else{ready.hidden=false;ready.className='pill '+(r.ready?'ok':'warn');ready.innerHTML=(r.ready?icon('check')+'引擎 '+esc(r.engine)+' 就绪':icon('alert')+esc(r.problems[0]||'引擎未就绪'));ready.title=(r.problems.concat(r.warnings)).join('；');}
+  // What is missing but not blocking (no code snapshots, no query key) stays in sight: it shapes every answer.
+  const notes=$('#notes');
+  if(r&&r.ready&&r.warnings.length){notes.hidden=false;notes.innerHTML=icon('alert')+esc(r.warnings.length===1?r.warnings[0]:'引擎就绪，另有 '+r.warnings.length+' 项提醒');notes.title=r.warnings.join('；');}
+  else{notes.hidden=true;notes.innerHTML='';notes.title='';}
 }
 function block(b,cls){
   const open='<section class="block'+(cls?' '+cls:'')+'">';

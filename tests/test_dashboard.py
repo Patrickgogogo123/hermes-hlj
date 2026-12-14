@@ -437,5 +437,21 @@ class DemoTest(PanelCase):
         self.assertNotIn("<script src=", page)
 
 
+class PanelScriptTest(unittest.TestCase):
+    def test_the_panel_exports_nothing_for_an_empty_line(self) -> None:
+        # A blank AGENT_SCOPE_SLS_API_KEY in the environment reads as a set key to the key helper,
+        # which then never looks at the key file: every query from a panel-started Worker would fail.
+        panel = load("scripts/run_dashboard.py")
+        with tempfile.TemporaryDirectory(prefix="hlj-panel-env-") as tmp, mock.patch.dict(os.environ):
+            home = Path(tmp).resolve()
+            (home / ".env").write_text("AGENT_SCOPE_SLS_API_KEY=\nHLJ_PANEL_PORT=9121\n", encoding="utf-8")
+            os.environ.pop("HLJ_PANEL_PORT", None)
+            with mock.patch.object(panel.launcher, "default_home", return_value=home), mock.patch.object(panel, "runpy") as run:
+                panel.main()
+            run.run_path.assert_called_once()
+            self.assertEqual(os.environ.get("HLJ_PANEL_PORT"), "9121")
+            self.assertIsNone(os.environ.get("AGENT_SCOPE_SLS_API_KEY"))
+
+
 if __name__ == "__main__":
     unittest.main()

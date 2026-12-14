@@ -320,12 +320,13 @@ def detect(repo: Path, home: Path, env: dict[str, str], dry_run: bool = False) -
         ],
         ["--version"],
     )
+    # Snapshots a machine already had are used; otherwise they live under the home. Never inside a
+    # checkout of this repository: it may be a worktree that goes away, and the manifest would point at nothing.
     repo_root = first_dir(
         env.get("HLJ_REPO_ROOT", ""),
         str(Path.home() / "Documents" / "Codex" / "repos" / "git.hunliji.com"),
         str(Path.home() / "hlj-repos"),
         str(home / "repos"),
-        str(repo / "repos"),
     ) or str(home / "repos")
     return {
         "HLJ_REPO_ROOT": repo_root,
