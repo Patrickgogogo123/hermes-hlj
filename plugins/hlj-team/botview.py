@@ -1,0 +1,415 @@
+"""What the page shows, worked out from the rows the store keeps.
+
+Pure functions over plain rows, so a scripted demo and a live home go through
+the same reasoning, and the reasoning can be tested without a database.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable
+
+BEIJING = timezone(timedelta(hours=8))
+
+STATUS_LABEL = {"planned": "已计划", "working": "进行中", "waiting": "等待中", "needs_you": "需要你", "done": "已完成", "canceled": "已取消"}
+GROUP_LABEL = {"needs_you": "需要你", "working": "进行中", "waiting": "等待中", "planned": "已计划", "closed": "已关闭"}
+GROUP_ORDER = ("needs_you", "working", "waiting", "planned", "closed")
+CLOSED_GROUP = "closed"
+LINK_LABEL = {"queued": "排队中", "running": "进行中", "done": "已交报告", "failed": "失败", "skipped": "未参与"}
+ROLE_LABEL = {"intake": "采集", "locator": "定位", "judge": "裁判"}
+ACTOR_LABEL = {"owner": "你", "flow": "流程"}
+
+# What a failure code means, in words a person can act on. The same words are
+# written into the chat when a turn ends badly.
+REASONS = {
+    "MODEL_NO_QUOTA": "额度不足",
+    "MODEL_NOT_ACTIVATED": "产品未开通",
+    "MODEL_AUTH_FAILED": "密钥无效",
+    "MODEL_RATE_LIMITED": "被限流",
+    "MODEL_NOT_FOUND": "型号不存在",
+    "MODEL_UPSTREAM_ERROR": "上游服务异常",
+    "TRIAGE_NO_CREDENTIAL": "没有配置密钥",
+    "TRIAGE_NOT_CONFIGURED": "没有配置端点",
+    "TRIAGE_BAD_BASE_URL": "端点地址不合法",
+    "TRIAGE_INSECURE_BASE_URL": "端点不是 https",
+    "TRIAGE_TIMEOUT": "调用超时",
+    "TRIAGE_NETWORK": "网络不通",
+    "TRIAGE_BAD_RESPONSE": "返回格式不对",
+    "TRIAGE_EMPTY_RESPONSE": "没有返回内容",
+    "BOT_STOPPED": "被你停止",
+    "BOT_STEP_LIMIT": "步数用完了，还没得出结果",
+    "BOT_TIME_LIMIT": "时间到了，还没得出结果",
+    "BOT_NO_FINAL_ANSWER": "模型没有给出最终答复",
+    "BOT_CRASHED": "进程中途退出",
+    "BOT_BAD_TOOL_CALL": "模型调用工具的参数不对",
+    "BOT_NOT_CONFIGURED": "这个 bot 还没有配置模型",
+    "COMPUTER_WINDOW_HIDDEN": "无影云的窗口不在屏幕上",
+    "COMPUTER_NO_PERMISSION": "没有屏幕录制或辅助功能权限",
+    "COMPUTER_UNAVAILABLE": "这台机器不能操作窗口",
+    "COMPUTER_BUSY": "云手机画面没有响应",
+    "PUSH_NOT_CONFIGURED": "没有配置群机器人地址",
+    "PUSH_REJECTED": "稿子没过校验",
+    "PUSH_FAILED": "发送失败",
+}
+
+
+def reason(code: Any) -> str:
+    text = str(code or "")
+    return REASONS.get(text, text or "未知原因")
+
+
+def _time(value: Any) -> datetime | None:
+    text = str(value or "")
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _seconds(start: Any, end: Any) -> int | None:
+    first, last = _time(start), _time(end)
+    if first is None or last is None:
+        return None
+    return max(0, int((last - first).total_seconds()))
+
+
+def duration(seconds: Any) -> str:
+    """A length of time the way it is said: 42 秒, 1 分 20 秒, 2 小时 5 分."""
+    try:
+        total = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if total < 60:
+        return f"{total} 秒"
+    minutes, rest = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} 分" + (f" {rest} 秒" if rest else "")
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时" + (f" {minutes} 分" if minutes else "")
+
+
+def clock(value: Any, now: Any = None) -> str:
+    """A moment on the owner's clock: the time today, 昨天 with the time, or the date."""
+    moment = _time(value)
+    if moment is None:
+        return ""
+    local = moment.astimezone(BEIJING)
+    reference = (_time(now) or datetime.now(timezone.utc)).astimezone(BEIJING)
+    if local.date() == reference.date():
+        return local.strftime("%H:%M")
+    if (reference.date() - local.date()).days == 1:
+        return "昨天 " + local.strftime("%H:%M")
+    if local.year == reference.year:
+        return f"{local.month}月{local.day}日"
+    return f"{local.year}年{local.month}月{local.day}日"
+
+
+def group_of(status: str) -> str:
+    return CLOSED_GROUP if status in ("done", "canceled") else status
+
+
+def actor_label(actor: dict[str, Any] | None, names: dict[str, str] | None = None) -> str:
+    who = dict(actor or {})
+    kind = who.get("kind")
+    if kind == "owner":
+        return "你"
+    if kind == "bot":
+        return (names or {}).get(str(who.get("bot") or ""), str(who.get("bot") or "bot"))
+    return "流程"
+
+
+# ---------------------------------------------------------------- turns
+
+def turn_status(turn: dict[str, Any], now: Any = None, alive: Callable[[Any], bool] | None = None) -> dict[str, Any]:
+    """The line under a bot's last words: 思考中, 处理中…, 已工作 1 分, or how it ended."""
+    status = str(turn.get("status") or "")
+    started = turn.get("started_at") or turn.get("created_at")
+    ended = turn.get("ended_at")
+    if status in ("queued", "running"):
+        elapsed = _seconds(started, now)
+        if status == "running" and alive is not None and turn.get("pid") and not alive(turn.get("pid")):
+            return {"status": "interrupted", "label": "已中断", "elapsed": elapsed, "error_code": "BOT_CRASHED", "started_at": started}
+        thinking = not turn.get("steps")
+        return {"status": "running", "label": "思考中" if thinking else "处理中…", "elapsed": elapsed, "started_at": started}
+    elapsed = _seconds(started, ended) if ended else None
+    if status == "done":
+        label = f"已工作 {duration(elapsed)}" if elapsed is not None else "已结束"
+    elif status == "failed":
+        label = f"{duration(elapsed)} 后失败" if elapsed is not None else "失败"
+    elif status == "interrupted":
+        label = f"{duration(elapsed)} 后中断" if elapsed is not None else "已中断"
+    else:
+        label = STATUS_LABEL.get(status, status)
+    return {"status": status, "label": label, "elapsed": elapsed, "started_at": started, "error_code": turn.get("error_code"), "error_message": turn.get("error_message")}
+
+
+def _live(turn: dict[str, Any], alive: Callable[[Any], bool] | None) -> bool:
+    if turn.get("status") == "queued":
+        return True
+    return turn.get("status") == "running" and (alive is None or not turn.get("pid") or alive(turn.get("pid")))
+
+
+# ---------------------------------------------------------------- the bot list
+
+def sidebar(
+    bots: list[dict[str, Any]], chat_rows: list[dict[str, Any]], turn_rows: list[dict[str, Any]],
+    ask_rows: list[dict[str, Any]], now: Any = None, alive: Callable[[Any], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """One row per bot: its status mark, the one line under its name, and what it needs from its owner."""
+    live = [turn for turn in turn_rows if _live(turn, alive)]
+    finished = sorted((turn for turn in turn_rows if turn.get("status") in ("done", "failed", "interrupted")), key=lambda turn: str(turn.get("ended_at") or ""))
+    rows: list[dict[str, Any]] = []
+    for bot in bots:
+        bot_id = bot["id"]
+        mine = [turn for turn in live if turn.get("bot_id") == bot_id]
+        my_chats = [row for row in chat_rows if row.get("bot_id") == bot_id]
+        unread = sum(int(row.get("unread") or 0) for row in my_chats)
+        open_asks = [row for row in ask_rows if row.get("bot_id") == bot_id and row.get("status") == "open"]
+        if mine:
+            latest = max(mine, key=lambda turn: str(turn.get("created_at") or ""))
+            place = f"#{latest['item_number']}" if latest.get("item_number") else None
+            status, line = "working", "正在回复" + (f" · 在 {place} 中" if place else "")
+        elif open_asks:
+            status, line = "active", "等待你的回答"
+        else:
+            last = next((turn for turn in reversed(finished) if turn.get("bot_id") == bot_id), None)
+            status = "failed" if last is not None and last.get("status") != "done" else ("active" if unread else "idle")
+            line = "上一轮没有完成" if status == "failed" else str(bot.get("purpose") or "")
+        rows.append({
+            "id": bot_id, "name": bot["name"], "purpose": bot.get("purpose") or "", "role": bot.get("role") or "",
+            "model": bot.get("model") or "", "provider": bot.get("provider") or "", "color": bot.get("color") or "",
+            "avatar": bot.get("avatar") or "", "chat_id": f"home-{bot_id}",
+            "status": status, "line": line, "needs_you": len(open_asks), "unread": unread,
+        })
+    return rows
+
+
+# ---------------------------------------------------------------- items
+
+def stage(item: dict[str, Any], item_links: list[dict[str, Any]], open_asks: list[dict[str, Any]], names: dict[str, str]) -> str:
+    """Where the item stands, in one sentence for the list."""
+    status = item.get("status")
+    if status == "planned":
+        return "等 M4 派发"
+    if status == "working":
+        running = [names.get(link["bot_id"], link["bot_id"]) for link in item_links if link.get("state") == "running"]
+        return "、".join(running) + (" 正在裁定" if any(link.get("role") == "judge" and link.get("state") == "running" for link in item_links) else " 正在查") if running else "正在处理"
+    if status == "waiting":
+        return str(item.get("wait_event") or "等待中")
+    if status == "needs_you":
+        return str(open_asks[0].get("question") or "") if open_asks else "需要你看一下"
+    return str(item.get("close_note") or STATUS_LABEL.get(str(status), ""))
+
+
+def item_rows(
+    item_list: list[dict[str, Any]], link_rows: list[dict[str, Any]], ask_rows: list[dict[str, Any]],
+    turn_rows: list[dict[str, Any]], bots: list[dict[str, Any]], now: Any = None, alive: Callable[[Any], bool] | None = None,
+) -> list[dict[str, Any]]:
+    names = {bot["id"]: bot["name"] for bot in bots}
+    live = [turn for turn in turn_rows if _live(turn, alive) and turn.get("item_number")]
+    rows: list[dict[str, Any]] = []
+    for item in item_list:
+        number = item.get("number")
+        item_links = [link for link in link_rows if link.get("item_number") == number]
+        open_asks = [row for row in ask_rows if row.get("item_number") == number and row.get("status") == "open"]
+        running = {turn.get("bot_id") for turn in live if turn.get("item_number") == number}
+        progress = []
+        for link in item_links:
+            state = link.get("state") or "queued"
+            if state in ("done", "failed") and link.get("bot_id") in running:
+                # Asked something, got its answer, and is at work again.
+                state = "running"
+            progress.append({
+                "bot": link["bot_id"], "name": names.get(link["bot_id"], link["bot_id"]), "role": link.get("role"),
+                "state": state, "label": LINK_LABEL.get(state, state),
+                "reason": reason(link.get("error_code")) if state == "failed" else "",
+            })
+        context = item.get("context") or {}
+        rows.append({
+            "number": number, "title": item.get("title") or "", "status": item.get("status"), "status_label": STATUS_LABEL.get(str(item.get("status")), ""),
+            "group": group_of(str(item.get("status"))), "owner_bot_id": item.get("owner_bot_id"),
+            "owner_name": names.get(str(item.get("owner_bot_id")), str(item.get("owner_bot_id"))),
+            "task_type": item.get("task_type") or "", "reporter": context.get("reporter") or "", "group_name": context.get("group") or "",
+            "created_at": item.get("created_at"), "created_clock": clock(item.get("created_at"), now), "updated_at": item.get("updated_at"),
+            "stage": stage(item, item_links, open_asks, names), "progress": progress,
+            "ask": {"id": open_asks[0]["id"], "kind": open_asks[0].get("kind"), "bot": open_asks[0].get("bot_id")} if open_asks else None,
+        })
+    return rows
+
+
+def groups(rows: list[dict[str, Any]], include_closed: bool = False) -> list[dict[str, Any]]:
+    """Items in the order the list shows them: what needs the owner first, closed ones last and folded."""
+    result = []
+    for key in GROUP_ORDER:
+        if key == CLOSED_GROUP and not include_closed:
+            continue
+        found = [row for row in rows if row["group"] == key]
+        if found or key != CLOSED_GROUP:
+            result.append({"key": key, "label": GROUP_LABEL[key], "items": found, "folded": key == CLOSED_GROUP})
+    return result
+
+
+# ---------------------------------------------------------------- the chat
+
+def transcript(
+    rows: list[dict[str, Any]], turn_rows: list[dict[str, Any]], ask_rows: list[dict[str, Any]],
+    now: Any = None, alive: Callable[[Any], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """A chat from its rows: messages as they came, each turn as one line with its tool calls folded under it."""
+    turns = {turn["id"]: turn for turn in turn_rows}
+    asks = {ask["id"]: ask for ask in ask_rows}
+    blocks: list[dict[str, Any]] = []
+    open_turns: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        kind, body = row.get("kind"), row.get("body") or {}
+        if kind == "turn":
+            found = turns.get(str(body.get("turn") or ""))
+            if found is None:
+                continue
+            block = {"type": "turn", "id": found["id"], "role": found.get("role"), "steps": [], "error_message": found.get("error_message"), **turn_status(found, now, alive)}
+            open_turns[found["id"]] = block
+            blocks.append(block)
+        elif kind == "tool_call":
+            step = {
+                "name": str(body.get("name") or ""), "label": str(body.get("label") or body.get("name") or ""), "state": str(body.get("state") or "completed"),
+                "ms": body.get("ms"), "detail": str(body.get("detail") or ""), "images": list(body.get("images") or []), "at": row.get("at"),
+            }
+            owner = open_turns.get(str(row.get("turn_id") or ""))
+            if owner is None:
+                owner = {"type": "turn", "id": row.get("turn_id"), "status": "done", "label": "已工作", "steps": []}
+                open_turns[str(row.get("turn_id") or "")] = owner
+                blocks.append(owner)
+            owner["steps"].append(step)
+        elif kind == "message":
+            blocks.append({
+                "type": "message", "id": row.get("id"), "role": row.get("role"), "text": str(body.get("text") or ""),
+                "attachments": list(body.get("attachments") or []), "from": body.get("from"), "item": body.get("item"),
+                "at": row.get("at"), "clock": clock(row.get("at"), now),
+            })
+        elif kind == "card":
+            card = dict(body)
+            card["type"] = "card"
+            if card.get("card") == "ask":
+                found = asks.get(str(card.get("ask") or ""))
+                card["ask_state"] = found.get("status") if found else "superseded"
+                if found:
+                    card["question"] = found.get("question")
+                    card["options"] = list(found.get("options") or [])
+                    card["recommended"] = found.get("recommended")
+                    card["answer"] = found.get("answer")
+            blocks.append(card)
+    # A turn that has already used a tool is no longer only thinking, whatever its row last counted.
+    for block in blocks:
+        if block["type"] == "turn" and block["status"] == "running" and block["steps"] and block["label"] == "思考中":
+            block["label"] = "处理中…"
+    return blocks
+
+
+# ---------------------------------------------------------------- one item
+
+def event_line(event: dict[str, Any], names: dict[str, str]) -> str:
+    who = actor_label(event.get("actor"), names)
+    kind, data = event.get("kind"), event.get("data") or {}
+    if kind == "made":
+        return f"{who}建了这件事"
+    if kind == "status":
+        line = f"{who}：{STATUS_LABEL.get(str(data.get('from')), data.get('from'))} → {STATUS_LABEL.get(str(data.get('to')), data.get('to'))}"
+        return line + (f"（{data['note']}）" if data.get("note") else "")
+    if kind == "handoff":
+        return f"{who}把它交给了 {names.get(str(data.get('to')), data.get('to'))}"
+    if kind == "answer":
+        return f"{names.get(str(data.get('to')), data.get('to'))}把答复交给了 {who}"
+    if kind == "report":
+        return f"{who}交了报告"
+    if kind == "verdict":
+        return f"{who}裁定：{data.get('summary') or '已裁定'}"
+    if kind == "compose":
+        return f"{who}写好了两段稿子"
+    if kind == "push":
+        return f"{who}{'推送了' if data.get('status') == 'sent' else '没有推送'}{ {'feedback': '反馈群摘要', 'deep': '研发群报告'}.get(str(data.get('target')), '') }"
+    if kind == "commented":
+        return str(data.get("text") or "")
+    return f"{who}：{kind}"
+
+
+def item_detail(
+    item: dict[str, Any], event_rows: list[dict[str, Any]], link_rows: list[dict[str, Any]], ask_rows: list[dict[str, Any]],
+    push_rows: list[dict[str, Any]], bots: list[dict[str, Any]], now: Any = None,
+) -> dict[str, Any]:
+    names = {bot["id"]: bot["name"] for bot in bots}
+    number = item.get("number")
+    mine = [link for link in link_rows if link.get("item_number") == number]
+    open_asks = [row for row in ask_rows if row.get("item_number") == number and row.get("status") == "open"]
+    context = item.get("context") or {}
+    verdicts = [event.get("data") or {} for event in event_rows if event.get("kind") == "verdict"]
+    drafts = dict(context.get("drafts") or {})
+    reports = [
+        {
+            "bot": link["bot_id"], "name": names.get(link["bot_id"], link["bot_id"]), "state": link.get("state"), "label": LINK_LABEL.get(str(link.get("state")), ""),
+            "report": link.get("report") or {}, "chat_id": link.get("chat_id"),
+            "reason": reason(link.get("error_code")) if link.get("state") == "failed" else "",
+        }
+        for link in mine if link.get("role") == "locator"
+    ]
+    judge = next((link for link in mine if link.get("role") == "judge"), None)
+    return {
+        "number": number, "uid": item.get("uid"), "title": item.get("title") or "", "description": item.get("description") or "",
+        "done_means": item.get("done_means") or "", "status": item.get("status"), "status_label": STATUS_LABEL.get(str(item.get("status")), ""),
+        "group": group_of(str(item.get("status"))), "version": item.get("version"), "task_type": item.get("task_type") or "",
+        "owner_bot_id": item.get("owner_bot_id"), "owner_name": names.get(str(item.get("owner_bot_id")), ""), "source_chat_id": item.get("source_chat_id"),
+        "reporter": context.get("reporter") or "", "group_name": context.get("group") or "", "happened_at": context.get("happened_at") or "",
+        "seen": context.get("seen") or "", "screenshots": list(context.get("screenshots") or []), "files": list(context.get("files") or []),
+        "context": context, "close_note": item.get("close_note") or "", "wait_event": item.get("wait_event") or "",
+        "created_at": item.get("created_at"), "created_clock": clock(item.get("created_at"), now), "updated_at": item.get("updated_at"),
+        "reports": reports, "judge": (
+            {"bot": judge["bot_id"], "name": names.get(judge["bot_id"], judge["bot_id"]), "state": judge.get("state"), "label": LINK_LABEL.get(str(judge.get("state")), ""),
+             "chat_id": judge.get("chat_id"), "reason": reason(judge.get("error_code")) if judge.get("state") == "failed" else ""}
+            if judge else None
+        ),
+        "verdict": verdicts[-1] if verdicts else None,
+        "drafts": {"feedback": str(drafts.get("feedback") or ""), "report": str(drafts.get("report") or ""), "errors": list(drafts.get("errors") or [])},
+        "pushes": push_rows, "asks": open_asks,
+        "comments": [
+            dict(event, text=str((event.get("data") or {}).get("text") or ""), who=actor_label(event.get("actor"), names), clock=clock(event.get("at"), now))
+            for event in event_rows if event.get("kind") == "commented"
+        ],
+        "timeline": [
+            dict(event, who=actor_label(event.get("actor"), names), line=event_line(event, names), clock=clock(event.get("at"), now))
+            for event in event_rows if event.get("kind") != "commented"
+        ],
+        "chats": {link["bot_id"]: link.get("chat_id") for link in mine},
+    }
+
+
+# ---------------------------------------------------------------- a bot's home page
+
+def home(bot_id: str, rows: list[dict[str, Any]], automation_rows: list[dict[str, Any]] | None = None, now: Any = None) -> dict[str, Any]:
+    """The activity of one bot: only the items it made or has a hand in."""
+    involved = [row for row in rows if row.get("owner_bot_id") == bot_id or any(step.get("bot") == bot_id for step in row.get("progress") or [])]
+    open_rows = [row for row in involved if row["group"] != CLOSED_GROUP]
+    closed = [row for row in involved if row["group"] == CLOSED_GROUP][:8]
+    sections = []
+    for key in GROUP_ORDER:
+        found = closed if key == CLOSED_GROUP else [row for row in open_rows if row["group"] == key]
+        if found or key != CLOSED_GROUP:
+            sections.append({"key": key, "label": "已完成" if key == CLOSED_GROUP else GROUP_LABEL[key], "items": found, "folded": key == CLOSED_GROUP})
+    needs = sum(1 for row in open_rows if row["group"] == "needs_you")
+    working = sum(1 for row in open_rows if row["group"] == "working")
+    headline = f"{needs} 个需要你" if needs else (f"{working} 个工作中" if working else "空闲")
+    return {"sections": sections, "needs_you": needs, "working": working, "headline": headline, "automations": automations_view(automation_rows or [], now)}
+
+
+def automations_view(rows: list[dict[str, Any]], now: Any = None) -> list[dict[str, Any]]:
+    result = []
+    for row in rows:
+        enabled = bool(row.get("enabled"))
+        result.append({
+            "id": row.get("id"), "bot_id": row.get("bot_id"), "label": row.get("label") or "", "every_minutes": row.get("every_minutes"),
+            "active_from": row.get("active_from") or "", "active_to": row.get("active_to") or "", "prompt": row.get("prompt") or "",
+            "enabled": enabled, "last_run_clock": clock(row.get("last_run_at"), now), "last_result": row.get("last_result") or "",
+            "next_clock": clock(row.get("next_run_at"), now) if enabled and row.get("next_run_at") else "",
+        })
+    return result
