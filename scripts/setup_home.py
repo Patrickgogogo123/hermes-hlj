@@ -141,7 +141,7 @@ def adopt_env(example: Path, old_home: Path, home: Path, dry_run: bool) -> list[
     }
     names = list(adopted)
     if dry_run:
-        print(f"[dry-run] adopt from {old_home} into {env_file}: {', '.join(names) or '(nothing to adopt)'}")
+        print(f"[dry-run] adopt from {old_home}: {', '.join(names) or '(nothing to adopt)'}")
         return names
     if adopted:
         filled: set[str] = set()
@@ -158,12 +158,14 @@ def adopt_env(example: Path, old_home: Path, home: Path, dry_run: bool) -> list[
     return names
 
 
-def adopt_history(old_home: Path, home: Path, dry_run: bool) -> None:
+def adopt_history(old_home: Path, home: Path, dry_run: bool) -> int:
     """Copy the task database and the task directories of an older home. Nothing there is changed."""
     old_data, data = old_home / "hlj-team", home / "hlj-team"
+    copied = 0
     for name in ("tasks.sqlite3", "tasks.sqlite3-wal", "tasks.sqlite3-shm"):
         source, destination = old_data / name, data / name
         if source.is_file() and not destination.exists():
+            copied += 1
             if dry_run:
                 print(f"[dry-run] copy {source} -> {destination}")
             else:
@@ -173,11 +175,15 @@ def adopt_history(old_home: Path, home: Path, dry_run: bool) -> None:
     if old_work.is_dir():
         for task_dir in sorted(old_work.iterdir()):
             if task_dir.is_dir() and not (data / "work" / task_dir.name).exists():
+                copied += 1
                 if dry_run:
                     print(f"[dry-run] copy {task_dir} -> {data / 'work' / task_dir.name}")
                 else:
                     shutil.copytree(task_dir, data / "work" / task_dir.name)
                     print(f"[copy] work/{task_dir.name}")
+    if not copied:
+        print(f"{'[dry-run] ' if dry_run else '[skip] '}task history: {old_home} has none to bring over")
+    return copied
 
 
 PROBE_TIMEOUT_SECONDS = 45
@@ -593,7 +599,8 @@ def main() -> int:
     def current_settings() -> dict[str, str]:
         return {**load_dotenv(env_file), **{k: v for k, v in os.environ.items() if k.startswith("HLJ_") or k in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}}
 
-    # A dry run computes everything and writes nothing, not even the home.
+    # A dry run computes everything and writes nothing, not even the home. It follows the real
+    # run step by step, on the .env a real run would have at each step.
     settings = current_settings()
     if args.dry_run:
         if env_file.exists():
@@ -601,9 +608,20 @@ def main() -> int:
                 print(f"[dry-run] {env_file} complete")
         else:
             print(f"[dry-run] create {env_file} from .env.example")
+            if example.is_file():
+                settings = {**load_dotenv(example), **settings}
         if old_home:
-            if env_file.exists() and example.is_file():
-                adopt_env(example, old_home, home, True)
+            names: list[str] = []
+            if example.is_file():
+                if env_file.exists():
+                    names = adopt_env(example, old_home, home, True)
+                else:
+                    # The real run creates .env from the template first and adopts into that copy.
+                    with tempfile.TemporaryDirectory(prefix="hlj-adopt-preview-") as tmp:
+                        shutil.copy2(example, Path(tmp) / ".env")
+                        names = adopt_env(example, old_home, Path(tmp).resolve(), True)
+            # What would be adopted takes part in the rest of this run, as it does in a real one.
+            settings.update({name: value for name, value in load_dotenv(old_home / ".env").items() if name in names})
             adopt_history(old_home, home, True)
         values = detect(repo, home, settings, True)
         write_codex_config(home, settings, args.force, True)

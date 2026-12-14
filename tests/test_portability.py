@@ -792,6 +792,30 @@ class AdoptHomeTest(unittest.TestCase):
             self.assertNotIn("old-fallback-key", result.stdout + result.stderr)
             self.assertEqual((old / ".env").read_text(encoding="utf-8"), "DEEPSEEK_API_KEY=old-fallback-key\nHLJ_WORKER_TIMEOUT=1234\nNOT_IN_TEMPLATE=x\n")
 
+    def test_a_dry_run_previews_the_adoption_and_writes_nothing(self) -> None:
+        # Before the home exists there is no .env to adopt into; the preview works on the template,
+        # as the real run does, and says which keys would travel.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "userhome").mkdir()
+            old, home = root / "old", root / "home"
+            old.mkdir()
+            (old / ".env").write_text("DEEPSEEK_API_KEY=old-fallback-key\nHLJ_WORKER_TIMEOUT=1234\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_") and k not in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}
+            env.update(HOME=str(root / "userhome"), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "setup_home.py"), "--repo", str(ROOT), "--home", str(home), "--adopt-from", str(old), "--dry-run"],
+                capture_output=True, text=True, timeout=180, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("[dry-run] create", result.stdout)
+            self.assertIn("[dry-run] adopt from", result.stdout)
+            self.assertIn("DEEPSEEK_API_KEY, HLJ_WORKER_TIMEOUT", result.stdout)
+            self.assertIn("none to bring over", result.stdout)
+            self.assertNotIn("old-fallback-key", result.stdout + result.stderr)
+            self.assertFalse(home.exists())
+            self.assertEqual((old / ".env").read_text(encoding="utf-8"), "DEEPSEEK_API_KEY=old-fallback-key\nHLJ_WORKER_TIMEOUT=1234\n")
+
 
 class InstallScriptTest(unittest.TestCase):
     """install.sh is the first thing a new machine runs; it must refuse early and say why."""
