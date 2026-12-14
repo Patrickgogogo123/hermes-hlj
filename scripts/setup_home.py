@@ -107,20 +107,36 @@ def adopt_env(example: Path, old_home: Path, home: Path, dry_run: bool) -> list[
 
     Only keys named in .env.example travel, and nothing already set here changes.
     The old home is only read. Key names are reported, never values.
+
+    A value is written into the line that already names its key. The Worker and the
+    launcher read the first definition of a key, so a value appended after the
+    template's empty line would never be seen.
     """
     old_values = load_dotenv(old_home / ".env")
     env_file = home / ".env"
-    current = load_dotenv(env_file)
+    lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines() if env_file.is_file() else []
+    first: dict[str, str] = {}
+    for line in lines:
+        key = env_key(line)
+        if key:
+            first.setdefault(key, line.partition("=")[2].strip())
     wanted = [key for key in map(env_key, example.read_text(encoding="utf-8", errors="replace").splitlines()) if key]
-    adopted = [(key, old_values[key]) for key in wanted if not current.get(key, "") and old_values.get(key, "")]
-    names = [key for key, _ in adopted]
+    adopted = {key: old_values[key] for key in wanted if not first.get(key, "") and old_values.get(key, "")}
+    names = list(adopted)
     if dry_run:
         print(f"[dry-run] adopt from {old_home} into {env_file}: {', '.join(names) or '(nothing to adopt)'}")
         return names
     if adopted:
-        with env_file.open("a", encoding="utf-8") as handle:
-            handle.write(f"\n# ---- adopted from {old_home.name} ----\n")
-            handle.write("".join(f"{key}={value}\n" for key, value in adopted))
+        filled: set[str] = set()
+        for index, line in enumerate(lines):
+            key = env_key(line)
+            if key in adopted and key not in filled:
+                filled.add(key)
+                if not line.partition("=")[2].strip():
+                    lines[index] = f"{key}={adopted[key]}"
+        # A key the file does not name yet goes at the end, where it is the first definition.
+        lines += [f"{key}={value}" for key, value in adopted.items() if key not in filled]
+        env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.chmod(env_file, 0o600)
         print(f"[update] {env_file}: adopted {', '.join(names)} from {old_home}")
     return names

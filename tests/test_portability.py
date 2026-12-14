@@ -688,6 +688,25 @@ class AdoptHomeTest(unittest.TestCase):
             self.assertEqual((old / ".env").read_text(encoding="utf-8"), "A=old-a\nB=old-b\nD=old-d\n")
             self.assertEqual((home / ".env").stat().st_mode & 0o777, 0o600)
 
+    def test_an_adopted_value_fills_the_empty_line_so_the_worker_sees_it(self) -> None:
+        # The Worker and the launcher read a key's first definition; a value appended after
+        # the template's empty line would sit behind it and never be read.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            example = root / ".env.example"
+            example.write_text("A=\nB=\n", encoding="utf-8")
+            old = root / "old"
+            old.mkdir()
+            (old / ".env").write_text("A=old-a\nB=old-b\n", encoding="utf-8")
+            home = root / "home"
+            home.mkdir()
+            (home / ".env").write_text("# template\nexport A=\nB=\n\nB=\n", encoding="utf-8")
+            self.assertEqual(self.module.adopt_env(example, old, home, False), ["A", "B"])
+            self.assertEqual((home / ".env").read_text(encoding="utf-8"), "# template\nA=old-a\nB=old-b\n\nB=\n")
+            worker = load("plugins/hlj-team/bin/worker.py")
+            self.assertEqual(worker._dotenv_values(str(home)), {"A": "old-a", "B": "old-b"})
+            self.assertEqual(load("plugins/hlj-team/launcher.py").load_env(home / ".env"), {"A": "old-a", "B": "old-b"})
+
     def test_a_dry_run_names_what_would_travel_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
