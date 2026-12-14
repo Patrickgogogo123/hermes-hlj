@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -16,6 +17,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Any
+from urllib import error as urlerror
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -167,6 +169,15 @@ class LocalizationTest(unittest.TestCase):
         self.assertIsNone(record["top"])
         self.assertEqual(record["judge"]["error_code"], "TRIAGE_BAD_VERDICT")
 
+    def test_a_model_without_quota_is_named_with_the_reason(self) -> None:
+        self.answers["qwen3.8-flash"] = self.triage.TriageError("MODEL_NO_QUOTA")
+        record = self._run()
+        # The two that answered name one place, so the signal still stands.
+        self.assertEqual(record["status"], "agreed")
+        self.assertEqual(record["answered"], 2)
+        failed = [entry for entry in record["workers"] if entry["status"] == "error"]
+        self.assertEqual([(entry["model"], entry["error_code"]) for entry in failed], [("qwen3.8-flash", "MODEL_NO_QUOTA")])
+
     def test_each_model_can_answer_on_its_own_gateway(self) -> None:
         record = self._run(resolve=lambda spec: (
             "https://" + spec["provider"] + ".example/v1", "key-for-" + spec["provider"],
@@ -217,6 +228,76 @@ class LocalizationTest(unittest.TestCase):
         self.assertEqual(self.triage.parse_candidates("没有 JSON"), [])
         self.assertEqual(self.triage.parse_verdict("前缀 " + judge("B"), ["A", "B"])["decision"], "B")
         self.assertIsNone(self.triage.parse_verdict(judge("Z"), ["A", "B"])["decision"])
+
+
+class ErrorCodeTest(unittest.TestCase):
+    """One code per cause, whatever the provider happens to call it."""
+
+    def setUp(self) -> None:
+        self.triage = load("plugins/hlj-team/triage.py")
+        self.real_urlopen = self.triage.urlrequest.urlopen
+        self.calls = 0
+
+    def tearDown(self) -> None:
+        self.triage.urlrequest.urlopen = self.real_urlopen
+
+    def _refuse(self, status: int, body: str) -> None:
+        def fake_urlopen(request: Any, timeout: Any = None) -> Any:
+            self.calls += 1
+            raise urlerror.HTTPError(
+                "https://x.example/v1/chat/completions", status, "refused", {},
+                io.BytesIO(body.encode("utf-8")),
+            )
+
+        self.triage.urlrequest.urlopen = fake_urlopen
+
+    def test_no_money_means_the_same_on_every_platform(self) -> None:
+        cases = [
+            (402, '{"error":{"message":"insufficient balance (1008)"}}', "MODEL_NO_QUOTA"),
+            (400, '{"error":{"code":"1113","message":"余额不足"}}', "MODEL_NO_QUOTA"),
+            (429, '{"error":{"message":"quota exceeded"}}', "MODEL_NO_QUOTA"),
+            (402, "", "MODEL_NO_QUOTA"),
+            (400, '{"error":{"message":"The product is not activated"}}', "MODEL_NOT_ACTIVATED"),
+            (401, '{"error":{"code":"1002","message":"身份验证失败"}}', "MODEL_AUTH_FAILED"),
+            (401, '{"error":{"message":"invalid api key (2049)"}}', "MODEL_AUTH_FAILED"),
+            (403, "", "MODEL_AUTH_FAILED"),
+            (429, '{"error":{"code":"1302","message":"并发超限"}}', "MODEL_RATE_LIMITED"),
+            (404, '{"error":{"message":"model does not exist"}}', "MODEL_NOT_FOUND"),
+            (503, "", "MODEL_UPSTREAM_ERROR"),
+            (400, '{"error":{"message":"invalid parameter: enable_thinking"}}', "HTTP_400"),
+        ]
+        for status, body, expected in cases:
+            with self.subTest(status=status, body=body):
+                self.assertEqual(self.triage.classify(status, body), expected)
+
+    def test_a_gateway_error_page_is_not_read_for_meaning(self) -> None:
+        page = "<html><body>502 Bad Gateway - see our billing and quota pages</body></html>"
+        self.assertEqual(self.triage.classify(502, page), "MODEL_UPSTREAM_ERROR")
+        self.assertEqual(self.triage.classify(400, page), "HTTP_400")
+        # A bare number in an echoed message is not a rate-limit code.
+        self.assertEqual(self.triage.classify(400, '{"error":{"message":"订单 1302 处理失败"}}'), "HTTP_400")
+
+    def test_a_refusal_keeps_only_the_code_and_is_not_retried(self) -> None:
+        self._refuse(402, '{"error":{"message":"insufficient balance for sk-testkey0123456789abcdef"}}')
+        with self.assertRaises(self.triage.TriageError) as caught:
+            self.triage.chat(
+                "https://x.example/v1", "sk-testkey0123456789abcdef", "m",
+                [{"role": "user", "content": "hi"}], {"enable_thinking": True}, 30,
+            )
+        self.assertEqual(caught.exception.code, "MODEL_NO_QUOTA")
+        self.assertNotIn("balance", str(caught.exception))
+        self.assertNotIn("sk-testkey", str(caught.exception))
+        # No money is not a parameter problem: retrying cannot help.
+        self.assertEqual(self.calls, 1)
+
+    def test_an_unexplained_400_is_still_retried_without_the_thinking_parameters(self) -> None:
+        self._refuse(400, '{"error":{"message":"invalid parameter: enable_thinking"}}')
+        with self.assertRaises(self.triage.TriageError):
+            self.triage.chat(
+                "https://x.example/v1", "sk-testkey0123456789abcdef", "m",
+                [{"role": "user", "content": "hi"}], {"enable_thinking": True}, 30,
+            )
+        self.assertEqual(self.calls, 2)
 
 
 class WorkerSignalTest(unittest.TestCase):
@@ -546,6 +627,233 @@ class WorkerSignalTest(unittest.TestCase):
         self.assertEqual(verdict["triage"]["status"], "agreed")
         attempts = json.loads((self.work / "verification-attempts.json").read_text(encoding="utf-8"))["attempts"]
         self.assertEqual(attempts[0]["triage"], "agreed")
+
+
+    # --- whatever went wrong is always said -------------------------------
+
+    def _signals(self) -> list[dict[str, Any]]:
+        path = self.work / "signal-errors.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+    def test_nothing_is_reported_when_every_signal_worked(self) -> None:
+        self.assertEqual(self.worker._signal_report(self.work), "")
+        self.assertEqual(self._signals(), [])
+
+    def test_a_model_without_quota_is_named_with_the_reason(self) -> None:
+        self._keys("dashscope", "zhipu")
+
+        def fake_run(*_: Any, **__: Any) -> dict[str, Any]:
+            return {
+                "status": "majority", "answered": 2, "clusters": [], "top": None,
+                "judge": {"status": "not_run"},
+                "workers": [
+                    {"model": "deepseek-v4.1-flash-1017", "status": "ok", "candidates": [{"file": "a.java"}]},
+                    {"model": "qwen3.8-flash", "status": "ok", "candidates": [{"file": "a.java"}]},
+                    {"model": "glm-5.3-flash", "status": "error", "error_code": "MODEL_NO_QUOTA", "candidates": []},
+                ],
+            }
+
+        self.worker.triage.run = fake_run
+        record = self.worker._triage(self.task, self.work, self.args, self.root, self._corpus())
+        self.assertEqual(record["status"], "majority")
+        self.assertEqual(
+            [(entry["stage"], entry["model"], entry["code"], entry["message"]) for entry in self._signals()],
+            [("定位", "glm-5.3-flash", "MODEL_NO_QUOTA", "额度不足")],
+        )
+        report = self.worker._signal_report(self.work)
+        self.assertIn("## 附加信号异常", report)
+        self.assertIn("glm-5.3-flash", report)
+        self.assertIn("额度不足", report)
+
+    def test_a_model_that_names_nowhere_and_an_unusable_signal_are_both_reported(self) -> None:
+        self._keys("dashscope", "zhipu")
+
+        def fake_run(*_: Any, **__: Any) -> dict[str, Any]:
+            return {
+                "status": "insufficient", "answered": 1, "clusters": [], "top": None,
+                "judge": {"status": "not_run"},
+                "workers": [
+                    {"model": "deepseek-v4.1-flash-1017", "status": "ok", "candidates": [{"file": "a.java"}]},
+                    {"model": "qwen3.8-flash", "status": "ok", "candidates": []},
+                    {"model": "glm-5.3-flash", "status": "error", "error_code": "MODEL_AUTH_FAILED", "candidates": []},
+                ],
+            }
+
+        self.worker.triage.run = fake_run
+        self.worker._triage(self.task, self.work, self.args, self.root, self._corpus())
+        self.assertEqual(
+            [(entry["model"], entry["code"]) for entry in self._signals()],
+            [
+                ("qwen3.8-flash", "TRIAGE_NO_CANDIDATE"),
+                ("glm-5.3-flash", "MODEL_AUTH_FAILED"),
+                ("三模型定位", "TRIAGE_INSUFFICIENT"),
+            ],
+        )
+
+    def test_a_judge_that_cannot_answer_is_reported(self) -> None:
+        self._keys("dashscope", "zhipu")
+
+        def fake_run(*_: Any, **__: Any) -> dict[str, Any]:
+            return {
+                "status": "conflict", "answered": 3, "clusters": [], "top": None,
+                "workers": [],
+                "judge": {"status": "error", "model": "glm-5.4", "error_code": "MODEL_RATE_LIMITED"},
+            }
+
+        self.worker.triage.run = fake_run
+        self.worker._triage(self.task, self.work, self.args, self.root, self._corpus())
+        self.assertEqual(
+            [(entry["stage"], entry["model"], entry["code"]) for entry in self._signals()],
+            [("裁定", "glm-5.4", "MODEL_RATE_LIMITED"), ("定位", "三模型定位", "TRIAGE_CONFLICT")],
+        )
+
+    def test_a_window_read_that_degraded_says_which_model_it_left(self) -> None:
+        self.args.screen_mode = "on"
+        self._keys("minimax", "zhipu")
+
+        def read_text(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
+            if model == "MiniMax-M4":
+                raise self.worker.screen.ScreenError("MODEL_NO_QUOTA")
+            return "客户说订单 C33012184nODXv2 付不了款"
+
+        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
+        self.worker.screen.read_text = read_text
+        path = self.worker._capture_wecom_text(self.task, self.work, self.args)
+        self.assertIsNotNone(path)
+        self.assertEqual(
+            [(entry["stage"], entry["model"], entry["code"], entry["note"]) for entry in self._signals()],
+            [("截屏", "MiniMax-M4", "MODEL_NO_QUOTA", "已降级到下一个模型")],
+        )
+        self.assertIn("已降级到下一个模型", self.worker._signal_report(self.work))
+
+    def test_a_window_nobody_could_read_says_so(self) -> None:
+        self.args.screen_mode = "on"
+        self._keys("minimax", "zhipu")
+
+        def boom(image: bytes, base_url: str, key: str, model: str, timeout: int) -> str:
+            raise self.worker.screen.ScreenError("MODEL_RATE_LIMITED")
+
+        self.worker.screen.capture = lambda app: b"\x89PNG fake picture"
+        self.worker.screen.read_text = boom
+        self.assertIsNone(self.worker._capture_wecom_text(self.task, self.work, self.args))
+        self.assertEqual(
+            [(entry["model"], entry["note"]) for entry in self._signals()],
+            [("MiniMax-M4", "已降级到下一个模型"), ("glm-5.3-flash", "没有可用的模型，本次不读窗口")],
+        )
+
+    def test_a_publish_model_without_quota_is_named_and_the_original_is_kept(self) -> None:
+        self.args.publish_mode = "on"
+        self._keys("zhipu")
+
+        def boom(*_: Any, **__: Any) -> str:
+            raise self.worker.triage.TriageError("MODEL_NO_QUOTA")
+
+        self.worker.triage.chat = boom
+        pushed = self.worker._publish_summary(self.task, self.work, self.args, SUMMARY, REPORT, self._corpus())
+        self.assertEqual(pushed, SUMMARY)
+        self.assertEqual(
+            [(entry["stage"], entry["model"], entry["code"]) for entry in self._signals()],
+            [("推送文案", "glm-5.4", "MODEL_NO_QUOTA")],
+        )
+
+    def test_a_rejected_rewrite_is_reported_and_the_original_is_pushed(self) -> None:
+        self.args.publish_mode = "on"
+        self._keys("zhipu")
+        self.worker.triage.chat = lambda *a, **k: "已经按 bugfix 处理，trace 里看到回调丢失。"
+        pushed = self.worker._publish_summary(self.task, self.work, self.args, SUMMARY, REPORT, self._corpus())
+        self.assertEqual(pushed, SUMMARY)
+        self.assertEqual([entry["code"] for entry in self._signals()], ["PUBLISH_REJECTED"])
+        self.assertIn("已推原文案", self.worker._signal_report(self.work))
+
+    def test_the_record_and_the_report_never_carry_a_credential(self) -> None:
+        secret = "sk-testkey0123456789abcdef"
+        self.worker._signal_error(self.work, self.args, "triage", f"m {secret}", "MODEL_NO_QUOTA", note=f"key {secret}")
+        blob = json.dumps(self._signals(), ensure_ascii=False) + self.worker._signal_report(self.work)
+        self.assertNotIn(secret, blob)
+        self.assertIn("<api-key>", blob)
+
+    def test_a_corrupted_record_neither_crashes_nor_hides_a_new_failure(self) -> None:
+        (self.work / "signal-errors.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.worker._signal_report(self.work), "")
+        self.worker._signal_error(self.work, self.args, "screen", "m", "SCREEN_EMPTY_READ")
+        self.assertEqual([entry["code"] for entry in self._signals()], ["SCREEN_EMPTY_READ"])
+
+    def test_a_route_that_ran_out_of_quota_and_degraded_is_reported(self) -> None:
+        real_run = self.worker._run_codex
+        tried: list[str] = []
+
+        def fake_run(*_: Any, route: dict[str, Any] | None = None, **__: Any) -> tuple[str, str]:
+            name = str((route or {}).get("name") or "primary")
+            tried.append(name)
+            if name == "primary":
+                raise self.worker.WorkerError("PROVIDER_PAYMENT_REQUIRED", "余额不足")
+            return ("output", "session-1")
+
+        self.worker._run_codex = fake_run
+        try:
+            output, session_id, used = self.worker._run_codex_with_retries(
+                self.task, self.work, self.args, self.root, self.root, self.root,
+                routes=[{"name": "primary", "model": "glm-5.3"}, {"name": "backup", "model": "deepseek-chat"}],
+            )
+        finally:
+            self.worker._run_codex = real_run
+        self.assertEqual((output, session_id, used["name"]), ("output", "session-1", "backup"))
+        self.assertEqual(tried, ["primary", "backup"])
+        self.assertEqual(
+            [(entry["stage"], entry["model"], entry["code"], entry["note"]) for entry in self._signals()],
+            [("主线路", "glm-5.3", "PROVIDER_PAYMENT_REQUIRED", "已自动切换到备用线路 backup")],
+        )
+        self.assertTrue((self.work / "provider-fallback.json").is_file())
+        self.assertIn("额度不足或未付费", self.worker._signal_report(self.work))
+
+    def test_a_route_that_retries_says_every_attempt_it_lost(self) -> None:
+        real_run, real_sleep = self.worker._run_codex, self.worker.time.sleep
+        attempts: list[int] = []
+
+        def fake_run(*_: Any, **__: Any) -> tuple[str, str]:
+            attempts.append(len(attempts) + 1)
+            if len(attempts) < 3:
+                raise self.worker.WorkerError("CODEX_TIMEOUT", "上游超时")
+            return ("output", "session-1")
+
+        self.worker._run_codex = fake_run
+        self.worker.time.sleep = lambda *_: None
+        try:
+            self.worker._run_codex_with_retries(
+                self.task, self.work, self.args, self.root, self.root, self.root,
+                routes=[{"name": "primary", "model": "glm-5.3"}],
+            )
+        finally:
+            self.worker._run_codex = real_run
+            self.worker.time.sleep = real_sleep
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(
+            [(entry["code"], entry["note"]) for entry in self._signals()],
+            [
+                ("CODEX_TIMEOUT", "第 1 次失败，正在自动重试"),
+                ("CODEX_TIMEOUT", "第 2 次失败，正在自动重试"),
+            ],
+        )
+
+    def test_a_route_that_never_comes_back_is_still_recorded(self) -> None:
+        real_run = self.worker._run_codex
+
+        def fake_run(*_: Any, **__: Any) -> tuple[str, str]:
+            raise self.worker.WorkerError("PROVIDER_PAYMENT_REQUIRED", "余额不足")
+
+        self.worker._run_codex = fake_run
+        try:
+            with self.assertRaises(self.worker.WorkerError):
+                self.worker._run_codex_with_retries(
+                    self.task, self.work, self.args, self.root, self.root, self.root,
+                    routes=[{"name": "primary", "model": "glm-5.3"}],
+                )
+        finally:
+            self.worker._run_codex = real_run
+        self.assertEqual(
+            [(entry["code"], entry["note"]) for entry in self._signals()],
+            [("PROVIDER_PAYMENT_REQUIRED", "没有可用的线路，本次任务因此失败")],
+        )
 
 
 if __name__ == "__main__":

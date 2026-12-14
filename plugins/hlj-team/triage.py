@@ -65,6 +65,55 @@ def _endpoint(base_url: str) -> str:
     return base + "/chat/completions"
 
 
+# What a provider actually means when it refuses a call. Only the resulting code
+# is ever kept: the provider's own words never reach a record.
+_ACTIVATION_MARKERS = ("not activated", "未开通")
+_QUOTA_MARKERS = (
+    "insufficient balance", "insufficient_balance", "insufficient quota", "quota",
+    "余额不足", "账户余额", "额度不足", "额度已用完", "欠费", "unpaid", "billing",
+)
+_AUTH_MARKERS = ("invalid api key", "身份验证失败", "authorized_error", "access denied", "unauthorized", "invalid token")
+# A bare number would match any order number echoed back in an error body.
+_RATE_MARKERS = ("rate limit", "too many requests", '"1302"', ":1302", ": 1302")
+_MISSING_MARKERS = ("does not exist", "model_not_found", "not found")
+_BODY_CHARS = 2000
+
+
+def _body_text(body: str) -> str:
+    """The part of an error body that may be read for meaning.
+
+    A gateway's own HTML error page is not a diagnosis: its footer may carry the
+    word "billing", and a proxy page says nothing about the model at all.
+    """
+    text = str(body or "")[:_BODY_CHARS].lower()
+    if "<html" in text or text.lstrip().startswith("<!doctype"):
+        return ""
+    return text
+
+
+def classify(status: int, body: str) -> str:
+    """Why a call was refused, as one code that means the same across providers.
+
+    "This model has no money left" is the case that matters most: it looks like a
+    402 on one platform, a 429 on another and a 400 on a third. Only the code
+    comes back; the provider's own words never leave this function.
+    """
+    text = _body_text(body)
+    if any(marker in text for marker in _ACTIVATION_MARKERS):
+        return "MODEL_NOT_ACTIVATED"
+    if status == 402 or any(marker in text for marker in _QUOTA_MARKERS):
+        return "MODEL_NO_QUOTA"
+    if status in (401, 403) or any(marker in text for marker in _AUTH_MARKERS):
+        return "MODEL_AUTH_FAILED"
+    if status == 429 or any(marker in text for marker in _RATE_MARKERS):
+        return "MODEL_RATE_LIMITED"
+    if status == 404 or any(marker in text for marker in _MISSING_MARKERS):
+        return "MODEL_NOT_FOUND"
+    if status >= 500:
+        return "MODEL_UPSTREAM_ERROR"
+    return f"HTTP_{status}"
+
+
 def _post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
     request = urlrequest.Request(
         url,
@@ -80,7 +129,11 @@ def _post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> dict
         with urlrequest.urlopen(request, timeout=max(10, int(timeout))) as response:
             body = response.read().decode("utf-8", "replace")
     except urlerror.HTTPError as exc:
-        raise TriageError(f"HTTP_{exc.code}") from None
+        try:
+            detail = exc.read(_BODY_CHARS).decode("utf-8", "replace")
+        except Exception:
+            detail = ""
+        raise TriageError(classify(exc.code, detail)) from None
     except urlerror.URLError as exc:
         reason = _mask(str(getattr(exc, "reason", "") or ""))[:80]
         raise TriageError("TRIAGE_NETWORK", reason) from None

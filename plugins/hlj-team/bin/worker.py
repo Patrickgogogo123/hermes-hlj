@@ -883,6 +883,66 @@ _DEFAULT_PROVIDERS: dict[str, dict[str, str]] = {
 _DEFAULT_SCREEN_MODEL = "MiniMax-M4@minimax"
 _DEFAULT_SCREEN_FALLBACKS = "glm-5.3-flash@zhipu"
 
+# What an extra signal failed with, in words. A signal that stops working must
+# be visible: which model, and why, including when it quietly degraded.
+_SIGNAL_MESSAGES = {
+    "MODEL_NO_QUOTA": "额度不足",
+    "MODEL_NOT_ACTIVATED": "产品未开通",
+    "MODEL_AUTH_FAILED": "密钥无效",
+    "MODEL_RATE_LIMITED": "被限流",
+    "MODEL_NOT_FOUND": "型号不存在",
+    "MODEL_UPSTREAM_ERROR": "上游服务异常",
+    "TRIAGE_NO_CREDENTIAL": "没有配置密钥",
+    "TRIAGE_NOT_CONFIGURED": "没有配置端点",
+    "TRIAGE_BAD_BASE_URL": "端点地址不合法",
+    "TRIAGE_INSECURE_BASE_URL": "端点不是 https",
+    "TRIAGE_TIMEOUT": "调用超时",
+    "TRIAGE_NETWORK": "网络不通",
+    "TRIAGE_BAD_RESPONSE": "返回格式不对",
+    "TRIAGE_EMPTY_RESPONSE": "没有返回内容",
+    "TRIAGE_NO_CANDIDATE": "没有给出候选位置",
+    "TRIAGE_BAD_VERDICT": "裁定输出不是约定格式",
+    "TRIAGE_ERROR": "调用失败",
+    "TRIAGE_INSUFFICIENT": "证据不足，未采信",
+    "TRIAGE_CONFLICT": "没能裁定",
+    "TRIAGE_FAILED": "没有取得结果",
+    "SCREEN_NOT_CONFIGURED": "没有配置端点或密钥",
+    "SCREEN_WINDOW_NOT_FOUND": "找不到窗口或没有辅助功能权限",
+    "SCREEN_BOUNDS_TIMEOUT": "查询窗口位置超时",
+    "SCREEN_CAPTURE_FAILED": "截屏失败或没有屏幕录制权限",
+    "SCREEN_CAPTURE_TIMEOUT": "截屏超时",
+    "SCREEN_EMPTY_IMAGE": "截图为空",
+    "SCREEN_EMPTY_READ": "没有读出文字",
+    "SCREEN_BAD_APP_NAME": "应用名不合法",
+    "SCREEN_NO_OSASCRIPT": "这台机器没有 osascript",
+    "SCREEN_NO_SCREENCAPTURE": "这台机器没有 screencapture",
+    "SCREEN_ERROR": "截屏或读图失败",
+    "PUBLISH_ERROR": "调用失败",
+    "PUBLISH_REJECTED": "改写稿没过校验，已推原文案",
+    # The Worker's own engine route: this is the one that can cost the task.
+    "PROVIDER_PAYMENT_REQUIRED": "额度不足或未付费",
+    "PROVIDER_UPSTREAM_UNAVAILABLE": "上游服务不可用",
+    "PROVIDER_EMPTY_STREAM": "上游没有返回内容",
+    "MODEL_UNAVAILABLE": "模型不可用",
+    "CODEX_AUTH_FAILED": "密钥无效",
+    "ZCODE_AUTH_FAILED": "密钥无效",
+    "CODEX_AUTH_ENV_MISSING": "缺少密钥",
+    "ZCODE_AUTH_ENV_MISSING": "缺少密钥",
+    "CODEX_TIMEOUT": "调用超时",
+    "ZCODE_TIMEOUT": "调用超时",
+    "ZCODE_MODEL_NOT_SELECTED": "没有选择模型",
+    "FALLBACK_NOT_CONFIGURED": "没有配置备用线路",
+    "FALLBACK_AUTH_ENV_MISSING": "备用线路缺少密钥",
+}
+# signal stage -> (what it is called, which progress stage reports it)
+_SIGNAL_STAGES = {
+    "triage": ("定位", "validating"),
+    "judge": ("裁定", "validating"),
+    "screen": ("截屏", "preparing"),
+    "publish": ("推送文案", "reporting"),
+    "route": ("主线路", "provider_fallback"),
+}
+
 
 def _atomic_text(path: Path, text: str) -> None:
     """Write a text file the way _atomic_json writes JSON: private and atomic."""
@@ -957,6 +1017,95 @@ def _endpoint_for(args: argparse.Namespace, spec: dict[str, Any]) -> tuple[str, 
         )
     except Exception:
         return "", ""
+
+
+def _signal_error(
+    workdir: Path, args: argparse.Namespace, stage: str, model: str, code: str, note: str = "",
+    progress_stage: str | None = "",
+) -> None:
+    """Record one extra-signal failure and say it out loud.
+
+    An extra signal never costs a task its result, but it must never fail
+    silently either: whoever runs this has to see which model stopped answering
+    and why, including when the signal quietly degraded to another model.
+    """
+    label, default_stage = _SIGNAL_STAGES.get(stage, (stage, "validating"))
+    code = str(code or "")[:80]
+    entry: dict[str, str] = {
+        "stage": label,
+        "model": mask_text(str(model or ""))[:120],
+        "code": code,
+        "message": _SIGNAL_MESSAGES.get(code, code),
+    }
+    if note:
+        entry["note"] = mask_text(str(note))[:200]
+    path = workdir / "signal-errors.json"
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        if not isinstance(entries, list):
+            entries = []
+    except (OSError, json.JSONDecodeError):
+        entries = []
+    entries.append(entry)
+    try:
+        _atomic_json(path, entries)
+    except OSError:
+        pass
+    if progress_stage is None:
+        # Already reported by whoever is about to fail the task; only the record is wanted.
+        return
+    who = f"{label}：{entry['model']} " if entry["model"] else f"{label}："
+    _progress(args, progress_stage or default_stage, f"{who}{entry['message']}" + (f"（{entry['note']}）" if note else ""))
+
+
+def _signal_report(workdir: Path) -> str:
+    """The extra-signal failures of this task, as a short section for the engineering report.
+
+    Nothing is added when every signal worked. The section never touches the
+    conclusion: it only says which model stopped answering and what was done
+    about it.
+    """
+    path = workdir / "signal-errors.json"
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(entries, list) or not entries:
+        return ""
+    lines = ["", "", "## 附加信号异常", "下面这些附加信号本次没有正常工作，已按规则降级或跳过，不影响上面的结论："]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model = str(entry.get("model") or "")
+        head = f"- {entry.get('stage') or '信号'}" + (f"：{model}" if model else "")
+        line = f"{head}（{entry.get('message') or entry.get('code')}）"
+        note = str(entry.get("note") or "")
+        if note:
+            line += f"，{note}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _report_triage(workdir: Path, args: argparse.Namespace, record: dict[str, Any]) -> None:
+    """Say out loud which model did not answer, and when the signal came back unusable."""
+    for entry in record.get("workers") or []:
+        if not isinstance(entry, dict):
+            continue
+        model = str(entry.get("model") or "?")
+        if entry.get("status") == "error":
+            _signal_error(workdir, args, "triage", model, str(entry.get("error_code") or "TRIAGE_FAILED"))
+        elif not entry.get("candidates"):
+            # It answered, but named nowhere: it counts for nothing in the vote.
+            _signal_error(workdir, args, "triage", model, "TRIAGE_NO_CANDIDATE")
+    judge = record.get("judge")
+    if isinstance(judge, dict) and judge.get("status") == "error":
+        _signal_error(workdir, args, "judge", str(judge.get("model") or "?"), str(judge.get("error_code") or "TRIAGE_FAILED"))
+    status = str(record.get("status") or "")
+    if status in {"insufficient", "conflict", "failed"}:
+        code = str(record.get("error_code") or "") or {
+            "insufficient": "TRIAGE_INSUFFICIENT", "conflict": "TRIAGE_CONFLICT", "failed": "TRIAGE_FAILED",
+        }[status]
+        _signal_error(workdir, args, "triage", "三模型定位", code)
 
 
 def _model_settings(value: str) -> dict[str, Any]:
@@ -1049,6 +1198,7 @@ def _triage(
             return None
         record = _empty_triage("TRIAGE_NOT_CONFIGURED")
         _atomic_json(path, record)
+        _signal_error(workdir, args, "triage", "三模型定位", "TRIAGE_NOT_CONFIGURED")
         return record
     _progress(args, "validating", "三个模型正在独立定位问题代码")
     try:
@@ -1067,6 +1217,7 @@ def _triage(
         record = _empty_triage(str(getattr(exc, "code", "") or "TRIAGE_ERROR"))
     record = mask_json(record)
     _atomic_json(path, record)
+    _report_triage(workdir, args, record)
     return record
 
 
@@ -1121,7 +1272,9 @@ def _capture_wecom_text(task: dict[str, Any], workdir: Path, args: argparse.Name
 
     The picture is taken once, lives in a private temporary directory for the
     length of one call, and never reaches the task directory, a log line or a
-    record. The models are tried in order and the first one that reads it wins.
+    record. The models are tried in order and the first one that reads it wins;
+    every model that could not read it is reported, including the one that made
+    the signal degrade to the next model.
     """
     mode = str(getattr(args, "screen_mode", "off") or "off")
     if mode == "off":
@@ -1133,29 +1286,33 @@ def _capture_wecom_text(task: dict[str, Any], workdir: Path, args: argparse.Name
     if not specs:
         if mode == "on":
             _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": "SCREEN_NOT_CONFIGURED", "failed_models": []})
+            _signal_error(workdir, args, "screen", "窗口读取", "SCREEN_NOT_CONFIGURED")
         return None
     app = str(getattr(args, "screen_app", "") or "").strip() or screen.DEFAULT_APP
     _progress(args, "preparing", "正在读取企业微信窗口里的消息")
     try:
         image = screen.capture(app)
     except Exception as exc:
-        _atomic_json(
-            workdir / "screen-result.json",
-            {"status": "failed", "error_code": str(getattr(exc, "code", "") or "SCREEN_ERROR"), "failed_models": []},
-        )
+        code = str(getattr(exc, "code", "") or "SCREEN_ERROR")
+        _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": code, "failed_models": []})
+        _signal_error(workdir, args, "screen", "窗口截取", code)
         return None
     failed: list[dict[str, str]] = []
-    for spec in specs:
+    for index, spec in enumerate(specs):
         base_url, key = _endpoint_for(args, spec)
         model = str(spec["model"])
+        note = "已降级到下一个模型" if index < len(specs) - 1 else "没有可用的模型，本次不读窗口"
         try:
             text = screen.read_text(image, base_url, key, model, _model_timeout(args))
         except Exception as exc:
-            failed.append({"model": model, "error_code": str(getattr(exc, "code", "") or "SCREEN_ERROR")})
+            code = str(getattr(exc, "code", "") or "SCREEN_ERROR")
+            failed.append({"model": model, "error_code": code})
+            _signal_error(workdir, args, "screen", model, code, note=note)
             continue
         body = mask_text(text).strip()
         if not body:
             failed.append({"model": model, "error_code": "SCREEN_EMPTY_READ"})
+            _signal_error(workdir, args, "screen", model, "SCREEN_EMPTY_READ", note=note)
             continue
         _atomic_text(path, f"# 企业微信窗口文字\n\n应用：{app}\n读取模型：{model}\n\n{body}\n")
         _atomic_json(
@@ -1193,6 +1350,8 @@ def _publish_summary(
     model = str(spec.get("model") or "")
     base_url, key = _endpoint_for(args, spec) if model else ("", "")
     if not model or not base_url or not key:
+        if mode == "on":
+            _signal_error(workdir, args, "publish", model or "推送文案", "TRIAGE_NOT_CONFIGURED")
         return summary
     task_type = task.get("request", {}).get("task_type", "debug")
     prompt = (
@@ -1209,10 +1368,9 @@ def _publish_summary(
             spec.get("params") or None, _model_timeout(args),
         )
     except Exception as exc:
-        _atomic_json(
-            workdir / "publish-result.json",
-            {"status": "failed", "model": model, "error_code": str(getattr(exc, "code", "") or "PUBLISH_ERROR")},
-        )
+        code = str(getattr(exc, "code", "") or "PUBLISH_ERROR")
+        _atomic_json(workdir / "publish-result.json", {"status": "failed", "model": model, "error_code": code})
+        _signal_error(workdir, args, "publish", model, code)
         return summary
     candidate = mask_text(answer).strip()
     problems: list[str] = []
@@ -1226,6 +1384,7 @@ def _publish_summary(
         problems.append("PUBLISH_TOO_LONG")
     if problems:
         _atomic_json(workdir / "publish-result.json", {"status": "rejected", "model": model, "problems": problems[:5]})
+        _signal_error(workdir, args, "publish", model, "PUBLISH_REJECTED", note=str(problems[0])[:80])
         return summary
     _atomic_json(
         workdir / "publish-result.json",
@@ -2338,6 +2497,7 @@ def _run_codex_with_retries(
                     "failure_code": exc.code,
                     "message": str(exc)[:500],
                 })
+                route_model = str(route.get("model") or getattr(args, "model", "") or route_name)
                 if route_index + 1 < len(routes) and exc.code in FALLBACK_TRIGGER_CODES:
                     next_route = routes[route_index + 1]
                     next_name = str(next_route.get("name") or "backup")
@@ -2356,14 +2516,28 @@ def _run_codex_with_retries(
                         "provider_fallback",
                         f"{route_name} 线路失败（{exc.code}），自动切换备用线路 {next_name}",
                     )
+                    # A route that quietly degraded is the one thing nobody notices.
+                    _signal_error(
+                        workdir, args, "route", route_model, exc.code,
+                        note=f"已自动切换到备用线路 {next_name}", progress_stage="provider_fallback",
+                    )
                     break
                 if exc.code in CODEX_NON_RETRYABLE_FAILURES or attempt >= CODEX_MAX_ATTEMPTS:
                     _atomic_json(workdir / "codex-retries.json", {"succeeded": False, "route": route_name, "failures": failures})
+                    _signal_error(
+                        workdir, args, "route", route_model, exc.code,
+                        note="没有可用的线路，本次任务因此失败", progress_stage=None,
+                    )
                     raise
                 _progress(
                     args,
                     "zcode_retry" if agent_name == "ZCode" else "codex_retry",
                     f"{agent_name}（{route_name}）第 {attempt} 次失败（{exc.code}），正在自动重启",
+                )
+                _signal_error(
+                    workdir, args, "route", route_model, exc.code,
+                    note=f"第 {attempt} 次失败，正在自动重试",
+                    progress_stage="zcode_retry" if agent_name == "ZCode" else "codex_retry",
                 )
                 time.sleep(2 * attempt)
                 continue
@@ -2644,6 +2818,9 @@ def main() -> int:
             result = notice + "\n\n" + result
             _progress(args, "review_failed", "复核仍有疑点：结果不作为结论发布，已附复核意见转研发确认")
         summary = _publish_summary(task, workdir, args, summary, result, _evidence_corpus(workdir))
+        # Whatever went wrong with an extra signal is appended to the engineering
+        # report, never to the short text the asker sees.
+        result = result + _signal_report(workdir)
         _progress(args, "reporting", "分析完成，正在发送反馈摘要和研发报告")
         _send_feedback_summary(args, task, summary, workdir)
         _send_deep_report(args, task, result, workdir, notice=notice)
