@@ -110,6 +110,7 @@ class EscalationGateTest(unittest.TestCase):
         self.args = argparse.Namespace(
             supervisor_max_rounds=1, supervisor_strictness="lenient",
             db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op", timeout=600,
+            triage_mode="off",  # the extra signals are covered in test_triage.py
             mcode_bin="/usr/local/bin/mcode", mcode_data_dir="", mcode_permission="smart",
             mcode_timeout=600, mcode_escalation="on", escalation_threshold=0.7,
         )

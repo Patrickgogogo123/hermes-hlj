@@ -922,7 +922,9 @@ class WorkerGateTest(unittest.TestCase):
         self.work = self.root / "work"
         self.work.mkdir()
         self.worker = load("plugins/hlj-team/bin/worker.py")
-        self.args = argparse.Namespace(supervisor_max_rounds=1, db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op", timeout=600)
+        # triage_mode="off": the extra signals have their own tests, and a key in the
+        # environment must never turn this suite into a live call.
+        self.args = argparse.Namespace(supervisor_max_rounds=1, db=str(self.root / "tasks.sqlite3"), task_id="T1", operation_id="op", timeout=600, triage_mode="off")
         (self.work / "request.json").write_text(json.dumps({"task_type": "debug", "question": "订单 C33012184nODXv2 付款失败"}), encoding="utf-8")
         self.reviews: list[str] = []
         self.repairs: list[str] = []

@@ -24,12 +24,14 @@ from urllib import request as urlrequest
 
 # One model per vendor on purpose: three models that learned from the same
 # data miss the same things, and a union of their answers gains nothing.
+# "provider" is an opaque alias: the caller decides which endpoint and
+# credential it stands for, so this module never holds an address or a key.
 DEFAULT_WORKERS: tuple[dict[str, Any], ...] = (
-    {"model": "deepseek-v4.1-flash-1017", "params": {"enable_thinking": True, "reasoning_effort": "low"}},
-    {"model": "qwen3.8-flash", "params": {"enable_thinking": True}},
-    {"model": "ZHIPU/GLM-5.3-Flash", "params": {"enable_thinking": True, "reasoning_effort": "low"}},
+    {"model": "deepseek-v4.1-flash-1017", "provider": "dashscope", "params": {"enable_thinking": True, "reasoning_effort": "low"}},
+    {"model": "qwen3.8-flash", "provider": "dashscope", "params": {"enable_thinking": True}},
+    {"model": "glm-5.3-flash", "provider": "zhipu", "params": {"enable_thinking": True, "reasoning_effort": "low"}},
 )
-DEFAULT_JUDGE = {"model": "glm-5.4", "params": {"enable_thinking": True, "reasoning_effort": "high"}}
+DEFAULT_JUDGE = {"model": "glm-5.4", "provider": "zhipu", "params": {"enable_thinking": True, "reasoning_effort": "high"}}
 
 MAX_CANDIDATES = 3
 EVIDENCE_CHARS = 12000
@@ -280,8 +282,12 @@ def run(
     workers: tuple[dict[str, Any], ...] | list[dict[str, Any]] = DEFAULT_WORKERS,
     judge: dict[str, Any] | None = None,
     timeout: int = 120,
+    resolve: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Localize with every worker, cluster, verify, and judge only when needed.
+
+    Models do not have to share one gateway: resolve maps a spec to its own
+    (base url, api key), and without it every model uses the shared pair.
 
     The record is safe to store: it holds model names, locations and reasons,
     never a credential or a raw provider body.
@@ -293,10 +299,14 @@ def run(
     question = _question(task)
     prompt = _worker_prompt(text, question)
 
+    def endpoint(spec: dict[str, Any]) -> tuple[str, str]:
+        return resolve(spec) if resolve is not None else (base_url, api_key)
+
     def ask(spec: dict[str, Any]) -> dict[str, Any]:
         entry: dict[str, Any] = {"model": str(spec.get("model") or ""), "status": "error", "candidates": []}
         try:
-            answer = chat(base_url, api_key, entry["model"], [{"role": "user", "content": prompt}], spec.get("params"), timeout)
+            spec_url, spec_key = endpoint(spec)
+            answer = chat(spec_url, spec_key, entry["model"], [{"role": "user", "content": prompt}], spec.get("params"), timeout)
         except TriageError as exc:
             entry["error_code"] = exc.code
             return entry
@@ -335,8 +345,9 @@ def run(
     labelled = [dict(item, label=chr(ord("A") + index)) for index, item in enumerate(clusters[:6])]
     record["judge"] = {"status": "error", "model": str(judge_spec.get("model") or "")}
     try:
+        judge_url, judge_key = endpoint(judge_spec)
         answer = chat(
-            base_url, api_key, record["judge"]["model"],
+            judge_url, judge_key, record["judge"]["model"],
             [{"role": "user", "content": _judge_prompt(text, question, labelled)}],
             judge_spec.get("params"), timeout,
         )

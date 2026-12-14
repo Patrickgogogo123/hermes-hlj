@@ -8,14 +8,24 @@ Worker 自己的结论照常发布；密钥只存在于内存里，不写进任�
 Worker 的结论通过运行时校验后，三个来自不同厂商的便宜模型各自只读同一份
 脱敏材料，独立指出最可能出错的代码位置：
 
-| 角色 | 默认模型 | 参数 |
-| --- | --- | --- |
-| 定位 A | deepseek-v4.1-flash-1017 | enable_thinking + reasoning_effort=low |
-| 定位 B | qwen3.8-flash | enable_thinking |
-| 定位 C | ZHIPU/GLM-5.3-Flash | enable_thinking + reasoning_effort=low |
-| 裁定 | glm-5.4 | enable_thinking + reasoning_effort=high |
+| 角色 | 默认模型 | 平台（provider） | 参数 |
+| --- | --- | --- | --- |
+| 定位 A | deepseek-v4.1-flash-1017 | dashscope | enable_thinking + reasoning_effort=low |
+| 定位 B | qwen3.8-flash | dashscope | enable_thinking |
+| 定位 C | glm-5.3-flash | zhipu | enable_thinking + reasoning_effort=low |
+| 裁定 | glm-5.4 | zhipu | enable_thinking + reasoning_effort=high |
 
 选三家不同厂商是有意的：同源模型会漏掉同样的东西，合并它们的答案没有增量。
+
+**模型与平台**
+
+三个模型不一定在同一个平台上，所以每个模型都带一个 `provider` 别名，
+由 `triage_providers` 决定它走哪个端点、用哪个环境变量里的密钥。
+内置了 `dashscope`、`zhipu`、`minimax` 三个别名，可以改，也可以加新的。
+
+写了 provider 的模型**只**走那个平台：别名不存在、或者那个变量里没有密钥，
+它就只是不回答，不会被悄悄送到别的网关上。没写 provider 的模型才用
+`triage_base_url` / `triage_auth_env` 这一组。
 
 **采信规则**
 
@@ -34,9 +44,14 @@ Worker 的结论通过运行时校验后，三个来自不同厂商的便宜模�
 
 ## 2. 企业微信窗口读取（screen）
 
-每次任务截一次企业微信窗口，由视觉模型（默认 `MiniMax/MiniMax-M4`）读出窗口里
-可见的消息文字。截图写进一个 0700 的临时目录、读进内存后立即随目录删除，
-**不落盘**；只有读到的文字写进 `wecom-window-text.md` 作为证据，并且同样过脱敏。
+每次任务截一次企业微信窗口，由视觉模型读出窗口里可见的消息文字。截图只截一次，
+写进一个 0700 的临时目录、读进内存后立即随目录删除，**不落盘**；只有读到的文字
+写进 `wecom-window-text.md` 作为证据，并且同样过脱敏。
+
+模型按顺序尝试：默认先 `MiniMax-M4@minimax`，读不出来（没密钥、余额不足、
+接口报错、读出空内容）就依次试 `screen_fallback_models`，默认是
+`glm-5.3-flash@zhipu`。第一个读成功的模型胜出，`screen-result.json` 里会记下
+是哪个模型读的、以及前面哪些模型失败过。全部失败也只是少一条证据，不影响任务。
 
 需要 macOS 的辅助功能（定位窗口）与屏幕录制权限。
 
@@ -52,19 +67,21 @@ Worker 的结论通过运行时校验后，三个来自不同厂商的便宜模�
 
 | 配置键 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| triage_mode | HLJ_TRIAGE_MODE | auto | off / auto / on；auto 表示配了密钥才跑 |
-| triage_base_url | HLJ_TRIAGE_BASE_URL | https://dashscope.aliyuncs.com/compatible-mode/v1 | 只接受 https，本机地址除外 |
-| triage_auth_env | HLJ_TRIAGE_AUTH_ENV | DASHSCOPE_API_KEY | 密钥所在的变量名，值从 `$HERMES_HOME/.env` 读 |
-| triage_workers | HLJ_TRIAGE_WORKERS | 空 | 留空用内置三家；多项用分号分隔，参数跟在竖线后 |
-| triage_judge_model | HLJ_TRIAGE_JUDGE_MODEL | 空 | 留空用 glm-5.4 |
+| triage_mode | HLJ_TRIAGE_MODE | auto | off / auto / on；auto 表示有模型配好了端点和密钥才跑 |
+| triage_providers | — | 内置三个别名 | 别名 → base_url + auth_env |
+| triage_base_url | HLJ_TRIAGE_BASE_URL | https://dashscope.aliyuncs.com/compatible-mode/v1 | 只给没写 provider 的模型用；只接受 https，本机地址除外 |
+| triage_auth_env | HLJ_TRIAGE_AUTH_ENV | DASHSCOPE_API_KEY | 同上，密钥变量名，值从 `$HERMES_HOME/.env` 读 |
+| triage_workers | HLJ_TRIAGE_WORKERS | 空 | 留空用内置三家；多项用分号分隔，`模型@provider` 写在竖线前 |
+| triage_judge_model | HLJ_TRIAGE_JUDGE_MODEL | 空 | 留空用 `glm-5.4@zhipu` |
 | triage_timeout | HLJ_TRIAGE_TIMEOUT | 120 | 单次调用超时（秒），10–600 |
 | screen_mode | HLJ_SCREEN_MODE | off | off / auto / on |
 | screen_app | HLJ_SCREEN_APP | 空 | 留空为「企业微信」 |
-| screen_model | HLJ_SCREEN_MODEL | 空 | 留空为 MiniMax/MiniMax-M4 |
+| screen_model | HLJ_SCREEN_MODEL | 空 | 留空用 `MiniMax-M4@minimax` |
+| screen_fallback_models | HLJ_SCREEN_FALLBACK_MODELS | 空 | 留空用 `glm-5.3-flash@zhipu`；写 `none` 关闭降级 |
 | publish_mode | HLJ_PUBLISH_MODE | off | off / auto / on |
-| publish_model | HLJ_PUBLISH_MODEL | 空 | 留空为 glm-5.4 |
+| publish_model | HLJ_PUBLISH_MODEL | 空 | 留空用裁定模型 `glm-5.4@zhipu` |
 
-`auto` 一律是「有接口地址和密钥才跑」，`on` 是「一定要跑，但失败不影响任务」。
+`auto` 一律是「有端点和密钥才跑」，`on` 是「一定要跑，但失败不影响任务」。
 新增能力默认不会改变现有行为：triage 默认 auto（没密钥等于没开），screen 与
 publish 默认 off。
 
@@ -73,6 +90,6 @@ publish 默认 off。
 | 文件 | 内容 |
 | --- | --- |
 | triage-result.json | 各模型状态、候选聚类、校验结果、裁定结论 |
-| screen-result.json | 窗口读取状态与错误码（不含截图） |
+| screen-result.json | 窗口读取状态、读成功的模型、失败过的模型与错误码（不含截图） |
 | wecom-window-text.md | 视觉模型读出的窗口文字（已脱敏） |
 | publish-result.json | 改写是否被采用，未采用时的原因 |

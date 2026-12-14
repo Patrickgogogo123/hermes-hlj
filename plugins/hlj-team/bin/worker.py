@@ -339,10 +339,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--triage-workers", default="")
     parser.add_argument("--triage-judge-model", default="")
     parser.add_argument("--triage-timeout", type=int, default=120)
+    # Which endpoint and credential a provider alias stands for, as JSON.
+    parser.add_argument("--triage-providers", default="")
     # WeCom window: a vision model reads the messages, the picture is not kept.
     parser.add_argument("--screen-mode", choices=["off", "auto", "on"], default="off")
     parser.add_argument("--screen-app", default="")
     parser.add_argument("--screen-model", default="")
+    # Tried in order when the first model cannot read the window; "none" switches that off.
+    parser.add_argument("--screen-fallback-models", default="")
     # The pushed feedback text, rewritten by the judge model and re-checked.
     parser.add_argument("--publish-mode", choices=["off", "auto", "on"], default="off")
     parser.add_argument("--publish-model", default="")
@@ -868,6 +872,17 @@ _TRIAGE_STATUS = {
     "failed": "未取得结果",
 }
 
+# Which endpoint and credential a provider alias stands for. The credential is
+# only ever named here: its value is read from the environment when it is needed.
+_DEFAULT_PROVIDERS: dict[str, dict[str, str]] = {
+    "dashscope": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "auth_env": "DASHSCOPE_API_KEY"},
+    "zhipu": {"base_url": "https://open.bigmodel.cn/api/paas/v4", "auth_env": "ZHIPU_API_KEY"},
+    "minimax": {"base_url": "https://api.minimaxi.com/v1", "auth_env": "MINIMAX_API_KEY"},
+}
+# The window is read by the first model that can; the rest are tried in order.
+_DEFAULT_SCREEN_MODEL = "MiniMax-M4@minimax"
+_DEFAULT_SCREEN_FALLBACKS = "glm-5.3-flash@zhipu"
+
 
 def _atomic_text(path: Path, text: str) -> None:
     """Write a text file the way _atomic_json writes JSON: private and atomic."""
@@ -895,12 +910,59 @@ def _model_credential(args: argparse.Namespace, name: Any) -> str:
     variable = str(name or "").strip()
     if not _AUTH_ENV_NAME.fullmatch(variable):
         return ""
-    return _dotenv_value(args.hermes_home, variable)
+    return _dotenv_value(getattr(args, "hermes_home", ""), variable)
+
+
+def _providers(args: argparse.Namespace) -> dict[str, dict[str, str]]:
+    """Alias -> endpoint and credential variable; configured entries win."""
+    table = {name: dict(value) for name, value in _DEFAULT_PROVIDERS.items()}
+    raw = str(getattr(args, "triage_providers", "") or "").strip()
+    if not raw:
+        return table
+    try:
+        configured = json.loads(raw)
+    except json.JSONDecodeError:
+        return table
+    if not isinstance(configured, dict):
+        return table
+    for name, value in configured.items():
+        if not isinstance(value, dict):
+            continue
+        entry = table.setdefault(str(name).strip(), {})
+        if str(value.get("base_url") or "").strip():
+            entry["base_url"] = str(value["base_url"]).strip().rstrip("/")
+        if str(value.get("auth_env") or "").strip():
+            entry["auth_env"] = str(value["auth_env"]).strip()
+    return table
+
+
+def _endpoint_for(args: argparse.Namespace, spec: dict[str, Any]) -> tuple[str, str]:
+    """The endpoint and credential one model answers on.
+
+    A model that names a provider is never quietly sent to another gateway: an
+    unknown alias, or a provider without a credential, means it does not answer.
+    Placing a model must never raise either: one that cannot be placed stays silent
+    rather than costing the task its result.
+    """
+    try:
+        alias = str(spec.get("provider") or "").strip()
+        if alias:
+            provider = _providers(args).get(alias)
+            if not provider:
+                return "", ""
+            return str(provider.get("base_url") or "").strip(), _model_credential(args, provider.get("auth_env"))
+        return (
+            str(getattr(args, "triage_base_url", "") or "").strip(),
+            _model_credential(args, getattr(args, "triage_auth_env", "")),
+        )
+    except Exception:
+        return "", ""
 
 
 def _model_settings(value: str) -> dict[str, Any]:
-    """model|enable_thinking=true,reasoning_effort=low into what triage.chat takes."""
-    model, _, raw = str(value or "").strip().partition("|")
+    """model@provider|enable_thinking=true,reasoning_effort=low into what triage.chat takes."""
+    head, _, raw = str(value or "").strip().partition("|")
+    model, _, provider = head.partition("@")
     params: dict[str, Any] = {}
     for item in raw.split(","):
         name, separator, setting = item.partition("=")
@@ -911,7 +973,10 @@ def _model_settings(value: str) -> dict[str, Any]:
             params[name] = setting in {"1", "true", "yes", "on"}
         elif name == "reasoning_effort" and setting in _EFFORTS:
             params[name] = setting
-    return {"model": model.strip(), "params": params}
+    spec: dict[str, Any] = {"model": model.strip(), "params": params}
+    if provider.strip():
+        spec["provider"] = provider.strip()
+    return spec
 
 
 def _worker_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -930,10 +995,13 @@ def _worker_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
                 specs.append(_model_settings(item))
             elif isinstance(item, dict) and str(item.get("model") or "").strip():
                 params = item.get("params") if isinstance(item.get("params"), dict) else {}
-                specs.append({
+                spec = {
                     "model": str(item["model"]).strip(),
                     "params": {key: params[key] for key in ("enable_thinking", "reasoning_effort") if key in params},
-                })
+                }
+                if str(item.get("provider") or "").strip():
+                    spec["provider"] = str(item["provider"]).strip()
+                specs.append(spec)
     else:
         specs = [_model_settings(item) for item in raw.split(";") if item.strip()]
     specs = [spec for spec in specs if spec["model"]]
@@ -974,9 +1042,9 @@ def _triage(
             cached = None
         if isinstance(cached, dict) and cached.get("status"):
             return cached
-    base_url = str(getattr(args, "triage_base_url", "") or "").strip()
-    key = _model_credential(args, getattr(args, "triage_auth_env", ""))
-    if not base_url or not key:
+    specs = _worker_specs(args)
+    judge = _judge_spec(args)
+    if not any(all(_endpoint_for(args, spec)) for spec in specs):
         if mode == "auto":
             return None
         record = _empty_triage("TRIAGE_NOT_CONFIGURED")
@@ -985,12 +1053,15 @@ def _triage(
     _progress(args, "validating", "三个模型正在独立定位问题代码")
     try:
         record = triage.run(
-            task, corpus, base_url, key,
+            task, corpus,
+            str(getattr(args, "triage_base_url", "") or "").strip(),
+            _model_credential(args, getattr(args, "triage_auth_env", "")),
             repository_root=repository_root,
             identifier_check=lambda text: _unsupported_identifiers(corpus, text),
-            workers=_worker_specs(args),
-            judge=_judge_spec(args),
+            workers=specs,
+            judge=judge,
             timeout=_model_timeout(args),
+            resolve=lambda spec: _endpoint_for(args, spec),
         )
     except Exception as exc:  # an extra signal must never fail the task
         record = _empty_triage(str(getattr(exc, "code", "") or "TRIAGE_ERROR"))
@@ -1032,11 +1103,25 @@ def _triage_section(record: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+def _screen_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """The window-reading models in order: the configured one, then its fallbacks."""
+    primary = str(getattr(args, "screen_model", "") or "").strip() or _DEFAULT_SCREEN_MODEL
+    raw = str(getattr(args, "screen_fallback_models", "") or "").strip()
+    if not raw:
+        raw = _DEFAULT_SCREEN_FALLBACKS
+    if raw.lower() == "none":
+        raw = ""
+    items = [primary] + [item.strip() for item in raw.split(";") if item.strip()]
+    specs = [_model_settings(item) for item in items]
+    return [spec for spec in specs if spec["model"]]
+
+
 def _capture_wecom_text(task: dict[str, Any], workdir: Path, args: argparse.Namespace) -> Path | None:
     """Read the WeCom window once. Only the text is kept; the picture is not.
 
-    The picture lives in a private temporary directory for the length of one
-    call and never reaches the task directory, a log line or a record.
+    The picture is taken once, lives in a private temporary directory for the
+    length of one call, and never reaches the task directory, a log line or a
+    record. The models are tried in order and the first one that reads it wins.
     """
     mode = str(getattr(args, "screen_mode", "off") or "off")
     if mode == "off":
@@ -1044,30 +1129,49 @@ def _capture_wecom_text(task: dict[str, Any], workdir: Path, args: argparse.Name
     path = workdir / "wecom-window-text.md"
     if path.is_file():
         return path
-    base_url = str(getattr(args, "triage_base_url", "") or "").strip()
-    key = _model_credential(args, getattr(args, "triage_auth_env", ""))
-    if not base_url or not key:
+    specs = [spec for spec in _screen_specs(args) if all(_endpoint_for(args, spec))]
+    if not specs:
         if mode == "on":
-            _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": "SCREEN_NOT_CONFIGURED"})
+            _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": "SCREEN_NOT_CONFIGURED", "failed_models": []})
         return None
     app = str(getattr(args, "screen_app", "") or "").strip() or screen.DEFAULT_APP
-    model = str(getattr(args, "screen_model", "") or "").strip() or screen.DEFAULT_MODEL
     _progress(args, "preparing", "正在读取企业微信窗口里的消息")
     try:
-        text = screen.read_text(screen.capture(app), base_url, key, model, _model_timeout(args))
+        image = screen.capture(app)
     except Exception as exc:
         _atomic_json(
             workdir / "screen-result.json",
-            {"status": "failed", "error_code": str(getattr(exc, "code", "") or "SCREEN_ERROR")},
+            {"status": "failed", "error_code": str(getattr(exc, "code", "") or "SCREEN_ERROR"), "failed_models": []},
         )
         return None
-    body = mask_text(text).strip()
-    if not body:
-        _atomic_json(workdir / "screen-result.json", {"status": "failed", "error_code": "SCREEN_EMPTY_READ"})
-        return None
-    _atomic_text(path, f"# 企业微信窗口文字\n\n应用：{app}\n\n{body}\n")
-    _atomic_json(workdir / "screen-result.json", {"status": "ok", "app": app, "model": model, "characters": len(body)})
-    return path
+    failed: list[dict[str, str]] = []
+    for spec in specs:
+        base_url, key = _endpoint_for(args, spec)
+        model = str(spec["model"])
+        try:
+            text = screen.read_text(image, base_url, key, model, _model_timeout(args))
+        except Exception as exc:
+            failed.append({"model": model, "error_code": str(getattr(exc, "code", "") or "SCREEN_ERROR")})
+            continue
+        body = mask_text(text).strip()
+        if not body:
+            failed.append({"model": model, "error_code": "SCREEN_EMPTY_READ"})
+            continue
+        _atomic_text(path, f"# 企业微信窗口文字\n\n应用：{app}\n读取模型：{model}\n\n{body}\n")
+        _atomic_json(
+            workdir / "screen-result.json",
+            {"status": "ok", "app": app, "model": model, "characters": len(body), "failed_models": failed},
+        )
+        return path
+    _atomic_json(
+        workdir / "screen-result.json",
+        {
+            "status": "failed",
+            "error_code": failed[0]["error_code"] if failed else "SCREEN_ERROR",
+            "failed_models": failed,
+        },
+    )
+    return None
 
 
 def _publish_summary(
@@ -1084,11 +1188,12 @@ def _publish_summary(
     original = str(summary or "")
     if mode == "off" or not original.strip():
         return summary
-    base_url = str(getattr(args, "triage_base_url", "") or "").strip()
-    key = _model_credential(args, getattr(args, "triage_auth_env", ""))
-    if not base_url or not key:
+    raw_model = str(getattr(args, "publish_model", "") or "").strip()
+    spec = _model_settings(raw_model) if raw_model else _judge_spec(args)
+    model = str(spec.get("model") or "")
+    base_url, key = _endpoint_for(args, spec) if model else ("", "")
+    if not model or not base_url or not key:
         return summary
-    model = str(getattr(args, "publish_model", "") or "").strip() or str(triage.DEFAULT_JUDGE["model"])
     task_type = task.get("request", {}).get("task_type", "debug")
     prompt = (
         "把下面这段要发给提问者的处理结果，改写成同事之间说话的语气。\n"
@@ -1101,7 +1206,7 @@ def _publish_summary(
     try:
         answer = triage.chat(
             base_url, key, model, [{"role": "user", "content": prompt}],
-            triage.DEFAULT_JUDGE["params"], _model_timeout(args),
+            spec.get("params") or None, _model_timeout(args),
         )
     except Exception as exc:
         _atomic_json(

@@ -20,7 +20,7 @@ import triage
 
 
 DEFAULT_APP = "企业微信"
-DEFAULT_MODEL = "MiniMax/MiniMax-M4"
+DEFAULT_MODEL = "MiniMax-M4"
 _APP_NAME = re.compile(r"^[\w\u4e00-\u9fff .()-]{1,40}$")
 _READ_PROMPT = (
     "这是一张企业微信窗口的截图。请逐字读出窗口里可见的消息正文和会话名，"

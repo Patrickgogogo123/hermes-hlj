@@ -278,12 +278,16 @@ def _worker_config(ctx) -> dict[str, Any]:
         "triage_base_url": str(ctx.get_config("worker.triage_base_url", "") or _env_or("HLJ_TRIAGE_BASE_URL") or "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/"),
         "triage_auth_env": str(ctx.get_config("worker.triage_auth_env", "") or _env_or("HLJ_TRIAGE_AUTH_ENV") or "DASHSCOPE_API_KEY").strip(),
         "triage_workers": str(ctx.get_config("worker.triage_workers", "") or _env_or("HLJ_TRIAGE_WORKERS") or "").strip(),
+        # Alias -> endpoint and credential variable. The three models may live on
+        # different platforms, so each one names the provider it answers on.
+        "triage_providers": ctx.get_config("worker.triage_providers", {}) or {},
         "triage_judge_model": str(ctx.get_config("worker.triage_judge_model", "") or _env_or("HLJ_TRIAGE_JUDGE_MODEL") or "").strip(),
         "triage_timeout": _int_or(ctx.get_config("worker.triage_timeout", "") or _env_or("HLJ_TRIAGE_TIMEOUT"), 120),
         # WeCom window: a vision model reads the messages; the picture is not kept.
         "screen_mode": _choice_or(ctx.get_config("worker.screen_mode", "") or _env_or("HLJ_SCREEN_MODE"), ("off", "auto", "on"), "off"),
         "screen_app": str(ctx.get_config("worker.screen_app", "") or _env_or("HLJ_SCREEN_APP") or "").strip(),
         "screen_model": str(ctx.get_config("worker.screen_model", "") or _env_or("HLJ_SCREEN_MODEL") or "").strip(),
+        "screen_fallback_models": str(ctx.get_config("worker.screen_fallback_models", "") or _env_or("HLJ_SCREEN_FALLBACK_MODELS") or "").strip(),
         # The pushed feedback text, rewritten by the judge model and re-checked.
         "publish_mode": _choice_or(ctx.get_config("worker.publish_mode", "") or _env_or("HLJ_PUBLISH_MODE"), ("off", "auto", "on"), "off"),
         "publish_model": str(ctx.get_config("worker.publish_model", "") or _env_or("HLJ_PUBLISH_MODEL") or "").strip(),
@@ -428,11 +432,13 @@ def _start_worker(ctx, config: dict[str, Any], task_id: str, operation_id: str, 
     argv.extend(["--triage-base-url", str(config.get("triage_base_url", "") or "")])
     argv.extend(["--triage-auth-env", str(config.get("triage_auth_env", "") or "DASHSCOPE_API_KEY")])
     argv.extend(["--triage-workers", str(config.get("triage_workers", "") or "")])
+    argv.extend(["--triage-providers", json.dumps(config.get("triage_providers") or {}, ensure_ascii=False)])
     argv.extend(["--triage-judge-model", str(config.get("triage_judge_model", "") or "")])
     argv.extend(["--triage-timeout", str(max(10, min(_int_or(config.get("triage_timeout"), 120), 600)))])
     argv.extend(["--screen-mode", _choice_or(config.get("screen_mode"), ("off", "auto", "on"), "off")])
     argv.extend(["--screen-app", str(config.get("screen_app", "") or "")])
     argv.extend(["--screen-model", str(config.get("screen_model", "") or "")])
+    argv.extend(["--screen-fallback-models", str(config.get("screen_fallback_models", "") or "")])
     argv.extend(["--publish-mode", _choice_or(config.get("publish_mode"), ("off", "auto", "on"), "off")])
     argv.extend(["--publish-model", str(config.get("publish_model", "") or "")])
     for user_id in response_policy.get("full_answer_user_ids", []) or []:
