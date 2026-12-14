@@ -707,6 +707,24 @@ class AdoptHomeTest(unittest.TestCase):
             self.assertEqual(worker._dotenv_values(str(home)), {"A": "old-a", "B": "old-b"})
             self.assertEqual(load("plugins/hlj-team/launcher.py").load_env(home / ".env"), {"A": "old-a", "B": "old-b"})
 
+    def test_an_older_choice_wins_over_an_untouched_default_but_not_over_a_new_choice(self) -> None:
+        # A key the template gives a default is not "empty": left alone, a model name or timeout
+        # the older home chose by hand would quietly fall back to the template's.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            example = root / ".env.example"
+            example.write_text('M=glm-default\nT="2700"\nS=same-both-sides\nQ="x"\n', encoding="utf-8")
+            old = root / "old"
+            old.mkdir()
+            (old / ".env").write_text("M=glm-chosen\nT=3600\nS=same-both-sides\nQ=y\n", encoding="utf-8")
+            home = root / "home"
+            home.mkdir()
+            # M is still the template's default, so the older choice wins; T was changed by hand here and stays.
+            # Q differs from the template only in quoting, which is no choice at all; S already holds the same value.
+            (home / ".env").write_text("M=glm-default\nT=900\nS=same-both-sides\nQ=x\n\nM=glm-default\n", encoding="utf-8")
+            self.assertEqual(self.module.adopt_env(example, old, home, False), ["M", "Q"])
+            self.assertEqual((home / ".env").read_text(encoding="utf-8"), "M=glm-chosen\nT=900\nS=same-both-sides\nQ=y\n\nM=glm-default\n")
+
     def test_a_key_written_twice_is_read_the_same_way_by_everyone(self) -> None:
         # The engine configuration is generated from what the installer reads; it must be the value the Worker gets.
         with tempfile.TemporaryDirectory() as tmp:
@@ -750,7 +768,7 @@ class AdoptHomeTest(unittest.TestCase):
             (root / "userhome").mkdir()
             old, home = root / "old", root / "home"
             old.mkdir()
-            # A key the template leaves empty is adopted; the template's own defaults are kept.
+            # A key the template leaves empty is adopted, and so is a choice the older home made against a default.
             (old / ".env").write_text("DEEPSEEK_API_KEY=old-fallback-key\nHLJ_WORKER_TIMEOUT=1234\nNOT_IN_TEMPLATE=x\n", encoding="utf-8")
             env = {k: v for k, v in os.environ.items() if not k.startswith("HLJ_") and k not in {"GLM_API_KEY", "DEEPSEEK_API_KEY"}}
             env.update(HOME=str(root / "userhome"), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
@@ -765,10 +783,10 @@ class AdoptHomeTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=120, env=env,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("adopted DEEPSEEK_API_KEY from", result.stdout)
+            self.assertIn("adopted DEEPSEEK_API_KEY, HLJ_WORKER_TIMEOUT from", result.stdout)
             values = module.load_dotenv(home / ".env")
             self.assertEqual(values["DEEPSEEK_API_KEY"], "old-fallback-key")
-            self.assertEqual(values["HLJ_WORKER_TIMEOUT"], "2700")
+            self.assertEqual(values["HLJ_WORKER_TIMEOUT"], "1234")
             self.assertNotIn("NOT_IN_TEMPLATE", values)
             self.assertTrue((home / "hlj-team" / "install-manifest.json").is_file())
             self.assertNotIn("old-fallback-key", result.stdout + result.stderr)

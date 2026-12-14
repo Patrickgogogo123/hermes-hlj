@@ -104,9 +104,10 @@ def add_missing_env(example: Path, env_file: Path, dry_run: bool) -> list[str]:
 
 
 def adopt_env(example: Path, old_home: Path, home: Path, dry_run: bool) -> list[str]:
-    """Bring over the values an older home has for keys this home's .env leaves empty.
+    """Bring over what an older home set for the keys this repository reads.
 
-    Only keys named in .env.example travel, and nothing already set here changes.
+    Only keys named in .env.example travel. A value set here by hand stays; what still
+    reads as the template's default, or is empty, gives way to the older home's value.
     The old home is only read. Key names are reported, never values.
 
     A value is written into the line that already names its key. The Worker and the
@@ -115,14 +116,29 @@ def adopt_env(example: Path, old_home: Path, home: Path, dry_run: bool) -> list[
     """
     old_values = load_dotenv(old_home / ".env")
     env_file = home / ".env"
+    template_lines = example.read_text(encoding="utf-8", errors="replace").splitlines()
     lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines() if env_file.is_file() else []
-    first: dict[str, str] = {}
-    for line in lines:
-        key = env_key(line)
-        if key:
-            first.setdefault(key, line.partition("=")[2].strip())
-    wanted = [key for key in map(env_key, example.read_text(encoding="utf-8", errors="replace").splitlines()) if key]
-    adopted = {key: old_values[key] for key in wanted if not first.get(key, "") and old_values.get(key, "")}
+
+    def first_definitions(source: list[str]) -> dict[str, str]:
+        values: dict[str, str] = {}
+        for line in source:
+            key = env_key(line)
+            if key:
+                values.setdefault(key, line.partition("=")[2].strip())
+        return values
+
+    template = first_definitions(template_lines)
+    first = first_definitions(lines)
+    # A quoted default and its bare form are the same value to every reader.
+    def same(left: str, right: str) -> bool:
+        return left.strip().strip("'\"") == right.strip().strip("'\"")
+
+    adopted = {
+        key: old_values[key]
+        for key in template
+        if old_values.get(key, "") and not same(old_values[key], first.get(key, ""))
+        and (not first.get(key, "") or same(first[key], template[key]))
+    }
     names = list(adopted)
     if dry_run:
         print(f"[dry-run] adopt from {old_home} into {env_file}: {', '.join(names) or '(nothing to adopt)'}")
@@ -133,8 +149,7 @@ def adopt_env(example: Path, old_home: Path, home: Path, dry_run: bool) -> list[
             key = env_key(line)
             if key in adopted and key not in filled:
                 filled.add(key)
-                if not line.partition("=")[2].strip():
-                    lines[index] = f"{key}={adopted[key]}"
+                lines[index] = f"{key}={adopted[key]}"
         # A key the file does not name yet goes at the end, where it is the first definition.
         lines += [f"{key}={value}" for key, value in adopted.items() if key not in filled]
         env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
