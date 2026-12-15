@@ -89,6 +89,7 @@ class FakeModel:
             "bot": bot["id"],
             "tools": [spec["function"]["name"] for spec in (tools or [])],
             "system": str(messages[0].get("content") or ""),
+            "messages": list(messages),
         })
         if not self.answers:
             return {"role": "assistant", "content": "没有更多要做的了。"}
@@ -473,6 +474,99 @@ class TurnTests(Case):
         self.assertEqual([push["status"] for push in botstore.pushes(self.db, number)], ["skipped", "skipped"])
 
 
+class BudgetTests(Case):
+    """A turn is bounded by its clock, and running out means writing the work down, not being cut off."""
+
+    def claimed(self, number: int, bot_id: str = "qwen") -> dict[str, Any]:
+        turn = locator_turn(self.config, number, bot_id)
+        return botstore.claim_turn(self.db, turn["id"], 4242)
+
+    def test_the_bot_is_told_what_it_may_spend(self):
+        number = start_item(self.config)
+        model = FakeModel(tool_call("submit_report", root_cause="超时未重试", summary="下单接口超时"))
+        with mock.patch.object(botmodel, "complete", model):
+            botrun.run_turn(self.config, self.claimed(number))
+        self.assertIn("时间预算", model.calls[0]["system"])
+        self.assertIn("submit_report", model.calls[0]["system"])
+
+    def test_passing_the_soft_limit_only_warns(self):
+        self.config["bot_soft_steps"], self.config["bot_max_steps"] = 2, 20
+        number = start_item(self.config)
+        model = FakeModel(
+            tool_call("code_search", query="order"),
+            tool_call("code_search", query="submit"),
+            tool_call("code_search", query="timeout"),
+            tool_call("submit_report", root_cause="超时未重试", summary="下单接口超时"),
+            {"role": "assistant", "content": "报告交了。"},
+        )
+        with mock.patch.object(botmodel, "complete", model):
+            botrun.run_turn(self.config, self.claimed(number))
+        link = botstore.links(self.db, number=number, bot_id="qwen")[0]
+        self.assertEqual((link["state"], link["report"]["root_cause"]), ("done", "超时未重试"))
+        self.assertEqual(len(model.calls), 5)
+        self.assertTrue(any("你已经用了" in str(row.get("content") or "") for row in model.calls[2]["messages"]))
+
+    def test_the_step_ceiling_wraps_the_turn_up(self):
+        self.config["bot_max_steps"] = 2
+        number = start_item(self.config)
+        model = FakeModel(
+            tool_call("code_search", query="order"),
+            tool_call("code_search", query="submit"),
+            tool_call("submit_report", root_cause="超时未重试", summary="下单接口超时"),
+            {"role": "assistant", "content": "报告交了。"},
+        )
+        with mock.patch.object(botmodel, "complete", model):
+            botrun.run_turn(self.config, self.claimed(number))
+        # The third call is the wrap-up: nothing but the tool that hands the work in.
+        self.assertEqual(model.calls[2]["tools"], ["submit_report"])
+        link = botstore.links(self.db, number=number, bot_id="qwen")[0]
+        self.assertEqual((link["state"], link["report"]["root_cause"]), ("done", "超时未重试"))
+
+    def test_the_clock_wraps_the_turn_up(self):
+        self.config["bot_timeout"], self.config["bot_wrap_seconds"] = 30, 30
+        number = start_item(self.config)
+        model = FakeModel(
+            tool_call("submit_report", root_cause="证据不足", summary="还没查完"),
+            {"role": "assistant", "content": "交了。"},
+        )
+        with mock.patch.object(botmodel, "complete", model):
+            botrun.run_turn(self.config, self.claimed(number))
+        self.assertEqual(model.calls[0]["tools"], ["submit_report"])
+        link = botstore.links(self.db, number=number, bot_id="qwen")[0]
+        self.assertEqual(link["state"], "done")
+
+    def test_a_wrap_up_that_hands_in_nothing_still_fails_the_link(self):
+        self.config["bot_max_steps"] = 1
+        number = start_item(self.config)
+        model = FakeModel(tool_call("code_search", query="order"), {"role": "assistant", "content": "还没查完。"})
+        with mock.patch.object(botmodel, "complete", model):
+            botrun.run_turn(self.config, self.claimed(number))
+        link = botstore.links(self.db, number=number, bot_id="qwen")[0]
+        self.assertEqual((link["state"], link["error_code"]), ("failed", "BOT_NO_REPORT"))
+
+    def test_a_judge_wraps_up_with_its_verdict(self):
+        number = start_item(self.config)
+        with mock.patch.object(botflow.bothost, "start", lambda config, turn_id: {"ok": True, "turn_id": turn_id}):
+            botflow.dispatch(self.config, number)
+        for bot_id in catalog.LOCATORS:
+            row = next(r for r in botstore.links(self.db, number=number, bot_id=bot_id) if r["role"] == "locator")
+            botstore.set_link(self.db, number, bot_id, "locator", row["chat_id"], "done", {"root_cause": "超时", "summary": "下单超时"})
+        with mock.patch.object(botflow.bothost, "start", lambda config, turn_id: {"ok": True, "turn_id": turn_id}):
+            botflow.converge(self.config, number)
+        turn = next(row for row in botstore.turns(self.db, statuses=("queued",)) if row["bot_id"] == catalog.JUDGE)
+        claimed = botstore.claim_turn(self.db, turn["id"], 4242)
+        self.config["bot_timeout"], self.config["bot_wrap_seconds"] = 30, 30
+        model = FakeModel(
+            tool_call("submit_verdict", decision="采信 Qwen", chosen=["qwen"], summary="下单接口超时",
+                      reasoning="日志里有超时", confidence=0.9, feedback="已经定位到原因。", report="order/Submit.java 超时后没有重试"),
+            {"role": "assistant", "content": "裁定完成。"},
+        )
+        with mock.patch.object(botmodel, "complete", model):
+            botrun.run_turn(self.config, claimed)
+        self.assertEqual(model.calls[0]["tools"], ["submit_verdict"])
+        self.assertEqual(botstore.events(self.db, number, kinds=["verdict"])[0]["data"]["decision"], "采信 Qwen")
+
+
 class EndedTurnTests(Case):
     """A turn that ends without a report must not leave its item waiting for a bot that is gone."""
 
@@ -542,6 +636,192 @@ class EndedTurnTests(Case):
         self.assertEqual(bottools._cut("问题" * 150, 200), "问题" * 99 + "问题"[:1] + "…")
         self.assertEqual(bottools._cut("短问题", 200), "短问题")
 
+
+class ScreenshotTests(Case):
+    """The pictures the owner sent reach the bot that localizes the matter as pictures, not as file names."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.upload = Path(self.config["data_dir"]) / "attachments" / "abcdef123456"
+        self.upload.mkdir(parents=True, exist_ok=True)
+        self.picture = self.upload / "shot.png"
+        self.picture.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+
+    def say_with_picture(self) -> str:
+        chat_id = botstore.home_chat_id("m4")
+        botstore.append(self.db, chat_id, "message", "owner", {
+            "text": "门店下不了单",
+            "attachments": [{"path": str(self.picture), "url": "/api/files/uploads/abcdef123456/shot.png"}],
+        })
+        return chat_id
+
+    def item_with_picture(self) -> dict[str, Any]:
+        number = start_item(self.config)
+        botstore.set_item(self.db, number, context={"screenshot_paths": [str(self.picture)]})
+        return botstore.item(self.db, number)
+
+    def pictures_in(self, role: str, item: dict[str, Any]) -> list[Any]:
+        messages = botrun.build_messages(self.config, team(self.config)["qwen"], role, "chat", item, team(self.config))
+        return [part for message in messages if isinstance(message.get("content"), list) for part in message["content"]]
+
+    def test_an_item_keeps_the_pictures_of_the_message_it_was_made_from(self):
+        chat_id = self.say_with_picture()
+        with mock.patch.object(botflow.bothost, "start", lambda config, turn_id: {"ok": True, "turn_id": turn_id}):
+            made = self.box("m4", "intake", chat_id=chat_id).call("make_item", {"title": "门店下不了单", "description": "点提交没反应"})
+        context = botstore.item(self.db, made["item"])["context"]
+        self.assertEqual(context["screenshots"], ["/api/files/uploads/abcdef123456/shot.png"])
+        self.assertEqual(context["screenshot_paths"], [str(self.picture)])
+
+    def test_a_locator_is_shown_the_picture_itself(self):
+        parts = self.pictures_in("locator", self.item_with_picture())
+        self.assertEqual([part["type"] for part in parts], ["text", "image_url"])
+        self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_the_judge_is_not_shown_them(self):
+        self.assertEqual(self.pictures_in("judge", self.item_with_picture()), [])
+
+    def test_a_picture_outside_the_upload_directory_is_not_sent(self):
+        outside = self.tmp / "elsewhere.png"
+        outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+        number = start_item(self.config)
+        botstore.set_item(self.db, number, context={"screenshot_paths": [str(outside)]})
+        self.assertEqual(self.pictures_in("locator", botstore.item(self.db, number)), [])
+
+    def test_the_pictures_can_be_turned_off(self):
+        self.config["values"] = {**self.config["values"], "HLJ_BOT_IMAGES": "off"}
+        self.assertEqual(self.pictures_in("locator", self.item_with_picture()), [])
+
+
+class LogWindowTests(Case):
+    """A matter that happened days ago is looked for in its own hours, not in the last half hour."""
+
+    def sent(self, **args: Any) -> list[str]:
+        seen: list[list[str]] = []
+        with mock.patch.object(bottools, "run_script", lambda script, argv, config, timeout=120: (seen.append(argv), {"ok": True, "text": "[]"})[1]):
+            result = self.box("qwen", "locator").call("sls_logs", {"service": "hplus", "keyword": "error", **args})
+        self.assertTrue(result["ok"])
+        return seen[0]
+
+    def test_the_window_of_the_matter_is_asked_for(self):
+        argv = self.sent(**{"from": "2026-11-26 09:00:00", "to": "2026-11-26 12:00:00"})
+        self.assertIn("--from", argv)
+        self.assertEqual(argv[argv.index("--from") + 1], "2026-11-26 09:00:00")
+        self.assertEqual(argv[argv.index("--to") + 1], "2026-11-26 12:00:00")
+        self.assertNotIn("--minutes", argv)
+
+    def test_without_a_window_it_is_still_minutes_back(self):
+        argv = self.sent(minutes=120)
+        self.assertIn("--minutes", argv)
+        self.assertNotIn("--from", argv)
+
+    def test_half_a_window_is_refused(self):
+        result = self.box("qwen", "locator").call("sls_logs", {"service": "hplus", "keyword": "error", "from": "2026-11-26 09:00:00"})
+        self.assertFalse(result["ok"])
+        self.assertIn("成对", result["error"])
+
+    def test_the_step_shows_the_window_it_looked_at(self):
+        label = bottools.step_label("sls_logs", {"service": "hplus", "keyword": "error", "from": "2026-11-26 09:00:00", "to": "2026-11-26 12:00:00"})
+        self.assertIn("2026-11-26 09:00:00 ~ 2026-11-26 12:00:00", label)
+
+
+class TraceTests(Case):
+    """A turn leaves the whole of what it did behind only when it is asked to."""
+
+    def run_one_turn(self) -> dict[str, Any]:
+        number = start_item(self.config)
+        turn = locator_turn(self.config, number)
+        claimed = botstore.claim_turn(self.db, turn["id"], 4242)
+        model = FakeModel(
+            tool_call("sls_logs", service="order", keyword="超时"),
+            tool_call("submit_report", root_cause="下单接口超时", summary="超时", evidence=["日志"]),
+            {"role": "assistant", "content": "交完了。"},
+        )
+        with mock.patch.object(botmodel, "complete", model), \
+                mock.patch.object(bottools, "run_script", lambda *args, **kwargs: {"ok": True, "text": "日志 3 条", "detail": "prod · order"}):
+            botrun.run_turn(self.config, claimed)
+        return claimed
+
+    def trace_of(self, turn: dict[str, Any]) -> list[dict[str, Any]]:
+        path = Path(self.config["data_dir"]) / "logs" / f"trace-{turn['id'][:12]}.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_nothing_is_written_by_default(self):
+        self.assertEqual(self.trace_of(self.run_one_turn()), [])
+
+    def test_what_was_asked_and_what_came_back_is_kept_when_asked_for(self):
+        self.config["values"] = {**self.config["values"], "HLJ_BOT_TRACE": "1"}
+        rows = self.trace_of(self.run_one_turn())
+        self.assertEqual([row["name"] for row in rows], ["sls_logs", "submit_report"])
+        self.assertEqual(rows[0]["args"], {"service": "order", "keyword": "超时"})
+        self.assertEqual(rows[0]["bot"], "qwen")
+
+
+class CodeIndexTests(Case):
+    """A search answers from an index of the snapshot, and the answer is the one reading every file gives."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(self.config["repository_root"])
+        (self.root / "order").mkdir(parents=True)
+        (self.root / "order" / "Submit.java").write_text("class Submit {\n  void pay() { pay(); }\n  void Pay() {}\n}\n", encoding="utf-8")
+        (self.root / "order" / "Note.md").write_text("订单支付失败\npay 两次\n", encoding="utf-8")
+        (self.root / "crm").mkdir()
+        (self.root / "crm" / "Lead.kt").write_text("val lead = 1\n// 客资 pay\n", encoding="utf-8")
+        self.forget_indexes()
+
+    def tearDown(self) -> None:
+        self.forget_indexes()
+
+    def forget_indexes(self) -> None:
+        for entry in bottools._INDEXES.values():
+            entry[0].close()
+            entry[3].close()
+        bottools._INDEXES.clear()
+
+    def both_ways(self, query: str) -> tuple[Any, Any]:
+        index = bottools._code_index(self.root, self.config["data_dir"])
+        self.assertIsNotNone(index)
+        return bottools._scan_search(self.root, query, 40), bottools._index_search(self.root, index, query, 40)
+
+    def test_the_index_gives_what_reading_every_file_gives(self):
+        for query in ("pay", "PAY", "客资", "Submit", "没有这个词", "lead", "pay()"):
+            scanned, indexed = self.both_ways(query)
+            self.assertEqual(scanned, indexed, query)
+
+    def test_a_search_writes_an_index_and_answers_from_it(self):
+        found = self.box("qwen", "locator").call("code_search", {"query": "pay"})
+        self.assertTrue(found["ok"])
+        self.assertEqual([(hit["path"], hit["line"]) for hit in found["hits"]],
+                         [("crm/Lead.kt", 2), ("order/Note.md", 2), ("order/Submit.java", 2), ("order/Submit.java", 3)])
+        self.assertEqual(found["hits"][2]["text"], "void pay() { pay(); }")
+        self.assertEqual(len(list((Path(self.config["data_dir"]) / bottools.INDEX_DIR).glob("*.bin"))), 1)
+
+    def test_a_snapshot_that_changed_is_indexed_again(self):
+        box = self.box("qwen", "locator")
+        self.assertEqual(box.call("code_search", {"query": "refund"})["hits"], [])
+        (self.root / "order" / "Refund.java").write_text("class Refund { void refund() {} }\n", encoding="utf-8")
+        with mock.patch.object(bottools, "INDEX_RECHECK_SECONDS", 0):
+            found = box.call("code_search", {"query": "refund"})
+        self.assertEqual([hit["path"] for hit in found["hits"]], ["order/Refund.java"])
+
+    def test_several_words_are_turned_down_and_one_word_is_not(self):
+        box = self.box("qwen", "locator")
+        for query in ("停止跟进 审批", "stopFollow+transfer"):
+            answer = box.call("code_search", {"query": query})
+            self.assertFalse(answer["ok"])
+            self.assertIn("一次只搜一个词", answer["error"])
+        for query in ("+86", "C++", "pay"):
+            self.assertTrue(box.call("code_search", {"query": query})["ok"], query)
+
+    def test_a_machine_that_cannot_keep_an_index_still_searches(self):
+        blocked = self.tmp / "blocked"
+        blocked.write_text("not a directory", encoding="utf-8")
+        self.config["data_dir"] = blocked
+        found = self.box("qwen", "locator").call("code_search", {"query": "pay"})
+        self.assertTrue(found["ok"])
+        self.assertEqual(len(found["hits"]), 4)
 
 class AliveTests(unittest.TestCase):
     def test_asking_whether_a_process_is_alive_leaves_it_running(self):

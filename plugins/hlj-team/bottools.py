@@ -9,12 +9,16 @@ credential, no provider body and no absolute path is in one.
 
 from __future__ import annotations
 
+import bisect
+import hashlib
 import importlib.util
 import json
+import mmap
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
@@ -143,6 +147,167 @@ def _walk(root: Path) -> Iterator[Path]:
             yield path
 
 
+# ---------------------------------------------------------------- the code index
+# A search reads every file of the snapshot, and thirty thousand files cost seconds per query:
+# a bot that spends its steps searching spends its time there. The index is those same bytes,
+# lowercased and joined in walking order, written once beside the bots' own data and mapped by
+# every process that needs it, so a query is one pass over one file. It is only a cache of what
+# _walk already returns: a snapshot that changed is indexed again, and a machine that cannot
+# build one still searches by reading the files.
+
+INDEX_DIR = "code-index"
+# How long a process trusts the index it already has before it looks at the snapshot again.
+INDEX_RECHECK_SECONDS = 30
+_INDEXES: dict[str, tuple[Any, ...]] = {}
+
+
+def _fingerprint(root: Path) -> str:
+    """What an index was built from: every file _walk returns, with its size and the time it changed."""
+    digest, count = hashlib.sha256(), 0
+    for path in _walk(root):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        digest.update(f"{path.relative_to(root).as_posix()}\0{stat.st_size}\0{stat.st_mtime_ns}\n".encode("utf-8", "replace"))
+        count += 1
+    return f"{count}-{digest.hexdigest()[:16]}"
+
+
+def _index_files(folder: Path, fingerprint: str) -> tuple[Path, Path]:
+    return folder / f"{fingerprint}.bin", folder / f"{fingerprint}.json"
+
+
+def _drop_old_indexes(folder: Path, keep: str) -> None:
+    """Indexes of snapshots that are gone: a day old, and not the one being written."""
+    cutoff = time.time() - 86400
+    for path in folder.glob("*"):
+        if path.name.startswith(keep) or path.suffix not in (".bin", ".json"):
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _build_index(root: Path, folder: Path, fingerprint: str) -> bool:
+    """Join the snapshot into one file of lowercased bytes, and the list of what is where in it."""
+    blob_path, meta_path = _index_files(folder, fingerprint)
+    if blob_path.is_file() and meta_path.is_file():
+        return True
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = f"{fingerprint}.{os.getpid()}"
+        files: list[list[Any]] = []
+        offset = 0
+        with (folder / f"{stamp}.bin.tmp").open("wb") as handle:
+            for path in _walk(root):
+                try:
+                    data = path.read_bytes()
+                except OSError:
+                    continue
+                handle.write(data.lower())
+                files.append([path.relative_to(root).as_posix(), offset, len(data)])
+                offset += len(data)
+        (folder / f"{stamp}.json.tmp").write_text(
+            json.dumps({"root": str(root), "files": files}, ensure_ascii=False), encoding="utf-8")
+        # The name carries the fingerprint, so a reader never pairs one index with another's list.
+        os.replace(folder / f"{stamp}.bin.tmp", blob_path)
+        os.replace(folder / f"{stamp}.json.tmp", meta_path)
+    except OSError:
+        return False
+    _drop_old_indexes(folder, fingerprint)
+    return True
+
+
+def _code_index(root: Path, data_dir: Any) -> tuple[Any, ...] | None:
+    """The mapped index of this snapshot; None when there is nowhere to keep one."""
+    key = str(root)
+    cached = _INDEXES.get(key)
+    if cached is not None and time.monotonic() - cached[4] < INDEX_RECHECK_SECONDS:
+        return cached
+    if not data_dir:
+        return None
+    try:
+        folder = Path(str(data_dir)) / INDEX_DIR
+        fingerprint = _fingerprint(root)
+        if not _build_index(root, folder, fingerprint):
+            return None
+        blob_path, meta_path = _index_files(folder, fingerprint)
+        files = json.loads(meta_path.read_text(encoding="utf-8"))["files"]
+        handle = blob_path.open("rb")
+        blob = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    index = (blob, files, [int(entry[1]) for entry in files], handle, time.monotonic())
+    _INDEXES[key] = index
+    return index
+
+
+def _is_multi_word(needle: str) -> bool:
+    """Whether a query is several words: no line of code is one substring that holds them all."""
+    return any(char.isspace() for char in needle) or bool(re.search(r"\w\+\w", needle))
+
+
+def _scan_search(root: Path, needle: str, limit: int) -> tuple[list[dict[str, Any]], int]:
+    """Every matching line, file by file, reading each file as it comes."""
+    lowered, hits, scanned = needle.lower(), [], 0
+    for path in _walk(root):
+        scanned += 1
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if lowered not in text.lower():
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if lowered in line.lower():
+                hits.append({"path": path.relative_to(root).as_posix(), "line": number, "text": line.strip()[:300]})
+                if len(hits) >= limit:
+                    break
+        if len(hits) >= limit:
+            break
+    return hits, scanned
+
+
+def _index_search(root: Path, index: tuple[Any, ...], needle: str, limit: int) -> tuple[list[dict[str, Any]], int]:
+    """The same answer as _scan_search, without reading the files that cannot hold the query.
+
+    The index says which files hold the bytes of the query; each of those is then read and
+    searched line by line exactly as _scan_search does, so what comes back is the same list in
+    the same order. A query whose case folding is not ASCII (é, Σ) is left to _scan_search,
+    because lowercasing bytes cannot see it.
+    """
+    blob, files, starts = index[0], index[1], index[2]
+    if any(ord(char) > 127 and char.upper() != char for char in needle):
+        return _scan_search(root, needle, limit)
+    try:
+        low = needle.lower().encode("utf-8")
+    except UnicodeEncodeError:
+        return _scan_search(root, needle, limit)
+    lowered, hits, scanned, current = needle.lower(), [], len(files), -1
+    position = blob.find(low)
+    while position != -1 and len(hits) < limit:
+        number = bisect.bisect_right(starts, position) - 1
+        if number != current:
+            current, scanned = number, number + 1
+            name = str(files[number][0])
+            try:
+                text = (root / name).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            if lowered in text.lower():
+                for line_number, line in enumerate(text.splitlines(), 1):
+                    if lowered in line.lower():
+                        hits.append({"path": name, "line": line_number, "text": line.strip()[:300]})
+                        if len(hits) >= limit:
+                            break
+        # This file was just searched line by line; go on where the next one begins.
+        position = blob.find(low, int(files[number][1]) + int(files[number][2]))
+    return hits, (len(files) if position == -1 else scanned)
+
+
 def _inside(root: Path, relative: Any) -> Path | None:
     """A path inside the snapshot, or None: an absolute path or one that climbs out is not a location."""
     text = str(relative or "").strip().replace("\\", "/")
@@ -193,6 +358,29 @@ def check_drafts(drafts: Mapping[str, Any]) -> list[str]:
     return problems
 
 
+def chat_attachments(db: Any, chat_id: str) -> list[dict[str, str]]:
+    """The pictures the owner sent with the newest message that carried any.
+
+    Each one is kept under both of its names: where it is on disk for a bot to
+    read, and how the page shows it. Only the newest such message is taken, so
+    an older picture of another matter is not carried into a new item.
+    """
+    for row in reversed(botstore.journal(db, chat_id, limit=2000)):
+        if row.get("kind") != "message" or row.get("role") != "owner":
+            continue
+        files = (row.get("body") or {}).get("attachments") or []
+        if not isinstance(files, list) or not files:
+            continue
+        picked: list[dict[str, str]] = []
+        for entry in files[: launcher.MAX_IMAGES]:
+            path = str((entry or {}).get("path") if isinstance(entry, dict) else entry or "").strip()
+            if not path or any(kept["path"] == path for kept in picked):
+                continue
+            picked.append({"path": path, "url": str((entry or {}).get("url") or "").strip() if isinstance(entry, dict) else ""})
+        return picked
+    return []
+
+
 def _function(name: str, description: str, properties: Mapping[str, Any], required: tuple[str, ...] = ()) -> dict[str, Any]:
     return {
         "type": "function",
@@ -209,8 +397,10 @@ _SLS_PROPERTIES = {
     "service": {"type": "string", "description": "服务名、中文名、公共库或网关"},
     "trace_id": {"type": "string", "description": "traceId，和 keyword 至少给一个"},
     "keyword": {"type": "string", "description": "要搜的词，和 trace_id 至少给一个"},
-    "minutes": {"type": "integer", "description": "往前查多少分钟，默认 30"},
+    "minutes": {"type": "integer", "description": "往前查多少分钟，默认 30；给了 from/to 就不看它"},
     "limit": {"type": "integer", "description": "最多返回多少条，默认 20，最大 50"},
+    "from": {"type": "string", "description": "开始时间，写成 2026-11-26 09:00:00。事项有发生时间时用它，去查那段时间的日志"},
+    "to": {"type": "string", "description": "结束时间，写法同 from。from 和 to 必须成对给出，相隔不能超过 7 天"},
 }
 TOOL_SPECS: dict[str, dict[str, Any]] = {
     "sls_plan": _function("sls_plan", "只验证环境和服务名的路由对不对、查询表达式长什么样，不取日志。查日志前先调它。", _SLS_PROPERTIES, ("service",)),
@@ -284,6 +474,8 @@ def step_label(name: str, args: Mapping[str, Any]) -> str:
     label = TOOL_LABEL.get(name, name)
     if name in ("sls_plan", "sls_logs"):
         parts = [str(args.get("environment") or "prod"), str(args.get("service") or ""), str(args.get("trace_id") or args.get("keyword") or "")]
+        if str(args.get("from") or "").strip() and str(args.get("to") or "").strip():
+            parts.append(f"{args['from']} ~ {args['to']}")
         parts = [part for part in parts if part]
         return f"{label} · " + " · ".join(parts) if parts else label
     if name == "dws_tables":
@@ -348,7 +540,17 @@ class Toolbox:
         if not trace_id and not keyword:
             return {"ok": False, "error": "trace_id 和 keyword 至少要有一个。"}
         minutes, limit = _int(args.get("minutes"), 30, 1, 10080), _int(args.get("limit"), 20, 1, 50)
-        argv = ["--environment", environment, "--service", service, "--minutes", str(minutes), "--limit", str(limit), "--timeout", "90"]
+        # A matter happened at a time of its own; asking for that window is the only way to reach
+        # logs older than the last week, which a count of minutes back from now can never do.
+        start, end = _short(args.get("from"), 40), _short(args.get("to"), 40)
+        if start or end:
+            if not (start and end):
+                return {"ok": False, "error": "from 和 to 必须成对给出。"}
+            argv = ["--environment", environment, "--service", service, "--from", start, "--to", end, "--limit", str(limit), "--timeout", "90"]
+            window = f"{start} ~ {end}"
+        else:
+            argv = ["--environment", environment, "--service", service, "--minutes", str(minutes), "--limit", str(limit), "--timeout", "90"]
+            window = f"{minutes} 分钟"
         if trace_id:
             argv += ["--trace-id", trace_id]
         if keyword:
@@ -356,7 +558,7 @@ class Toolbox:
         if plan:
             argv.append("--plan")
         result = run_script(SLS_SCRIPT, argv, self.config)
-        result.setdefault("detail", f"{environment} · {service} · {minutes} 分钟")
+        result.setdefault("detail", f"{environment} · {service} · {window}")
         return result
 
     def _sls_plan(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -404,26 +606,11 @@ class Toolbox:
         needle = str(args.get("query") or "").strip()
         if not needle:
             return {"ok": False, "error": "要搜什么？"}
-        limit, lowered, hits, scanned = _int(args.get("limit"), 40, 1, 200), needle.lower(), [], 0
-        for path in _walk(root):
-            scanned += 1
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if lowered not in text.lower():
-                continue
-            for number, line in enumerate(text.splitlines(), 1):
-                if lowered in line.lower():
-                    hits.append({
-                        "path": path.relative_to(root).as_posix(),
-                        "line": number,
-                        "text": line.strip()[:300],
-                    })
-                    if len(hits) >= limit:
-                        break
-            if len(hits) >= limit:
-                break
+        if _is_multi_word(needle):
+            return {"ok": False, "error": "一次只搜一个词：类名、方法名、报错文本或关键字；不要用空格或加号把几个词连在一起，请拆开一个一个搜。"}
+        limit = _int(args.get("limit"), 40, 1, 200)
+        index = _code_index(root, self.config.get("data_dir"))
+        hits, scanned = _index_search(root, index, needle, limit) if index else _scan_search(root, needle, limit)
         return {"ok": True, "detail": f"{needle} · {len(hits)} 处", "hits": hits, "scanned": scanned}
 
     def _code_read(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -522,9 +709,16 @@ class Toolbox:
         for row in botstore.items(self.db):
             if row["title"] == title and str((row.get("context") or {}).get("asker") or "") == asker:
                 return {"ok": True, "item": row["number"], "detail": f"已经有这件事了：#{row['number']}", "duplicate": True}
+        context: dict[str, Any] = {"asker": asker} if asker else {}
+        # The pictures the owner sent with this matter travel with the item: the page shows them,
+        # and the locators are shown them as pictures rather than as file names.
+        files = chat_attachments(self.db, self.chat_id)
+        if files:
+            context["screenshots"] = [entry["url"] for entry in files if entry["url"]]
+            context["screenshot_paths"] = [entry["path"] for entry in files]
         item = botstore.create_item(
             self.db, self.bot["id"], self.chat_id, title, description, _short(args.get("done_means"), 500),
-            context={"asker": asker} if asker else None, task_type="debug", made_by="bot",
+            context=context or None, task_type="debug", made_by="bot",
         )
         number = int(item["number"])
         botstore.append(self.db, self.chat_id, "card", None, {"card": "item", "item": number, "title": title, "status": item["status"]})

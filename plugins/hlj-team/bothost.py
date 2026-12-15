@@ -57,7 +57,11 @@ def bot_config(home: Path | str | None = None, environ: Mapping[str, str] | None
         # off never sends; ask leaves the message for the owner to confirm; auto sends what passes the checks.
         "bot_push": launcher._choice_or(pick("HLJ_BOT_PUSH"), ("off", "ask", "auto"), "ask"),
         "bot_timeout": max(30, min(launcher._int_or(pick("HLJ_BOT_TIMEOUT"), 180), 600)),
-        "bot_max_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_MAX_STEPS"), 40), 200)),
+        # The clock decides when a turn wraps up; the step count is only a safety valve against a
+        # bot that never stops, and the soft limit is where it is first told to wrap up.
+        "bot_max_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_MAX_STEPS"), 120), 200)),
+        "bot_soft_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_SOFT_STEPS"), 40), 200)),
+        "bot_wrap_seconds": max(10, min(launcher._int_or(pick("HLJ_BOT_WRAP_SECONDS"), 60), 600)),
         # Test hook: a stub runner, the way the Worker has a stub Worker.
         "bot_runner_script": Path(str(process.get("HLJ_BOT_RUNNER_SCRIPT") or PLUGIN_DIR / "bin" / "botrun.py")).expanduser(),
         "feedback_webhook_env": "HLJ_FEEDBACK_WEBHOOK_URL",
