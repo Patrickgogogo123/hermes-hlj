@@ -9,8 +9,8 @@ Qwen、DS、GLM 各自独立查日志、数仓和代码，各交一份报告；G
 
 > 仓库名里的 hermes 是历史遗留：这套流水线最初挂在 Hermes 下接企业微信消息，现在入口只有面板。
 
-> 不是安装包，也不是 Docker 镜像。就是普通的 GitHub 项目：`git clone -b feat/bots-runner` → `./install.sh` → `./init.sh` → `./start.sh`。
-> bot 小队这条线在 `feat/bots-runner` 分支上；`main` 还是原来的流水线，clone 时要带上分支。
+> 不是安装包，也不是 Docker 镜像。就是普通的 GitHub 项目：`git clone` → `./install.sh` → `./init.sh` → `./start.sh`。
+> bot 小队已经合进默认分支 `main`，直接 clone 就是这条线；开发中的版本在 `feat/bots-runner`。
 
 ## 想做成什么
 
@@ -110,7 +110,7 @@ ZCode、Node、Codex 三行只有原来的流水线用得到；bot 小队直接�
 只看页面不需要安装：`./start.sh` 就能起来。下面是让 bot 小队真的能查的完整步骤。
 
 ```bash
-git clone -b feat/bots-runner https://github.com/Patrickgogogo123/hermes-hlj.git hermes-hlj
+git clone https://github.com/Patrickgogogo123/hermes-hlj.git hermes-hlj
 cd hermes-hlj
 
 ./install.sh                 # 探测本机路径和引擎，写入 ~/.hlj
@@ -119,6 +119,7 @@ cd hermes-hlj
 ./start.sh                   # 前台启动面板：http://127.0.0.1:9120
 ```
 
+想跟开发中的版本，用 `git clone -b feat/bots-runner …`；`main` 是已经合入的稳定点。
 `./init.sh` 只问缺的东西，已经配好的不动；输入时不回显，写进 `~/.hlj/.env`（权限 600），值从不打印。
 它可以从另一台机器的 home 取默认值（`./init.sh --from-home ~/.hlj`），也可以照着某个目录里已有的仓库地址拉代码（`./init.sh --repos-from <dir>`）。
 `./doctor.sh` 回答「这个 home 装好了没有」；`python3 scripts/deploy_check.py` 回答「小队真的查得到东西吗」，退出码 0 表示每个通道都答了话。
