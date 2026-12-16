@@ -28,10 +28,8 @@ BOTS: tuple[dict[str, Any], ...] = (
         "color": "#f8cfa8", "purpose": "在无影云里扫两个反馈群，切成事项并派出去",
     },
     {
-        "id": "qwen", "name": "Qwen", "role": "locator", "model": "MiniMax-M3.1-Flash", "provider": "minimax",
-        # It thinks by default, and a thinking step took 5 to 9 seconds; low effort is the fastest setting it
-        # accepts (thinking:{type:disabled} comes back 400), and a measured step took 2.3 seconds.
-        "params": {"reasoning_effort": "low"}, "color": "#b3dbf4", "purpose": "独立定位：查日志、查数仓、读代码",
+        "id": "qwen", "name": "Qwen", "role": "locator", "model": "qwen3.8-flash", "provider": "dashscope",
+        "params": {"enable_thinking": True, "reasoning_effort": "low"}, "color": "#b3dbf4", "purpose": "独立定位：查日志、查数仓、读代码",
     },
     {
         "id": "ds", "name": "DS", "role": "locator", "model": "deepseek-v4.1-flash-1017", "provider": "dashscope",

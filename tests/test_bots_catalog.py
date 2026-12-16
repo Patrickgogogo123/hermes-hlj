@@ -49,7 +49,7 @@ class TeamTests(unittest.TestCase):
         (home / "qwen" / "bot.json").write_text("not json", encoding="utf-8")
         bots = {bot["id"]: bot for bot in catalog.definitions(config)}
         self.assertEqual((bots["glm54"]["name"], bots["glm54"]["avatar"], bots["glm54"]["model"]), ("裁判长", "⚖️", "glm-9.9"))
-        self.assertEqual(bots["qwen"]["model"], "MiniMax-M3.1-Flash")
+        self.assertEqual(bots["qwen"]["model"], "qwen3.8-flash")
 
     def test_a_model_named_in_the_settings_wins_and_a_malformed_one_is_ignored(self):
         bots = {bot["id"]: bot for bot in catalog.definitions(None, {"HLJ_BOT_DS_MODEL": "deepseek-v9", "HLJ_BOT_M4_MODEL": "bad model; rm -rf"})}
