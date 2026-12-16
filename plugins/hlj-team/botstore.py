@@ -26,12 +26,12 @@ _SCHEMA_VERSION = 1
 STATUSES = ("planned", "working", "waiting", "needs_you", "done", "canceled")
 OPEN_STATUSES = ("planned", "working", "waiting", "needs_you")
 CLOSED_STATUSES = ("done", "canceled")
-# What a bot still owes for an item, and how far it got.
-LINK_ROLES = ("locator", "judge")
+# What a bot still owes for an item, and how far it got. A way out owes an item its delivery: it has a row of its own, under the way out's name.
+LINK_ROLES = ("locator", "judge", "fixer", "outlet")
 LINK_STATES = ("queued", "running", "done", "failed", "skipped")
 FINISHED_LINKS = ("done", "failed", "skipped")
-# What part a turn plays: reading the groups, localizing, judging, or just talking.
-TURN_ROLES = ("intake", "locator", "judge", "talk")
+# What part a turn plays: reading the groups, localizing, judging, fixing, or just talking.
+TURN_ROLES = ("intake", "locator", "judge", "fixer", "talk")
 TURN_STATES = ("queued", "running", "done", "failed", "interrupted")
 LIVE_TURN_STATES = ("queued", "running")
 ORIGINS = ("owner", "flow", "automation")
@@ -675,6 +675,18 @@ def links(path: str | Path, number: int | None = None, bot_id: str | None = None
     with session(path) as conn:
         rows = conn.execute(sql, args).fetchall()
     return [_decode(row, "report") or {} for row in rows]
+
+
+def clear_links(path: str | Path, number: int, states: Iterable[str]) -> int:
+    """Forget how far some nodes got with an item, so that they can be started again. How many were forgotten comes back."""
+    wanted = tuple(states)
+    if not wanted:
+        return 0
+    with session(path) as conn:
+        cursor = conn.execute(
+            f"DELETE FROM item_links WHERE item_number = ? AND state IN ({','.join('?' * len(wanted))})", [int(number), *wanted],
+        )
+        return int(cursor.rowcount or 0)
 
 
 # ---------------------------------------------------------------- asks

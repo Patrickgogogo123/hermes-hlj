@@ -161,7 +161,12 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(config["escalation_threshold"], 0.7)
             self.assertEqual(config["triage_mode"], "auto")
             self.assertEqual(config["publish_mode"], "off")
-            self.assertEqual(sorted(config["triage_providers"]), ["dashscope", "minimax", "zhipu"])
+            self.assertEqual(sorted(config["triage_providers"]), ["anthropic", "dashscope", "deepseek", "google", "minimax", "moonshot", "openai", "xai", "zhipu"])
+            # Each stands for an address that takes the same request, and the name of the variable that holds its key.
+            self.assertEqual(
+                config["triage_providers"]["anthropic"], {"base_url": "https://api.anthropic.com/v1", "auth_env": "ANTHROPIC_API_KEY"},
+            )
+            self.assertTrue(all(spec["base_url"].startswith("https://") and spec["auth_env"].endswith("_API_KEY") for spec in config["triage_providers"].values()))
 
 
 class RequestTest(unittest.TestCase):
@@ -353,7 +358,10 @@ class ReadinessTest(unittest.TestCase):
 
     def test_a_configured_zcode_is_the_engine_and_nothing_is_missing(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hlj-ready-") as tmp:
-            state = launcher.readiness(self.files(Path(tmp)))
+            config = self.files(Path(tmp))
+            # The key is asked of the process, not of the config: say it is there, whatever this machine holds.
+            with mock.patch.dict(os.environ, {launcher.SLS_KEY_ENV: "present"}):
+                state = launcher.readiness(config)
         self.assertEqual(state, {"engine": "zcode", "ready": True, "problems": [], "warnings": []})
 
     def test_without_a_model_configuration_zcode_is_skipped_for_codex(self) -> None:

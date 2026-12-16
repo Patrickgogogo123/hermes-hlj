@@ -22,6 +22,8 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
+import botgitlab  # noqa: E402
+import botgraph  # noqa: E402
 import launcher  # noqa: E402
 import botstore  # noqa: E402
 import botview  # noqa: E402
@@ -30,7 +32,7 @@ from bots import catalog  # noqa: E402
 PUBLIC = ("id", "name", "role", "model", "provider", "color", "avatar", "purpose")
 MAX_MESSAGE = 4000
 # A turn waiting for a process that was never noted is given this long before it is closed as never started.
-QUEUED_GRACE_SECONDS = 120
+QUEUED_GRACE_SECONDS = 45
 
 
 def bot_config(home: Path | str | None = None, environ: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -73,14 +75,23 @@ def bot_config(home: Path | str | None = None, environ: Mapping[str, str] | None
     return config
 
 
-def bots(config: dict[str, Any]) -> list[dict[str, Any]]:
+def library(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every bot there is: the shipped ones with the home's say over them, and the ones made on the page."""
     return catalog.definitions(config)
+
+
+def bots(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """The team as it stands on the flow, in the order the flow keeps them. A bot only in the library is not at work."""
+    known = catalog.by_id(library(config))
+    return [known[node["id"]] for node in botgraph.load(config)["nodes"] if node["id"] in known]
 
 
 def public(bot: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
     """What the page may know about a bot."""
     shown = {key: bot.get(key) for key in PUBLIC}
     shown["soul"] = bot.get("soul") or ""
+    # Which kinds of item it takes, when it was said to take only some.
+    shown["types"] = [str(kind) for kind in bot.get("types") or []]
     shown["home"] = str(Path(config["bots_root"]) / bot["id"]) if config else ""
     # Which variable holds this bot's key, and whether it is set: never the value.
     provider = (config or {}).get("triage_providers", {}).get(bot.get("provider") or "", {})
@@ -102,10 +113,10 @@ def item_dir(config: dict[str, Any], number: int) -> Path:
 
 
 def ensure(config: dict[str, Any]) -> None:
-    """The folders a turn writes to, private to this user, and a home chat for every bot."""
+    """The folders a turn writes to, private to this user, and a home chat for every bot there is."""
     for path in (Path(config["items_root"]), Path(config["bots_root"]), Path(config["data_dir"]) / "logs"):
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    team = bots(config)
+    team = library(config)
     for bot in team:
         home = Path(config["bots_root"]) / bot["id"]
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -172,7 +183,8 @@ def say(
     files = files[:launcher.MAX_IMAGES]
     if not words and not files:
         return {"ok": False, "error": "先写点什么，或者附一张图。"}
-    team = {bot["id"]: bot for bot in bots(config)}
+    # A bot that is only in the library can still be spoken to: about an item it had a hand in before it was taken off the flow.
+    team = {bot["id"]: bot for bot in library(config)}
     bot = team.get(bot_id)
     if bot is None:
         return {"ok": False, "error": "没有这个 bot。"}
@@ -219,7 +231,7 @@ def answer(config: dict[str, Any], ask_id: str, choice: int | None = None, text:
     if not words:
         return {"ok": False, "error": "选一个选项，或者写下你的回答。"}
     botstore.resolve_ask(db, ask_id, "answered", {"option": picked, "text": words[:MAX_MESSAGE]})
-    bot = {bot["id"]: bot for bot in bots(config)}.get(row["bot_id"])
+    bot = {bot["id"]: bot for bot in library(config)}.get(row["bot_id"])
     chat_row = botstore.chat(db, row["chat_id"])
     if bot is None or chat_row is None:
         return {"ok": True, "ask_id": ask_id, "started": False}
@@ -336,15 +348,28 @@ def reap(config: dict[str, Any]) -> list[dict[str, Any]]:
     return ended
 
 
+def _asks_owner(db: Path, link: Mapping[str, Any]) -> bool:
+    """Whether the way out of one link is waiting on a question of the owner's that is still open."""
+    number = int(link["item_number"])
+    item = botstore.item(db, number) or {}
+    asked = str(((item.get("context") or {}).get("outlet_asks") or {}).get(str(link["bot_id"])) or "")
+    return bool(asked) and any(str(ask["id"]) == asked for ask in botstore.asks(db, item_number=number, status="open"))
+
+
 def _close_links_without_turn(config: Mapping[str, Any], db: Path) -> None:
     """Fail the links that are still at work with no turn behind them.
 
     A link is opened when the turn is made, so one that is left at work long
     after its turn ended belongs to a bot that will never hand anything in.
+
+    A way out is not swept while it waits for the owner to say whether it may send: it has no turn of its own, and
+    the owner may take as long as they like. One left at work with no question open is swept like any other.
     """
     at_work = {(turn.get("item_number"), turn["bot_id"], str(turn.get("role") or "")) for turn in botstore.turns(db)}
     for link in botstore.links(db, states=("queued", "running")):
         if (link["item_number"], link["bot_id"], link["role"]) in at_work:
+            continue
+        if link["role"] == "outlet" and _asks_owner(db, link):
             continue
         if _age(link.get("dispatch_at")) < QUEUED_GRACE_SECONDS:
             continue
@@ -360,7 +385,7 @@ def readiness(config: dict[str, Any]) -> dict[str, Any]:
     without = [bot["name"] for bot in team if not public(bot, config)["has_key"]]
     problems: list[str] = []
     if len(without) == len(team):
-        problems.append("五个 bot 都没有配置模型密钥")
+        problems.append(f"{botview.count_word(len(team))}个 bot 都没有配置模型密钥")
     warnings: list[str] = []
     if without and len(without) < len(team):
         warnings.append("没有密钥、暂时不能干活的有：" + "、".join(without))
@@ -368,7 +393,16 @@ def readiness(config: dict[str, Any]) -> dict[str, Any]:
         warnings.append("本机没有日志查询密钥，定位 bot 查不了 SLS")
     if not launcher.has_code_snapshots(config.get("repository_root")):
         warnings.append("没有代码快照，定位 bot 只能依据日志")
-    webhooks = [name for name in (config["feedback_webhook_env"], config["deep_webhook_env"]) if not str(config["values"].get(name) or "").strip()]
-    if webhooks:
-        warnings.append("没有配置群机器人地址，裁定结果推不回群")
+    values = config.get("values") or {}
+    ways = {botgraph.way_of(node) for node in botgraph.load(config)["nodes"] if botgraph.way_of(node)}
+    if not ways:
+        # A flow with no way out pushes the two drafts to the two groups, as it always did.
+        if any(not str(values.get(name) or "").strip() for name in (config["feedback_webhook_env"], config["deep_webhook_env"])):
+            warnings.append("没有配置群机器人地址，裁定结果推不回群")
+    else:
+        # What the ways out on the flow still need, said by the name of the variable that holds it.
+        if "webhook" in ways and not any(str(values.get(env) or "").strip() for env in botgraph.WEBHOOK_ENVS):
+            warnings.append(f"没有配置群机器人地址（{botgraph.WEBHOOK_ENVS[0]}），出口「{botview.OUTLET_NAME['webhook']}」送不出去")
+        if "gitlab" in ways and not str(values.get(botgitlab.TOKEN_ENV) or "").strip():
+            warnings.append(f"没有配置 {botgitlab.TOKEN_ENV}，出口「{botview.OUTLET_NAME['gitlab']}」建不了合并请求")
     return {"ready": not problems, "problems": problems, "warnings": warnings, "push": config["bot_push"]}

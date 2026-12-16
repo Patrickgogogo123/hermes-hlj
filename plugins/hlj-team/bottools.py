@@ -2,9 +2,10 @@
 """What a bot can do with its hands: read logs, read the warehouse, read code, hand in its work.
 
 Every tool only reads the outside world: the scripts it runs query, and the
-only things written are rows in the bots' own store. A tool answers with a
-plain dict that is safe to put in a journal row and in a model's message; no
-credential, no provider body and no absolute path is in one.
+only things written are rows in the bots' own store. The one exception is the
+fixer's, which write into the working copy made for one item and nowhere else.
+A tool answers with a plain dict that is safe to put in a journal row and in a
+model's message; no credential, no provider body and no absolute path is in one.
 """
 
 from __future__ import annotations
@@ -22,9 +23,11 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
+import botfix
 import botflow
 import botstore
 import launcher
+from bots import catalog
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 SLS_SCRIPT = PLUGIN_DIR / "skills" / "sls-log-query" / "scripts" / "agent_scope_sls_query.py"
@@ -319,7 +322,7 @@ def _inside(root: Path, relative: Any) -> Path | None:
     try:
         resolved = (root / candidate).resolve()
         resolved.relative_to(root.resolve())
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None
     return resolved
 
@@ -480,15 +483,17 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "options": {"type": "array", "items": {"type": "string"}, "description": "给主人的选项，可省略"},
         "recommended": {"type": "integer", "description": "推荐第几个选项，从 0 开始"},
     }, ("question",)),
-    "submit_verdict": _function("submit_verdict", "交出裁定和两段稿子。交了就结束这一轮。", {
-        "decision": {"type": "string", "description": "裁定：采信某个定位员的结论，或证据不足、判不了"},
-        "chosen": {"type": "array", "items": {"type": "string"}, "description": "采信了哪些定位员：qwen、ds、glm"},
+    "submit_verdict": _function("submit_verdict", "交出裁定和稿子。交了就结束这一轮。排障：给研发的报告写清根因、位置、证据，问题在代码里就写 repo；使用咨询：给同事的摘要就是答案；需求：必须写 spec。", {
+        "decision": {"type": "string", "description": "裁定：采信上游某个 bot 的结论，或证据不足、判不了"},
+        "chosen": {"type": "array", "items": {"type": "string"}, "description": "采信了哪些上游 bot 的结论：填它们的 id"},
         "summary": {"type": "string", "description": "一句话结论"},
         "reasoning": {"type": "string", "description": "凭什么采信：哪条证据对得上"},
         "confidence": {"type": "number", "description": "0 到 1"},
         "feedback": {"type": "string", "description": "给提问同事看的摘要：不写内部标识，不写操作步骤"},
         "report": {"type": "string", "description": "给研发看的报告：结论、位置、证据"},
-        "insufficient": {"type": "boolean", "description": "三份报告都判不了：缺的是同一样东西。判资料不足时为 true"},
+        "spec": {"type": "string", "description": "需求类事项的规格说明（Markdown）：背景、要做成什么、验收标准。需求类事项必填"},
+        "repo": {"type": "string", "description": "排障类事项：出问题的仓库在代码快照里的目录，如 limao/order。问题在代码里时要填，修复靠它找到要改的地方"},
+        "insufficient": {"type": "boolean", "description": "上游的报告都判不了：缺的是同一样东西。判资料不足时为 true"},
         "missing": {
             "type": "array",
             "items": {
@@ -500,21 +505,46 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 },
                 "required": ["what"],
             },
-            "description": "汇总三份报告的缺口。判资料不足时至少一条",
+            "description": "汇总上游报告的缺口。判资料不足时至少一条",
         },
     }, ("decision", "summary", "feedback", "report")),
-    "make_item": _function("make_item", "把同事反馈的一件事建成一个事项，并派给三个定位员。同一件事只建一次。", {
+    "make_item": _function("make_item", "把同事反馈的一件事建成一个事项，并派给流程里排在你下面的 bot。同一件事只建一次。", {
         "title": {"type": "string", "description": "一句话说清是什么事"},
         "description": {"type": "string", "description": "原话、截图里看到的内容、发生的时间"},
         "done_means": {"type": "string", "description": "做到什么算查完"},
         "asker": {"type": "string", "description": "提问的同事"},
+        "task_type": {
+            "type": "string", "enum": list(catalog.TASK_TYPES),
+            "description": "事项是哪一类：debug 排障（出了故障、报错、结果不对，要查根因）；consultation 使用咨询（问怎么用、某个功能是什么意思）；"
+                           "requirement 需求（希望新增或改动功能）",
+        },
     }, ("title", "description")),
+    "fix_read": _function("fix_read", "读工作副本里的一个文件的一段。", {
+        "path": {"type": "string", "description": "工作副本里的相对路径"},
+        "start": {"type": "integer", "description": "从第几行开始，默认 1"},
+        "count": {"type": "integer", "description": "读多少行，默认 120，最多 400"},
+    }, ("path",)),
+    "fix_edit": _function("fix_edit", "改工作副本里的一个文件：把 old 那几行原样换成 new。old 要和文件里一字不差，并且只出现一次。", {
+        "path": {"type": "string", "description": "工作副本里的相对路径"},
+        "old": {"type": "string", "description": "要被换掉的几行，原样照抄"},
+        "new": {"type": "string", "description": "换上去的内容"},
+    }, ("path", "old", "new")),
+    "fix_write": _function("fix_write", "在工作副本里新建一个文件，或整个覆盖一个已有的文件。", {
+        "path": {"type": "string", "description": "工作副本里的相对路径"},
+        "content": {"type": "string", "description": "文件的全部内容"},
+    }, ("path", "content")),
+    "fix_diff": _function("fix_diff", "看工作副本里到现在改了哪些文件、每个文件改了什么。", {}),
+    "submit_fix": _function("submit_fix", "交出修复。交了就结束这一轮。", {
+        "summary": {"type": "string", "description": "改了什么、为什么这样改能解决问题"},
+        "tests": {"type": "string", "description": "验证情况。你没有跑测试，就如实写「没有跑测试」"},
+    }, ("summary",)),
 }
 # What each part of a turn may hold. A bot talking in its own chat reads and asks; only
 # the bot that owes an item hands one in.
 TOOLS_BY_ROLE: dict[str, tuple[str, ...]] = {
     "locator": ("sls_plan", "sls_logs", "dws_tables", "dws_schema", "dws_query", "code_search", "code_read", "submit_report", "ask_owner"),
     "judge": ("submit_verdict", "ask_owner"),
+    "fixer": ("fix_read", "fix_edit", "fix_write", "fix_diff", "submit_fix", "ask_owner"),
     "intake": ("make_item", "ask_owner"),
     "talk": ("sls_plan", "sls_logs", "dws_tables", "dws_schema", "dws_query", "code_search", "code_read", "ask_owner"),
 }
@@ -522,6 +552,7 @@ TOOL_LABEL: dict[str, str] = {
     "sls_plan": "确认服务名", "sls_logs": "查日志", "dws_tables": "列数仓表", "dws_schema": "看表结构",
     "dws_query": "查数仓", "code_search": "搜代码", "code_read": "读代码", "submit_report": "交报告",
     "ask_owner": "向主人提问", "submit_verdict": "交裁定", "make_item": "建事项",
+    "fix_read": "读工作副本", "fix_edit": "改代码", "fix_write": "写文件", "fix_diff": "看改动", "submit_fix": "交修复",
 }
 
 
@@ -546,6 +577,8 @@ def step_label(name: str, args: Mapping[str, Any]) -> str:
         return f"{label} · {args.get('path') or ''}"
     if name == "make_item":
         return f"{label} · {_short(args.get('title'), 40)}"
+    if name in ("fix_read", "fix_edit", "fix_write"):
+        return f"{label} · {args.get('path') or ''}"
     return label
 
 
@@ -741,15 +774,22 @@ class Toolbox:
             "report": str(args.get("report") or "").strip()[:6000],
         }
         drafts["errors"] = check_drafts(drafts)
+        # A wish is answered with a specification; a bug in code names the repository it is in, for whoever fixes it.
+        spec, repo = str(args.get("spec") or "").strip()[:20000], _short(args.get("repo"), 120).replace("\\", "/").strip("/")
+        if str(self.item.get("task_type") or "debug") == "requirement" and not spec:
+            return {"ok": False, "error": "这是需求类事项：要把规格说明写进 spec（背景、要做成什么、验收标准）。"}
         verdict = {
             "decision": _short(args.get("decision"), 200),
-            "chosen": [_short(item, 20) for item in chosen][:3] if isinstance(chosen, list) else [],
+            # Every bot it found worth following is named: a flow may have far more above a judge than the three it ships with.
+            "chosen": [_short(item, 20) for item in chosen][:12] if isinstance(chosen, list) else [],
             "summary": _short(args.get("summary"), 800),
             "reasoning": _short(args.get("reasoning"), 1500),
             "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
             "insufficient": insufficient,
             "missing": missing,
             "drafts": drafts,
+            "spec": spec,
+            "repo": repo,
         }
         if not verdict["decision"] or not verdict["summary"]:
             return {"ok": False, "error": "裁定至少要写结论和一句话说明。"}
@@ -760,7 +800,7 @@ class Toolbox:
         botstore.set_link(self.db, self.number, self.bot["id"], "judge", self.chat_id, "done", verdict)
         self.finished = True
         self.outcome = f"裁定：{verdict['summary']}"
-        pushed = botflow.decide_push(self.config, self.number, verdict)
+        pushed = botflow.decide_push(self.config, self.number, verdict, judge=str(self.bot["id"]))
         return {"ok": True, "detail": verdict["summary"], "verdict": verdict, "push": pushed}
 
     def _make_item(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -779,16 +819,123 @@ class Toolbox:
         if files:
             context["screenshots"] = [entry["url"] for entry in files if entry["url"]]
             context["screenshot_paths"] = [entry["path"] for entry in files]
+        # What kind of matter it is decides where it comes out; one that was not said to be anything is a bug.
+        said = str(args.get("task_type") or "debug")
         item = botstore.create_item(
             self.db, self.bot["id"], self.chat_id, title, description, _short(args.get("done_means"), 500),
-            context=context or None, task_type="debug", made_by="bot",
+            context=context or None, task_type=said if said in catalog.TASK_TYPES else "debug", made_by="bot",
         )
         number = int(item["number"])
         botstore.append(self.db, self.chat_id, "card", None, {"card": "item", "item": number, "title": title, "status": item["status"]})
-        botstore.set_status(self.db, number, "working", {"kind": "bot", "bot": self.bot["id"]}, note="派给三个定位员")
-        started = botflow.dispatch(self.config, number)
+        # The item goes down the flow from the bot that made it: whoever is wired in below this one gets its turn.
+        botstore.set_status(self.db, number, "working", {"kind": "bot", "bot": self.bot["id"]}, note="派出去了")
+        started = botflow.dispatch(self.config, number, from_bot=str(self.bot["id"]))
         self.outcome = f"已建事项 #{number}：{title}"
         return {"ok": True, "item": number, "detail": f"#{number} · {title}", "dispatched": started}
+
+
+    # ------------------------------------------------------------ the fixer's working copy
+
+    def _work(self) -> Path | None:
+        """Where this item's working copy is, as the flow wrote it on the item before the fixer's turn. None when there is none."""
+        context = self.item.get("context") if self.item else None
+        work = context.get("work") if isinstance(context, Mapping) else None
+        return Path(str(work["work"])) if isinstance(work, Mapping) and work.get("work") else None
+
+    def _no_work(self) -> dict[str, Any]:
+        return {"ok": False, "error": "这件事没有工作副本。"}
+
+    def _fix_read(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        work = self._work()
+        if work is None:
+            return self._no_work()
+        try:
+            page = botfix.read(work, args.get("path"), _int(args.get("start"), 1, 1, 10**7), _int(args.get("count"), 120, 1, 400))
+        except botfix.FixError as exc:
+            return {"ok": False, "error": exc.message}
+        return {"ok": True, **page, "text": "\n".join(f"{page['start'] + index}: {line}" for index, line in enumerate(page["lines"]))}
+
+    def _fix_edit(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        work = self._work()
+        if work is None:
+            return self._no_work()
+        path = botfix.inside(work, args.get("path"))
+        if path is None or not path.is_file():
+            return {"ok": False, "error": "工作副本里没有这个文件。路径要从工作副本里写起，不能带 .git。"}
+        old, new = str(args.get("old") or ""), str(args.get("new") or "")
+        if not old:
+            return {"ok": False, "error": "old 要写上要被换掉的几行。"}
+        try:
+            # The bytes as they are: read_text would turn a Windows line end into a plain one, and writing that back
+            # would show every line of the file as changed.
+            text = path.read_bytes().decode("utf-8")
+        except (UnicodeDecodeError, OSError):
+            return {"ok": False, "error": "这个文件不是 UTF-8 文本，改不了。"}
+        found = text.count(old)
+        if found != 1 and "\r\n" in text and "\n" in old.replace("\r\n", "\n"):
+            # The file holds Windows line ends, which fix_read does not show: the same lines are matched as the file keeps them.
+            crlf_old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+            if text.count(crlf_old) == 1:
+                old, new, found = crlf_old, new.replace("\r\n", "\n").replace("\n", "\r\n"), 1
+        if found != 1:
+            # An edit that lands in more than one place, or in none, is refused rather than guessed at.
+            return {"ok": False, "error": "要换的那几行在工作副本里没找到，请照文件原样抄。" if not found else f"要换的那几行出现了 {found} 次，请多带几行上下文，让它只出现一次。"}
+        try:
+            written = botfix.write(work, args.get("path"), text.replace(old, new, 1))
+        except botfix.FixError as exc:
+            return {"ok": False, "error": exc.message}
+        return {"ok": True, **written, "replaced": 1}
+
+    def _fix_write(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        work = self._work()
+        if work is None:
+            return self._no_work()
+        try:
+            return {"ok": True, **botfix.write(work, args.get("path"), args.get("content"))}
+        except botfix.FixError as exc:
+            return {"ok": False, "error": exc.message}
+
+    def _fix_diff(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        work = self._work()
+        if work is None:
+            return self._no_work()
+        try:
+            files = botfix.changes(work)
+        except botfix.FixError as exc:
+            return {"ok": False, "error": exc.message}
+        done = subprocess.run(["git", "-C", str(work), "diff", "--no-color"], capture_output=True, text=True, timeout=30, check=False)
+        return {
+            "ok": True, "files": [{"path": entry["path"], "status": entry["status"]} for entry in files],
+            "diff": (done.stdout or "")[-MAX_TOOL_TEXT:],
+        }
+
+    def _submit_fix(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        work = self._work()
+        if self.number is None:
+            return {"ok": False, "error": "这一轮没有关联事项。"}
+        if work is None:
+            return self._no_work()
+        summary = _short(args.get("summary"), 4000)
+        if not summary:
+            return {"ok": False, "error": "修复摘要要写清改了什么、为什么这样改。"}
+        try:
+            files = botfix.changes(work)
+        except botfix.FixError as exc:
+            return {"ok": False, "error": exc.message}
+        # Only the names travel with the item: what the files hold is read from the copy again when the merge request is made.
+        kept = [{"path": entry["path"], "status": entry["status"]} for entry in files]
+        if not kept:
+            return {"ok": False, "error": "工作副本里还没有改动。用 fix_edit 或 fix_write 改了再交。"}
+        unreadable = [entry["path"] for entry in files if entry.get("binary") or entry.get("oversize")]
+        if unreadable:
+            return {"ok": False, "error": "这些文件不是文本，或者太大了，带不进合并请求：" + "、".join(unreadable[:5])}
+        fix = {"summary": summary, "tests": _short(args.get("tests"), 500) or "没有跑测试", "files": kept}
+        botstore.add_event(self.db, self.number, "fix", {"kind": "bot", "bot": self.bot["id"]}, fix)
+        botstore.set_item(self.db, self.number, context={"fix": fix})
+        botstore.set_link(self.db, self.number, self.bot["id"], "fixer", self.chat_id, "done", fix)
+        self.finished = True
+        self.outcome = f"修复交了：{_short(summary, 120)}"
+        return {"ok": True, "detail": summary[:200], "fix": fix}
 
 
 _HANDLERS: dict[str, Callable[[Toolbox, Mapping[str, Any]], dict[str, Any]]] = {
@@ -803,4 +950,9 @@ _HANDLERS: dict[str, Callable[[Toolbox, Mapping[str, Any]], dict[str, Any]]] = {
     "ask_owner": Toolbox._ask,
     "submit_verdict": Toolbox._submit_verdict,
     "make_item": Toolbox._make_item,
+    "fix_read": Toolbox._fix_read,
+    "fix_edit": Toolbox._fix_edit,
+    "fix_write": Toolbox._fix_write,
+    "fix_diff": Toolbox._fix_diff,
+    "submit_fix": Toolbox._submit_fix,
 }

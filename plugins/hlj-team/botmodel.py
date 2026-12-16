@@ -53,8 +53,12 @@ def _post(url: str, key: str, payload: dict[str, Any], timeout: int) -> dict[str
 
 
 def _payload(model: str, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None,
-             params: Mapping[str, Any] | None, force: str | None = None) -> dict[str, Any]:
-    payload: dict[str, Any] = {"model": model, "messages": list(messages), "max_tokens": ANSWER_TOKENS}
+             params: Mapping[str, Any] | None, force: str | None = None, budget: str = "max_tokens") -> dict[str, Any]:
+    # A model's room to answer is asked for under one of two names; a provider that refuses the first takes the second.
+    params = dict(params) if params else {}
+    if budget != "max_tokens" and "max_tokens" in params:
+        params[budget] = params.pop("max_tokens")
+    payload: dict[str, Any] = {"model": model, "messages": list(messages), budget: ANSWER_TOKENS}
     if tools:
         payload["tools"] = list(tools)
         # A turn that has run out of budget must hand its work in: the tool is named, so the
@@ -93,8 +97,6 @@ def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequen
         tries = [(None, force)] if params else []
         tries += [(params, None)] if force else []
         tries += [(None, None)] if params and force else []
-        if not tries:
-            raise
         for kept_params, kept_force in tries:
             try:
                 value = _post(url, key, _payload(model, messages, tools, kept_params, kept_force), timeout)
@@ -103,7 +105,14 @@ def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequen
                 if retry_exc.code != "HTTP_400":
                     raise
         else:
-            raise exc
+            # Nothing the model has to say was the trouble: the newest reasoning models count the room to answer
+            # under another name, and refuse the one everyone else takes.
+            try:
+                value = _post(url, key, _payload(model, messages, tools, params, force, "max_completion_tokens"), timeout)
+            except ModelError as retry_exc:
+                if retry_exc.code != "HTTP_400":
+                    raise
+                raise exc from None
     choices = value.get("choices")
     message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
     if not isinstance(message, dict):

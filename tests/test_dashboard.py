@@ -45,6 +45,8 @@ def load(relative: str) -> types.ModuleType:
 dashboard = load("plugins/hlj-team/dashboard.py")
 launcher, botstore, bothost = dashboard.launcher, dashboard.botstore, dashboard.bothost
 store = load("plugins/hlj-team/store.py")
+# The flow engine is the one the panel reaches for, under its own name: a panel call and a test call must move the same item.
+botflow = importlib.import_module("botflow")
 
 # A Worker that behaves like the real one as far as the task record goes, and does nothing else.
 STUB_WORKER = r'''import json, os, sys, time
@@ -99,9 +101,18 @@ botstore.finish_turn(db, turn_id, "done")
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 IDENTITY = {"platform": "panel", "chat_id": "panel", "chat_type": "dm", "user_id": "测试"}
 QUESTION = {"question": "订单 C33012184nODXv2 付款失败", "task_type": "debug", "environment": "prod", "service": "order", "keyword": "C33012184nODXv2", "minutes": 60, "limit": 20}
+# The five bots that were the whole team before there was a fixer; the team and the flow as they ship now.
 TEAM = ["m4", "qwen", "ds", "glm", "glm54"]
+SHIPPED = [*TEAM, "fixer", "outwebhook", "outgitlab", "outspec"]
+SHIPPED_ROLES = ["intake", "locator", "locator", "locator", "judge", "fixer", "outlet", "outlet", "outlet"]
+SHIPPED_LINES = [("m4", "qwen"), ("m4", "ds"), ("m4", "glm"), ("qwen", "glm54"), ("ds", "glm54"), ("glm", "glm54")]
+DRAWN_LINES = [*SHIPPED_LINES, ("glm54", "fixer"), ("glm54", "outwebhook"), ("glm54", "outspec"), ("glm54", "outgitlab"), ("fixer", "outgitlab")]
+STARTED = lambda config, turn_id: {"ok": True, "turn_id": turn_id}  # noqa: E731 - what starting a turn answers when it starts
 # What this machine has configured must not colour a test: a home of the test's own is all it sees.
-SETTINGS = ("ZHIPU_API_KEY", "MINIMAX_API_KEY", "DASHSCOPE_API_KEY", "HLJ_BOT_PUSH", "HLJ_FEEDBACK_WEBHOOK_URL", "HLJ_DEEP_WEBHOOK_URL")
+SETTINGS = (
+    "ZHIPU_API_KEY", "MINIMAX_API_KEY", "DASHSCOPE_API_KEY", "HLJ_BOT_PUSH", "HLJ_FEEDBACK_WEBHOOK_URL", "HLJ_DEEP_WEBHOOK_URL",
+    "GITLAB_TOKEN", "HLJ_GITLAB_HOST", "HLJ_GITLAB_API",
+)
 
 
 def multipart(files: list[tuple[str, str, bytes]]) -> tuple[bytes, str]:
@@ -295,6 +306,27 @@ class PageTest(PanelCase):
         checked = subprocess.run(["node", "--check", "-"], input=script, text=True, capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_every_call_carries_the_panels_marker_even_with_headers_of_its_own(self) -> None:
+        # A call that brought its own headers once replaced the marker with them, and every button on
+        # the page that changed anything was refused with 403.
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        script = re.search(r"<script>(.*?)</script>", self.page(), re.S).group(1)
+        api = re.search(r"^const api=.*$", script, re.M).group(0)
+        check = (
+            "let seen = null;"
+            "global.fetch = async (url, options) => { seen = options; return { ok: true, json: async () => ({ ok: true }) }; };\n"
+            + api
+            + "\n(async () => {"
+            "  await api('/api/state');"
+            "  if (seen.headers['X-HLJ-Panel'] !== '1' || seen.cache !== 'no-store') throw new Error('a read lost its marker');"
+            "  await api('/api/x', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });"
+            "  if (seen.headers['X-HLJ-Panel'] !== '1' || seen.headers['Content-Type'] !== 'application/json' || seen.method !== 'POST') throw new Error('a write lost its marker');"
+            "})().catch((error) => { console.error(error.message); process.exit(1); });\n"
+        )
+        checked = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_the_api_answers_json_that_is_never_cached(self) -> None:
         with urllib.request.urlopen(self.panel.origin + "/api/state", timeout=10) as response:
             self.assertTrue(response.headers.get_content_type().startswith("application/json"))
@@ -312,14 +344,14 @@ class SideTest(PanelCase):
     def test_an_empty_home_is_empty_not_an_error(self) -> None:
         code, state = self.panel.get("/api/state")
         self.assertEqual(code, 200)
-        self.assertEqual([bot["id"] for bot in state["bots"]], TEAM)
+        self.assertEqual([bot["id"] for bot in state["bots"]], [*TEAM, "fixer"])
         self.assertTrue(all((bot["status"], bot["place"], bot["needs_you"], bot["line"]) == ("idle", None, 0, bot["purpose"]) for bot in state["bots"]))
         self.assertEqual((state["items"], state["counts"]), ([], {"needs_you": 0, "working": 0, "waiting": 0, "planned": 0}))
         self.assertEqual(state["source"], {"kind": "live", "home": str(self.home.home)})
         self.assertEqual(state["bots"][0]["avatar_src"], "/api/avatars/m4")
         # Nothing is configured here: the page says so by name, and a push waits for the owner's word.
         self.assertEqual(set(state["ready"]), {"ready", "problems", "warnings", "push"})
-        self.assertEqual((state["ready"]["ready"], state["ready"]["problems"], state["ready"]["push"]), (False, ["五个 bot 都没有配置模型密钥"], "ask"))
+        self.assertEqual((state["ready"]["ready"], state["ready"]["problems"], state["ready"]["push"]), (False, ["六个 bot 都没有配置模型密钥"], "ask"))
         self.assertTrue(any("代码快照" in warning for warning in state["ready"]["warnings"]))
         self.assertTrue(any("群机器人地址" in warning for warning in state["ready"]["warnings"]))
         # A bot's chat opens empty before anything was ever said in it.
@@ -350,7 +382,9 @@ class SideTest(PanelCase):
         code, view = self.panel.get("/api/bots/m4")
         self.assertEqual((code, view["bot"]["name"], view["bot"]["role"], view["bot"]["model"]), (200, "M4", "intake", "MiniMax-M4"))
         # The key is named, and whether it is there; its value never leaves the process.
-        self.assertEqual(set(view["bot"]), {"id", "name", "role", "model", "provider", "color", "avatar", "purpose", "soul", "home", "key_name", "has_key"})
+        self.assertEqual(set(view["bot"]), {"id", "name", "role", "model", "provider", "color", "avatar", "purpose", "soul", "home", "key_name", "has_key", "types"})
+        # Which kinds of item it takes is said too: nothing for a bot that takes them all, the kinds for one that takes some.
+        self.assertEqual((view["bot"]["types"], self.panel.get("/api/bots/fixer")[1]["bot"]["types"]), ([], ["debug"]))
         self.assertEqual((view["bot"]["key_name"], view["bot"]["has_key"], view["bot"]["home"]), ("MINIMAX_API_KEY", False, str(Path(self.home.bot_config()["bots_root"]) / "m4")))
         self.assertIn("## How I work", view["bot"]["soul"])
         self.assertEqual([(chat["id"], chat["kind"]) for chat in view["chats"]], [("home-m4", "home")])
@@ -369,10 +403,13 @@ class AvatarTest(PanelCase):
         super().setUp()
         self.panel = self.use_panel()
 
-    def test_a_bot_without_a_picture_has_its_initial_and_a_picture_is_served_as_itself(self) -> None:
+    def test_a_bot_wears_its_models_vendors_mark_and_a_picture_is_served_as_itself(self) -> None:
         code, body, headers = self.panel.raw("GET", "/api/avatars/m4")
         self.assertEqual((code, headers.get("Content-Type")), (200, "image/svg+xml"))
-        self.assertIn(b">M</text>", body)
+        # M4 runs MiniMax-M4: it wears MiniMax's mark on a white tile, and no initial any more.
+        self.assertIn(b"hlj-minimax-0", body)
+        self.assertIn(b'fill="#ffffff"', body)
+        self.assertNotIn(b"<text", body)
         # A picture opened on its own must not be able to run anything there.
         self.assertEqual(headers.get("Content-Security-Policy"), "default-src 'none'; style-src 'unsafe-inline'")
         assets = Path(self.home.bot_config()["bots_root"]) / "assets"
@@ -382,11 +419,21 @@ class AvatarTest(PanelCase):
         self.assertEqual((code, body, headers.get("Content-Type")), (200, PNG, "image/png"))
         self.assertEqual(self.panel.get("/api/avatars/nobody")[0], 404)
 
+    def test_a_bot_whose_models_maker_is_not_known_keeps_its_initial(self) -> None:
+        self.panel.post("/api/bots/qwen/settings", {"model": "mystery-7"})
+        body = self.panel.raw("GET", "/api/avatars/qwen")[1]
+        self.assertIn(b">M</text>", body)
+        # Whichever vendor made the model, the mark follows the model and not the name its owner gave.
+        self.panel.post("/api/bots/qwen/settings", {"model": "gpt-6.3-astra", "name": "小 Q"})
+        body = self.panel.raw("GET", "/api/avatars/qwen")[1]
+        self.assertNotIn(b"<text", body)
+        self.assertIn(b'fill="#ffffff"', body)
+
     def test_a_picture_named_in_a_bots_settings_is_taken_only_from_the_assets_folder(self) -> None:
         config = self.home.bot_config()
         (config["data_dir"] / "secret.png").write_bytes(PNG)
         (config["bots_root"] / "m4").mkdir(parents=True)
-        (config["bots_root"] / "m4" / "bot.json").write_text(json.dumps({"name": "小蜜蜂", "avatar": "../secret.png"}), encoding="utf-8")
+        (config["bots_root"] / "m4" / "bot.json").write_text(json.dumps({"name": "小蜜蜂", "avatar": "../secret.png", "model": "mystery-7"}), encoding="utf-8")
         bots = {bot["id"]: bot for bot in self.panel.get("/api/state")[1]["bots"]}
         self.assertEqual(bots["m4"]["name"], "小蜜蜂")
         code, body, _ = self.panel.raw("GET", "/api/avatars/m4")
@@ -586,7 +633,7 @@ class ItemTest(PanelCase):
         self.assertEqual((view["reports"], view["judge"], view["verdict"], view["asks"]), ([], None, None, []))
         self.assertEqual([(line["who"], line["line"]) for line in view["timeline"]], [("M4", "M4 建了这件事")])
         listing = self.panel.get("/api/state")[1]["items"]
-        self.assertEqual([(row["number"], row["stage"], row["group"]) for row in listing], [(1, "等 M4 派发", "planned")])
+        self.assertEqual([(row["number"], row["stage"], row["group"]) for row in listing], [(1, "等采集派发", "planned")])
 
 
 class GuardTest(PanelCase):
@@ -681,10 +728,597 @@ class SecretTest(PanelCase):
         ready = answers[0]["ready"]
         # The bot whose key is missing is named; whether this machine can query logs is not this test's to say.
         self.assertEqual((ready["ready"], ready["problems"], ready["push"]), (True, [], "auto"))
-        self.assertEqual([warning for warning in ready["warnings"] if "日志查询密钥" not in warning], ["没有密钥、暂时不能干活的有：M4、Qwen、DS", "没有代码快照，定位 bot 只能依据日志", "没有配置群机器人地址，裁定结果推不回群"])
+        # The ways out on the flow each say what they still need, by the name of the variable, never its value.
+        self.assertEqual([warning for warning in ready["warnings"] if "日志查询密钥" not in warning], ["没有密钥、暂时不能干活的有：M4、Qwen、DS", "没有代码快照，定位 bot 只能依据日志", "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
         logs = list((self.home.home / "hlj-team" / "logs").glob("bot-*.log"))
         self.assertEqual(len(logs), 1)
         self.assertNotIn(secret, logs[0].read_text(encoding="utf-8"))
+
+
+class KeyTest(PanelCase):
+    """A key typed on the page goes under its variable's name, and nothing ever hands it back."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+        self.env_file = self.home.home / ".env"
+        self.env_file.write_text("HLJ_PANEL_PORT=9120\nDASHSCOPE_API_KEY=\n# a comment stays\nZHIPU_API_KEY=old-zhipu-value\n", encoding="utf-8")
+
+    def lines(self) -> list[str]:
+        return self.env_file.read_text(encoding="utf-8").splitlines()
+
+    def test_the_page_is_told_the_name_and_whether_it_is_there_never_the_value(self) -> None:
+        code, status = self.panel.get("/api/bots/glm/key")
+        self.assertEqual(
+            (code, status["ok"], status["key_name"], status["has_key"], status["shared_with"], status["from_shell"]),
+            (200, True, "ZHIPU_API_KEY", True, ["GLM 5.4", "Fixer"], False),
+        )
+        self.assertNotIn("old-zhipu-value", json.dumps(status))
+        self.assertEqual(self.panel.get("/api/bots/nobody/key")[0], 404)
+        # The list the cards are drawn from says the same of every bot.
+        state = self.panel.get("/api/state")[1]
+        self.assertEqual(
+            [(bot["id"], bot["has_key"], bot["key_name"]) for bot in state["bots"]],
+            [("m4", False, "MINIMAX_API_KEY"), ("qwen", False, "MINIMAX_API_KEY"), ("ds", False, "DASHSCOPE_API_KEY"),
+             ("glm", True, "ZHIPU_API_KEY"), ("glm54", True, "ZHIPU_API_KEY"), ("fixer", True, "ZHIPU_API_KEY")],
+        )
+
+    def test_a_key_typed_on_the_page_replaces_the_line_that_defines_its_name(self) -> None:
+        secret = "sk-typed-on-the-page-7b1c4e"
+        code, saved = self.panel.post("/api/bots/glm/key", {"value": "  " + secret + "  "})
+        self.assertEqual((code, saved["ok"], saved["key_name"], saved["has_key"], saved["shared_with"]), (200, True, "ZHIPU_API_KEY", True, ["GLM 5.4", "Fixer"]))
+        self.assertEqual(self.lines(), ["HLJ_PANEL_PORT=9120", "DASHSCOPE_API_KEY=", "# a comment stays", f"ZHIPU_API_KEY={secret}"])
+        self.assertEqual(self.env_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([entry.name for entry in self.env_file.parent.iterdir() if entry.name.startswith(".env.")], [])
+        # Of two lines that define a name the first is the one that counts, so it is the one replaced.
+        self.env_file.write_text("ZHIPU_API_KEY=first\nOTHER=1\nZHIPU_API_KEY=second\n", encoding="utf-8")
+        self.panel.post("/api/bots/glm/key", {"value": "new-first-value"})
+        self.assertEqual(self.lines(), ["ZHIPU_API_KEY=new-first-value", "OTHER=1", "ZHIPU_API_KEY=second"])
+        self.assertEqual(launcher.load_env(self.env_file)["ZHIPU_API_KEY"], "new-first-value")
+        # A name the file has never heard of is added at the end; every other line stays.
+        self.panel.post("/api/bots/m4/key", {"value": "minimax-typed-value"})
+        self.assertEqual(self.lines()[-1], "MINIMAX_API_KEY=minimax-typed-value")
+
+    def test_a_new_key_reaches_the_team_without_a_restart_and_no_answer_carries_it(self) -> None:
+        secret = "sk-typed-on-the-page-9d2a6f"
+        answers = [self.panel.post("/api/bots/ds/key", {"value": secret})[1]]
+        answers += [self.panel.get(path)[1] for path in ("/api/state", "/api/bots/ds", "/api/bots/ds/key", "/api/health")]
+        self.assertNotIn(secret, json.dumps(answers, ensure_ascii=False))
+        self.assertNotIn(secret, self.panel.raw("GET", "/")[1].decode("utf-8"))
+        # The panel started with the file's values in its environment, and those stand over the file: the saved
+        # one takes their place, so the bot can work now and not after a restart.
+        self.assertEqual(os.environ.get("DASHSCOPE_API_KEY"), secret)
+        ds = next(bot for bot in answers[1]["bots"] if bot["id"] == "ds")
+        self.assertEqual((ds["has_key"], ds["key_name"]), (True, "DASHSCOPE_API_KEY"))
+
+    def test_what_is_not_a_key_is_refused_and_the_file_stays_as_it_was(self) -> None:
+        before = self.lines()
+        for bad in ("", "   ", "has space inside", "line\nbreak", '"quoted"', "x" * 600, 42, None):
+            code, answer = self.panel.post("/api/bots/glm/key", {"value": bad})
+            self.assertEqual((code, answer["ok"]), (200, False), bad)
+        self.assertEqual(self.lines(), before)
+        self.assertEqual(self.panel.post("/api/bots/nobody/key", {"value": "anything"})[0], 404)
+        # The page never names the variable: the bot's provider does, whatever else the request carries.
+        code, answer = self.panel.post("/api/bots/glm/key", {"value": "fine-value", "name": "PATH", "key_name": "HOME"})
+        self.assertEqual((code, answer["ok"], answer["key_name"]), (200, True, "ZHIPU_API_KEY"))
+        self.assertNotIn("PATH=", "\n".join(self.lines()))
+        # Only the panel's own page may ask, and the demo changes nothing.
+        self.assertEqual(self.panel.post("/api/bots/glm/key", {"value": "x"}, marker=False)[0], 403)
+        demo = self.use_panel(demo=True)
+        self.assertEqual(demo.post("/api/bots/glm/key", {"value": "x"})[0], 409)
+        self.assertEqual(demo.get("/api/bots/glm/key")[0], 409)
+
+    def test_a_key_may_be_tried_before_it_is_kept_and_the_try_writes_nothing(self) -> None:
+        before = self.lines()
+        trial = "sk-trial-key-3f8b21"
+        probe = mock.Mock(return_value={"role": "assistant", "content": ""})
+        with mock.patch.object(dashboard.botmodel, "complete", probe):
+            code, answer = self.panel.post("/api/bots/glm/key/check", {"value": trial})
+        self.assertEqual((code, answer), (200, {"ok": True}))
+        # One call, of a single token, to the bot's own model, with the key under its variable's name.
+        config, bot = probe.call_args.args[0], probe.call_args.args[1]
+        self.assertEqual((probe.call_count, probe.call_args.kwargs, bot["model"], bot["params"]), (1, {"timeout": 20}, "glm-5.3-flash", {"max_tokens": 1}))
+        self.assertEqual(config["values"]["ZHIPU_API_KEY"], trial)
+        self.assertEqual(self.lines(), before)
+        probe = mock.Mock(side_effect=dashboard.botmodel.ModelError("MODEL_AUTH_FAILED", "whatever the gateway said"))
+        with mock.patch.object(dashboard.botmodel, "complete", probe):
+            code, answer = self.panel.post("/api/bots/glm/key/check", {"value": "sk-wrong-key-5c1d77"})
+        self.assertEqual((code, answer), (200, {"ok": False, "code": "MODEL_AUTH_FAILED", "label": "密钥无效"}))
+        self.assertEqual(self.lines(), before)
+        # A gateway that fails in a way of its own is a word to the owner, never a traceback.
+        with mock.patch.object(dashboard.botmodel, "complete", side_effect=RuntimeError("boom")):
+            code, answer = self.panel.post("/api/bots/glm/key/check", {"value": "sk-odd-key-0a4c92"})
+        self.assertEqual((code, answer), (200, {"ok": False, "code": "CHECK_FAILED", "label": "没能验证"}))
+
+    def test_a_variable_the_shell_set_is_said_to_outlive_the_file(self) -> None:
+        with mock.patch.object(launcher, "SHELL_ENV", frozenset({"ZHIPU_API_KEY"})):
+            status = self.panel.get("/api/bots/glm/key")[1]
+        self.assertTrue(status["from_shell"])
+
+
+class BotSettingsTest(PanelCase):
+    """A bot changed from the page: the model that answers for it, the provider, the name it goes by."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+
+    def bot_json(self, bot_id: str) -> Any:
+        return json.loads((Path(self.home.bot_config()["bots_root"]) / bot_id / "bot.json").read_text(encoding="utf-8"))
+
+    def test_a_model_chosen_on_the_page_renames_the_bot_and_outlives_the_panel(self) -> None:
+        code, answer = self.panel.post("/api/bots/qwen/settings", {"model": "qwen3.8-flash"})
+        self.assertEqual((code, answer["ok"], answer["bot"]["name"], answer["bot"]["model"]), (200, True, "Qwen 3.8 Flash", "qwen3.8-flash"))
+        self.assertEqual(self.bot_json("qwen"), {"model": "qwen3.8-flash"})
+        qwen = next(bot for bot in self.panel.get("/api/state")[1]["bots"] if bot["id"] == "qwen")
+        self.assertEqual((qwen["name"], qwen["model"]), ("Qwen 3.8 Flash", "qwen3.8-flash"))
+        # A model named in .env would have stood over the one chosen here, now and after a restart.
+        env_file = self.home.home / ".env"
+        env_file.write_text("HLJ_BOT_QWEN_MODEL=old-model\nOTHER=1\n", encoding="utf-8")
+        os.environ["HLJ_BOT_QWEN_MODEL"] = "old-model"
+        self.assertEqual(self.panel.post("/api/bots/qwen/settings", {"model": "qwen-max"})[1]["ok"], True)
+        self.assertEqual((env_file.read_text(encoding="utf-8"), os.environ.get("HLJ_BOT_QWEN_MODEL")), ("OTHER=1\n", None))
+        self.assertEqual(self.panel.get("/api/bots/qwen")[1]["bot"]["name"], "Qwen Max")
+        # A name the owner gives is the bot's for good; an empty one hands it back to its model.
+        self.panel.post("/api/bots/qwen/settings", {"name": "小 Q"})
+        self.assertEqual(self.bot_json("qwen"), {"model": "qwen-max", "name": "小 Q"})
+        self.assertEqual(self.panel.get("/api/bots/qwen")[1]["bot"]["name"], "小 Q")
+        self.panel.post("/api/bots/qwen/settings", {"name": "  "})
+        self.assertEqual(self.bot_json("qwen"), {"model": "qwen-max"})
+        self.assertEqual(self.panel.get("/api/bots/qwen")[1]["bot"]["name"], "Qwen Max")
+
+    def test_a_bot_may_change_the_part_it_plays_and_with_it_the_band_it_sits_in(self) -> None:
+        # A shipped bot moved to another part: the flow hands it that part's work, and its own words stay its own.
+        code, answer = self.panel.post("/api/bots/ds/settings", {"role": "judge"})
+        self.assertEqual((code, answer["ok"], answer["bot"]["role"]), (200, True, "judge"))
+        self.assertNotIn("dropped", answer)  # 裁定接裁定是同一层，原来连去 GLM 5.4 的线仍然走得通
+        self.assertEqual(self.bot_json("ds"), {"role": "judge"})
+        state = {bot["id"]: bot for bot in self.panel.get("/api/state")[1]["bots"]}
+        self.assertEqual(state["ds"]["role"], "judge")
+        bots = {bot["id"]: bot for bot in dashboard.catalog.definitions(self.home.bot_config())}
+        self.assertEqual((bots["ds"]["role"], bots["ds"]["soul"]), ("judge", dashboard.catalog.soul("ds")))
+        # A bot made on the page takes up the words of the part it now plays, under its own name.
+        made = self.panel.post("/api/bots", {"role": "locator", "model": "minimax-m6.5", "provider": "minimax"})[1]
+        self.assertEqual(made["ok"], True)
+        moved = self.panel.post(f"/api/bots/{made['id']}/settings", {"role": "fixer"})[1]
+        self.assertEqual(moved["bot"]["role"], "fixer")
+        bots = {bot["id"]: bot for bot in dashboard.catalog.definitions(self.home.bot_config())}
+        self.assertEqual(bots[made["id"]]["soul"], dashboard.catalog._titled(dashboard.catalog.soul("fixer"), moved["bot"]["name"]))
+        # A bot moved below its own lines takes those lines out of the flow with it, and names them.
+        fallen = self.panel.post("/api/bots/ds/settings", {"role": "fixer"})[1]
+        self.assertEqual(fallen["dropped"], ["DS → GLM 5.4"])
+        shape = self.panel.get("/api/workflow")[1]
+        self.assertNotIn(("ds", "glm54"), [(edge["from"], edge["to"]) for edge in shape["edges"]])
+        # The entry itself does not move, and nothing but the three parts may be chosen; a refusal writes nothing.
+        for bot_id, payload in (("m4", {"role": "judge"}), ("ds", {"role": "intake"}), ("ds", {"role": "outlet"}), ("ds", {"role": "bogus"}), ("nobody", {"role": "judge"})):
+            answer = self.panel.post(f"/api/bots/{bot_id}/settings", payload)[1]
+            self.assertEqual(answer["ok"], False, payload)
+        self.assertEqual(self.bot_json("ds"), {"role": "fixer"})
+
+    def test_the_page_is_told_what_a_model_would_be_called(self) -> None:
+        code, answer = self.panel.get("/api/model-name?model=deepseek-v4.1-flash-1017")
+        self.assertEqual((code, answer), (200, {"ok": True, "valid": True, "name": "DeepSeek V4.1 Flash", "vendor": "deepseek", "logo": "/api/logos/deepseek"}))
+        # A model made by nobody known here has a name and no mark.
+        answer = self.panel.get("/api/model-name?model=mystery-7")[1]
+        self.assertEqual((answer["name"], answer["vendor"], answer["logo"]), ("mystery-7", "", ""))
+        answer = self.panel.get("/api/model-name?model=bad%20model")[1]
+        self.assertEqual((answer["ok"], answer["valid"], answer["name"], answer["logo"]), (True, False, "", ""))
+        # A shipped bot keeps its shipped name for as long as it runs its shipped model.
+        self.assertEqual(self.panel.get("/api/model-name?model=MiniMax-M3.1-Flash&bot=qwen")[1]["name"], "Qwen")
+        self.assertEqual(self.panel.get("/api/model-name?model=qwen3.8-flash&bot=qwen")[1]["name"], "Qwen 3.8 Flash")
+
+    def test_what_cannot_be_set_is_refused_and_nothing_is_written(self) -> None:
+        (self.home.home / ".env").write_text("HLJ_PANEL_PORT=9120\n", encoding="utf-8")
+        for payload in ({"model": "bad model; rm -rf"}, {"provider": "nowhere"}, {"provider": 7}, {"params": [1, 2]}):
+            code, answer = self.panel.post("/api/bots/glm/settings", payload)
+            self.assertEqual((code, answer["ok"]), (200, False), payload)
+        self.assertFalse((Path(self.home.bot_config()["bots_root"]) / "glm" / "bot.json").exists())
+        self.assertEqual((self.home.home / ".env").read_text(encoding="utf-8"), "HLJ_PANEL_PORT=9120\n")
+        self.assertEqual(self.panel.post("/api/bots/nobody/settings", {"model": "glm-5.4"})[0], 404)
+        self.assertEqual(self.panel.post("/api/bots/glm/settings", {"model": "glm-5.4"}, marker=False)[0], 403)
+
+    def test_a_bot_made_on_the_page_stands_with_the_others_and_keeps_its_own_folder(self) -> None:
+        # A provider the home knows beyond the three that ship.
+        data = self.home.home / "hlj-team"
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "triage-providers.json").write_text(json.dumps({"moonshot": {"base_url": "https://api.moonshot.cn/v1", "auth_env": "MOONSHOT_API_KEY"}}), encoding="utf-8")
+        code, answer = self.panel.post("/api/bots", {"role": "locator", "model": "kimi-k2.9-flash", "provider": "moonshot"})
+        self.assertEqual((code, answer["ok"], answer["id"], answer["bot"]["name"]), (200, True, "kimik29flash", "Kimi K2.9 Flash"))
+        self.assertEqual([bot["id"] for bot in self.panel.get("/api/state")[1]["bots"]], ["m4", "qwen", "ds", "glm", "glm54", "fixer", "kimik29flash"])
+        self.assertEqual(self.bot_json("kimik29flash"), {"role": "locator", "model": "kimi-k2.9-flash", "provider": "moonshot", "params": {"reasoning_effort": "low"}})
+        # Its own chat is there before anything is said in it, and its key is asked for by its provider's name.
+        self.assertEqual(self.panel.get("/api/chats/home-kimik29flash")[0], 200)
+        self.assertEqual(self.panel.get("/api/bots/kimik29flash/key")[1]["key_name"], "MOONSHOT_API_KEY")
+        # A second bot off the same model gets a number of its own, not the first one's folder.
+        second = self.panel.post("/api/bots", {"role": "judge", "model": "kimi-k2.9-flash", "provider": "moonshot", "name": "老 K"})[1]
+        self.assertEqual((second["id"], second["bot"]["name"]), ("kimik29flash2", "老 K"))
+        for payload in (
+            {"role": "jedi", "model": "kimi-k2.9-flash", "provider": "moonshot"},
+            {"role": "judge", "model": "bad model", "provider": "moonshot"},
+            {"role": "judge", "model": "kimi-k2.9-flash", "provider": "nowhere"},
+        ):
+            self.assertEqual(self.panel.post("/api/bots", payload)[1]["ok"], False, payload)
+        self.assertEqual(len(list(Path(self.home.bot_config()["bots_root"]).glob("kimi*"))), 2)
+
+    def test_the_providers_are_listed_by_name_with_whether_their_key_is_there(self) -> None:
+        (self.home.home / ".env").write_text("MINIMAX_API_KEY=minimax-value\n", encoding="utf-8")
+        code, answer = self.panel.get("/api/providers")
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [(entry["alias"], entry["key_name"], entry["has_key"]) for entry in answer["providers"]],
+            [
+                ("dashscope", "DASHSCOPE_API_KEY", False), ("zhipu", "ZHIPU_API_KEY", False), ("minimax", "MINIMAX_API_KEY", True),
+                ("moonshot", "MOONSHOT_API_KEY", False), ("deepseek", "DEEPSEEK_API_KEY", False), ("openai", "OPENAI_API_KEY", False),
+                ("anthropic", "ANTHROPIC_API_KEY", False), ("google", "GEMINI_API_KEY", False), ("xai", "XAI_API_KEY", False),
+            ],
+        )
+        # Each is named after the vendor that answers on it, and the three the team ships with are not all there are.
+        self.assertEqual([entry["name"] for entry in answer["providers"]][:5], ["通义千问 Qwen", "智谱 GLM", "MiniMax", "Kimi", "DeepSeek"])
+        self.assertNotIn("minimax-value", json.dumps(answer))
+        self.assertEqual(self.use_panel(demo=True).get("/api/providers")[0], 409)
+
+
+def flow(nodes: list[str], lines: list[tuple[str, str]] = SHIPPED_LINES) -> dict[str, Any]:
+    return {"nodes": [{"id": bot_id} for bot_id in nodes], "edges": [{"from": start, "to": end} for start, end in lines]}
+
+
+class ModelPresetsTest(PanelCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+
+    def test_the_page_is_given_the_vendors_with_their_models_and_whether_each_can_be_called(self) -> None:
+        (self.home.home / ".env").write_text("ZHIPU_API_KEY=zhipu-value\n", encoding="utf-8")
+        code, answer = self.panel.get("/api/models")
+        self.assertEqual(code, 200)
+        self.assertEqual(answer["vendors"][0]["id"], "zhipu")
+        glm = answer["vendors"][0]
+        self.assertEqual((glm["name"], glm["provider"], glm["ready"], glm["key_name"], glm["has_key"], glm["logo"]), ("智谱 GLM", "zhipu", True, "ZHIPU_API_KEY", True, "/api/logos/zhipu"))
+        self.assertEqual([(m["model"], m["name"]) for m in glm["models"]], [("glm-5.4", "GLM 5.4"), ("glm-5.3-flash", "GLM 5.3 Flash"), ("glm-5.3", "GLM 5.3")])
+        # A model is sent the parameters of the part the bot plays, and a switch to think only where one is taken.
+        self.assertEqual(
+            glm["models"][0]["params"],
+            {"intake": {}, "locator": {"reasoning_effort": "low"}, "judge": {"enable_thinking": True, "reasoning_effort": "high", "max_tokens": 16000},
+             # The fixer writes code after thinking it over: it is sent what the judge is.
+             "fixer": {"enable_thinking": True, "reasoning_effort": "high", "max_tokens": 16000}},
+        )
+        openai = next(vendor for vendor in answer["vendors"] if vendor["id"] == "openai")
+        self.assertEqual(openai["models"][0]["params"]["judge"], {"reasoning_effort": "high", "max_tokens": 16000})
+        self.assertEqual((openai["ready"], openai["key_name"], openai["has_key"]), (True, "OPENAI_API_KEY", False))
+        # Every model offered is one a provider here can be asked for, under the name it is typed as.
+        for vendor in answer["vendors"]:
+            self.assertIn(vendor["provider"], launcher.DEFAULT_TRIAGE_PROVIDERS)
+            self.assertTrue(all(dashboard.catalog.MODEL_NAME.fullmatch(m["model"]) for m in vendor["models"]), vendor["id"])
+        self.assertNotIn("zhipu-value", json.dumps(answer))
+        self.assertIn("2026 年 12 月", answer["note"])
+
+    def test_a_vendors_mark_is_served_as_a_picture_that_can_do_nothing(self) -> None:
+        for vendor, drawn in (("anthropic", b"#D97757"), ("google", b"hlj-google-0"), ("moonshot", b"#1783FF")):
+            code, body, headers = self.panel.raw("GET", "/api/logos/" + vendor)
+            self.assertEqual((code, headers.get("Content-Type")), (200, "image/svg+xml"), vendor)
+            self.assertIn(drawn, body)
+            self.assertIn(b'fill="#ffffff"', body)
+            self.assertEqual(headers.get("Content-Security-Policy"), "default-src 'none'; style-src 'unsafe-inline'")
+        for path in ("/api/logos/nobody", "/api/logos/claude/x", "/api/logos/../.env"):
+            self.assertEqual(self.panel.get(path)[0], 404, path)
+
+    def test_the_demo_shows_what_there_is_to_choose_and_says_nothing_about_keys(self) -> None:
+        answer = self.use_panel(demo=True).get("/api/models")[1]
+        self.assertTrue(answer["vendors"])
+        self.assertEqual({vendor["has_key"] for vendor in answer["vendors"]}, {None})
+        self.assertTrue(all(vendor["ready"] and not vendor["key_name"] for vendor in answer["vendors"]))
+
+
+class WorkflowTest(PanelCase):
+    """The shape of the flow: what the page is given, what it may keep, and who stands on the team because of it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+
+    def file(self) -> Path:
+        return self.home.home / "hlj-team" / "workflow.json"
+
+    def test_the_page_is_given_the_flow_with_the_part_each_node_plays(self) -> None:
+        code, answer = self.panel.get("/api/workflow")
+        self.assertEqual(code, 200)
+        self.assertEqual([node["id"] for node in answer["nodes"]], SHIPPED)
+        self.assertEqual([node["role"] for node in answer["nodes"]], SHIPPED_ROLES)
+        # Each way out says which kind it is, and what it takes: a question to the group, a bug to GitLab, a wish to a file.
+        self.assertEqual([(node["id"], node["outlet"], node["types"]) for node in answer["nodes"] if node["role"] == "outlet"],
+                         [("outwebhook", "webhook", ["consultation"]), ("outgitlab", "gitlab", ["debug"]), ("outspec", "spec", ["requirement"])])
+        self.assertEqual([(edge["from"], edge["to"]) for edge in answer["edges"]], DRAWN_LINES)
+        self.assertEqual((answer["version"], answer["library"]), (0, []))
+        self.assertEqual([entry["alias"] for entry in answer["providers"]], list(launcher.DEFAULT_TRIAGE_PROVIDERS))
+        # The overview carries it too, so the page need not ask twice to draw it.
+        self.assertEqual(self.panel.get("/api/state")[1]["workflow"]["nodes"][0]["id"], "m4")
+        # The shape the team ships with is not a file until the owner changes it.
+        self.assertFalse(self.file().exists())
+
+    def test_a_flow_drawn_on_the_page_is_kept_and_the_team_follows_it(self) -> None:
+        drawn = {
+            "nodes": [{"id": "m4", "x": 40, "y": 60}, {"id": "qwen", "x": 60, "y": 220}, {"id": "glm54", "x": 80, "y": 400}],
+            "edges": [{"from": "m4", "to": "qwen"}, {"from": "qwen", "to": "glm54"}],
+        }
+        code, answer = self.panel.post("/api/workflow", drawn)
+        self.assertEqual((code, answer["ok"], answer["version"]), (200, True, 1))
+        self.assertEqual([node["id"] for node in answer["nodes"]], ["m4", "qwen", "glm54"])
+        # The two taken off wait in the library with their key status, and nothing of theirs is gone.
+        self.assertEqual([(bot["id"], bot["role"], bot["has_key"]) for bot in answer["library"]], [("ds", "locator", False), ("glm", "locator", False), ("fixer", "fixer", False)])
+        self.assertEqual(json.loads(self.file().read_text(encoding="utf-8")), {"version": 1, **drawn})
+        state = self.panel.get("/api/state")[1]
+        self.assertEqual([bot["id"] for bot in state["bots"]], ["m4", "qwen", "glm54"])
+        self.assertEqual((self.panel.get("/api/bots/ds")[0], self.panel.get("/api/chats/home-ds")[0]), (200, 200))
+        # A card moved is not a flow changed; a line drawn is.
+        moved = {**drawn, "nodes": [{"id": "m4", "x": 400, "y": 60}, *drawn["nodes"][1:]]}
+        self.assertEqual(self.panel.post("/api/workflow", moved)[1]["version"], 1)
+        joined = self.panel.post("/api/workflow", {**moved, "edges": [*moved["edges"], {"from": "m4", "to": "glm54"}]})[1]
+        self.assertEqual(joined["version"], 2)
+        self.assertEqual(len(joined["edges"]), 3)
+
+    def test_what_cannot_run_is_refused_in_words_and_nothing_is_kept(self) -> None:
+        for payload, words in (
+            (flow(["m4", "nobody"], []), "没有叫 nobody 的 bot"),
+            (flow(["m4", "glm"], [("glm", "m4")]), "连线只能往下走"),
+            (flow([], []), "至少要留一个节点"),
+            ({"nodes": "m4", "edges": []}, "格式不对"),
+        ):
+            code, answer = self.panel.post("/api/workflow", payload)
+            self.assertEqual((code, answer["ok"]), (200, False), payload)
+            self.assertIn(words, answer["error"])
+        self.assertFalse(self.file().exists())
+        self.assertEqual([bot["id"] for bot in self.panel.get("/api/state")[1]["bots"]], [*TEAM, "fixer"])
+        self.assertEqual(self.panel.post("/api/workflow", flow(["m4"], []), marker=False)[0], 403)
+        demo = self.use_panel(demo=True)
+        self.assertEqual(demo.post("/api/workflow", flow(["m4"], []))[0], 409)
+        self.assertEqual([node["id"] for node in demo.get("/api/workflow")[1]["nodes"]], SHIPPED)
+
+    def test_a_bot_only_in_the_library_is_listed_and_joins_the_team_when_it_is_drawn_in(self) -> None:
+        root = Path(self.home.bot_config()["bots_root"])
+        dashboard.botkeys.write_json(root / "backup" / "bot.json", {"role": "judge", "model": "kimi-k2.9", "provider": "moonshot"})
+        answer = self.panel.get("/api/workflow")[1]
+        self.assertEqual([(bot["id"], bot["name"], bot["role"]) for bot in answer["library"]], [("backup", "Kimi K2.9", "judge")])
+        self.assertNotIn("backup", [bot["id"] for bot in self.panel.get("/api/state")[1]["bots"]])
+        # On a page drawn as the team shipped before there was a fixer, the fixer is the one waiting in the library.
+        drawn = flow([*TEAM, "backup"], [*SHIPPED_LINES, ("qwen", "backup")])
+        self.assertEqual([(bot["id"], bot["name"], bot["role"]) for bot in self.panel.post("/api/workflow", drawn)[1]["library"]], [("fixer", "Fixer", "fixer")])
+        self.assertEqual(self.panel.get("/api/chats/home-backup")[0], 200)
+        self.assertEqual(self.panel.get("/api/state")[1]["bots"][-1]["name"], "Kimi K2.9")
+
+
+class OutletTest(PanelCase):
+    """The ways out on the page: whether each has what it needs, what its settings keep, and that nothing else may be called one."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+
+    def test_what_is_still_missing_is_said_of_the_ways_out_that_are_on_the_flow(self) -> None:
+        def warnings() -> list[str]:
+            return [line for line in self.panel.get("/api/state")[1]["ready"]["warnings"] if "密钥" not in line and "快照" not in line]
+
+        self.assertEqual(warnings(), ["没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
+        (self.home.home / ".env").write_text("HLJ_DEEP_WEBHOOK_URL=https://example.invalid/deep\nGITLAB_TOKEN=glpat-test-value-000\n", encoding="utf-8")
+        self.assertEqual(warnings(), [])
+        # A way out taken off the flow is not asked for; a flow with none of them pushes the two drafts to the two groups.
+        shape = self.panel.get("/api/workflow")[1]
+        without = [node["id"] for node in shape["nodes"] if node["role"] != "outlet"] + ["outspec"]
+        kept = self.panel.post("/api/workflow", {"nodes": [{"id": bot_id} for bot_id in without], "edges": [edge for edge in shape["edges"] if edge["to"] not in ("outwebhook", "outgitlab")]})[1]
+        self.assertEqual((kept["ok"], warnings()), (True, []))
+        legacy = self.panel.post("/api/workflow", {"nodes": [{"id": bot_id} for bot_id in TEAM], "edges": [{"from": a, "to": b} for a, b in SHIPPED_LINES]})[1]
+        self.assertEqual((legacy["ok"], warnings()), (True, ["没有配置群机器人地址，裁定结果推不回群"]))
+
+    def test_the_page_is_told_whether_each_way_out_has_what_it_needs_never_what_it_is(self) -> None:
+        self.assertEqual(
+            self.panel.get("/api/workflow")[1]["outlets"],
+            [
+                {"id": "outwebhook", "way": "webhook", "name": "群消息", "types": ["consultation"], "configured": False, "detail": "群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL）", "from_shell": False},
+                {"id": "outgitlab", "way": "gitlab", "name": "GitLab MR", "types": ["debug"], "configured": False, "detail": "GITLAB_TOKEN", "from_shell": False},
+                {"id": "outspec", "way": "spec", "name": "spec.md", "types": ["requirement"], "configured": True, "detail": "事项目录下的 spec.md", "from_shell": False},
+            ],
+        )
+        # With a robot's address and a token in the home, each is ready; only the names of the variables travel.
+        (self.home.home / ".env").write_text("HLJ_DEEP_WEBHOOK_URL=https://example.invalid/deep\nGITLAB_TOKEN=glpat-test-value-000\n", encoding="utf-8")
+        answer = self.panel.get("/api/workflow")[1]
+        self.assertEqual([outlet["configured"] for outlet in answer["outlets"]], [True, True, True])
+        self.assertNotIn("glpat-test-value-000", json.dumps(answer))
+        self.assertNotIn("example.invalid", json.dumps(answer))
+        # Pasting into the page goes through as well: the file is rewritten privately, and the panel answers with the name only.
+        code, saved = self.panel.post("/api/outlets/gitlab/key", {"value": "glpat-pasted-value-123"})
+        self.assertEqual((code, saved), (200, {"ok": True, "name": "GITLAB_TOKEN", "from_shell": False}))
+        path = self.home.home / ".env"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertIn("GITLAB_TOKEN=glpat-pasted-value-123", path.read_text(encoding="utf-8"))
+        self.assertNotIn("glpat-pasted-value-123", json.dumps(self.panel.get("/api/workflow")[1]))
+        # The group robot's address goes to the variable the dialog named; a name that is not one of the two is refused.
+        self.assertEqual(self.panel.post("/api/outlets/webhook/key", {"value": "https://example.invalid/robot", "env": "HLJ_DEEP_WEBHOOK_URL"})[1], {"ok": True, "name": "HLJ_DEEP_WEBHOOK_URL", "from_shell": False})
+        self.assertIn("HLJ_DEEP_WEBHOOK_URL=https://example.invalid/robot", path.read_text(encoding="utf-8"))
+        self.assertIn("要用反馈群或研发群的地址变量", self.panel.post("/api/outlets/webhook/key", {"value": "https://example.invalid/robot", "env": "HLJ_OTHER"})[1]["error"])
+        self.assertIn("要以 http 或 https 开头", self.panel.post("/api/outlets/webhook/key", {"value": "不是地址", "env": "HLJ_FEEDBACK_WEBHOOK_URL"})[1]["error"])
+        self.assertEqual(self.panel.post("/api/outlets/spec/key", {"value": "x"})[1], {"ok": False, "error": "这个出口不用配密钥。"})
+        self.assertEqual(self.panel.post("/api/outlets/nobody/key", {"value": "x"})[0], 404)
+        # 验证 asks GitLab without writing anything anywhere. This home's GitLab is a port nothing listens on,
+        # so the check is answered locally, in words, and the token is not repeated nor the file touched.
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            closed = held.getsockname()[1]
+        (self.home.home / ".env").write_text(f"GITLAB_TOKEN=glpat-pasted-value-123\nHLJ_GITLAB_API=http://127.0.0.1:{closed}/api/v4\n", encoding="utf-8")
+        before = (self.home.home / ".env").read_text(encoding="utf-8")
+        checked = self.panel.post("/api/outlets/gitlab/key/check", {"value": "glpat-check-me"})
+        self.assertEqual((checked[0], checked[1]["ok"]), (200, False))
+        self.assertEqual(checked[1]["error"], "连不上 GitLab。")
+        self.assertNotIn("glpat-check-me", json.dumps(checked[1]))
+        self.assertEqual((self.home.home / ".env").read_text(encoding="utf-8"), before)
+        # A call without the page's own marker is refused, as every write is.
+        self.assertEqual(self.panel.post("/api/outlets/gitlab/key", {"value": "x"}, marker=False)[0], 403)
+
+    def test_what_a_way_out_is_told_is_kept_and_it_may_be_taken_off_and_put_back(self) -> None:
+        shape = self.panel.get("/api/workflow")[1]
+        nodes = [{**node, **({"settings": {"branch": "release/2.0"}, "types": ["debug", "consultation"]} if node["id"] == "outgitlab" else {})} for node in shape["nodes"]]
+        code, answer = self.panel.post("/api/workflow", {"nodes": nodes, "edges": shape["edges"]})
+        self.assertEqual((code, answer["ok"], answer["version"]), (200, True, 1))
+        gitlab = next(node for node in answer["nodes"] if node["id"] == "outgitlab")
+        self.assertEqual((gitlab["types"], gitlab["settings"], gitlab["role"], gitlab["outlet"]), (["debug", "consultation"], {"branch": "release/2.0"}, "outlet", "gitlab"))
+        # Taken off, the kinds are still there to be put back; the outlets listed are the ones the flow carries now.
+        kept = self.panel.post("/api/workflow", {
+            "nodes": [node for node in answer["nodes"] if node["id"] != "outgitlab"],
+            "edges": [edge for edge in answer["edges"] if "outgitlab" not in (edge["from"], edge["to"])],
+        })[1]
+        self.assertEqual((kept["ok"], kept["library"], [outlet["id"] for outlet in kept["outlets"]]), (True, [], ["outwebhook", "outspec"]))
+        self.assertEqual([kind["way"] for kind in kept["waykinds"]], ["webhook", "gitlab", "spec"])
+        back = self.panel.post("/api/workflow", {"nodes": [*kept["nodes"], {"id": "outgitlab", "outlet": "gitlab", "types": ["debug"]}], "edges": [*kept["edges"], {"from": "glm54", "to": "outgitlab"}]})[1]
+        self.assertEqual((back["ok"], back["version"], back["nodes"][-1]["id"], back["nodes"][-1]["types"]), (True, 3, "outgitlab", ["debug"]))
+        self.assertNotIn("settings", back["nodes"][-1])
+        # A second way out of a kind already there stands beside it, under a name of its own, told its own things.
+        second = self.panel.post("/api/workflow", {
+            "nodes": [*back["nodes"], {"id": "webhook-2", "outlet": "webhook", "types": ["debug"], "settings": {"env": "HLJ_DEEP_WEBHOOK_URL"}}],
+            "edges": [*back["edges"], {"from": "glm54", "to": "webhook-2"}],
+        })[1]
+        self.assertEqual(second["ok"], True)
+        self.assertEqual([(outlet["id"], outlet["way"], outlet["types"], outlet["detail"]) for outlet in second["outlets"]], [
+            ("outwebhook", "webhook", ["consultation"], "群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL）"),
+            ("outspec", "spec", ["requirement"], "事项目录下的 spec.md"),
+            ("outgitlab", "gitlab", ["debug"], "GITLAB_TOKEN"),
+            ("webhook-2", "webhook", ["debug"], "群机器人地址（HLJ_DEEP_WEBHOOK_URL）"),
+        ])
+        # A node that claims a kind there is not is no way out at all — and neither bot nor way out, it is simply left out.
+        dropped = self.panel.post("/api/workflow", {"nodes": back["nodes"] + [{"id": "email-1", "outlet": "email"}], "edges": back["edges"]})[1]
+        self.assertEqual((dropped["ok"], "email-1" in [node["id"] for node in dropped["nodes"]]), (True, False))
+        # A line from a locator to a way out is refused in words, and the flow is as it was.
+        refused = self.panel.post("/api/workflow", {"nodes": back["nodes"], "edges": [*back["edges"], {"from": "qwen", "to": "outspec"}]})[1]
+        self.assertEqual((refused["ok"], "version" in refused), (False, False))
+        self.assertIn("只有裁定和修复能连到出口", refused["error"])
+        # A way out said to take nothing takes what it was made for.
+        empty = self.panel.post("/api/workflow", {"nodes": [{"id": "glm54"}, {"id": "outspec", "types": []}], "edges": [{"from": "glm54", "to": "outspec"}]})[1]
+        self.assertEqual((empty["ok"], empty["nodes"][-1]["types"]), (True, ["requirement"]))
+
+    def test_nothing_may_be_made_that_is_called_like_a_way_out(self) -> None:
+        self.assertEqual(self.panel.post("/api/bots", {"role": "outlet", "model": "glm-5.3-flash", "provider": "zhipu"})[1], {"ok": False, "error": "节点只能是采集、定位、裁定或修复。"})
+        # A fixer whose model would give it the name of a way out gets a name of its own, and stands on the flow like any bot.
+        made = self.panel.post("/api/bots", {"role": "fixer", "model": "outspec", "provider": "zhipu"})[1]
+        self.assertEqual((made["ok"], made["id"], made["bot"]["role"], made["placed"]), (True, "foutspec", "fixer", True))
+        self.assertEqual(self.panel.get("/api/workflow")[1]["nodes"][-1]["id"], "foutspec")
+
+
+class KindTest(PanelCase):
+    """What kind of matter an item is: shown on the item, and changeable from the page until something has left for it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_runner()
+        self.panel = self.use_panel()
+
+    def test_the_kind_of_an_item_is_changed_and_the_change_is_on_its_record(self) -> None:
+        number = self.home.item("怎么改价", "想改报价")["number"]
+        before = self.panel.get(f"/api/items/{number}")[1]
+        self.assertEqual((before["task_type"], before["task_label"]), ("debug", "排障"))
+        code, answer = self.panel.post(f"/api/items/{number}/type", {"task_type": "consultation"})
+        self.assertEqual((code, answer), (200, {"ok": True, "item": number, "task_type": "consultation", "state": {}}))
+        view = self.panel.get(f"/api/items/{number}")[1]
+        self.assertEqual((view["task_type"], view["task_label"]), ("consultation", "使用咨询"))
+        self.assertEqual([line["line"] for line in view["timeline"]], ["M4 建了这件事", "你：排障 → 使用咨询（改了类型）"])
+        # Saying the kind it already is changes nothing; what is not a kind is refused.
+        self.assertEqual(self.panel.post(f"/api/items/{number}/type", {"task_type": "consultation"})[1]["state"], {})
+        self.assertEqual(len(self.panel.get(f"/api/items/{number}")[1]["timeline"]), 2)
+        self.assertEqual(self.panel.post(f"/api/items/{number}/type", {"task_type": "wishes"})[1], {"ok": False, "error": "事项只能是排障、使用咨询或需求。"})
+        self.assertEqual(self.panel.post("/api/items/99/type", {"task_type": "debug"})[0], 404)
+        self.assertEqual(self.panel.post(f"/api/items/{number}/type", {"task_type": "debug"}, marker=False)[0], 403)
+
+    def test_a_kind_is_not_changed_once_anything_has_left_for_the_item_or_it_is_closed(self) -> None:
+        number = self.home.item("怎么改价")["number"]
+        botstore.record_push(self.home.bots_db, number, "feedback", "已定位", "sent")
+        self.assertEqual(self.panel.post(f"/api/items/{number}/type", {"task_type": "consultation"})[1], {"ok": False, "error": "这件事已经有东西送出去了，类型不能再改。"})
+        self.assertTrue(self.panel.get(f"/api/items/{number}")[1]["delivered"])
+        other = self.home.item("另一件")["number"]
+        self.assertEqual(self.panel.post(f"/api/items/{other}/done", {})[0], 200)
+        self.assertEqual(self.panel.post(f"/api/items/{other}/type", {"task_type": "requirement"})[1], {"ok": False, "error": "这件事已经关了，类型不能再改。"})
+
+    def test_a_kind_changed_on_an_item_on_its_way_gives_whoever_stood_aside_its_turn(self) -> None:
+        # A group robot is configured, so the message for the group waits to be confirmed rather than failing at once.
+        (self.home.home / ".env").write_text("HLJ_FEEDBACK_WEBHOOK_URL=https://example.invalid/feedback\n", encoding="utf-8")
+        config, db = self.home.bot_config(), self.home.bots_db
+        number = self.home.item("咨询怎么改价")["number"]
+        verdict = {"decision": "采信", "summary": "改价在设置里", "drafts": {"feedback": "在设置里改。", "report": "-", "errors": []}}
+        with mock.patch.object(bothost, "start", STARTED):
+            botstore.set_item(db, number, task_type="consultation")
+            botstore.set_status(db, number, "working", {"kind": "bot", "bot": "m4"})
+            botflow.dispatch(config, number)
+            for bot_id in dashboard.catalog.LOCATORS:
+                row = botstore.links(db, number=number, bot_id=bot_id)[0]
+                botstore.set_link(db, number, bot_id, "locator", row["chat_id"], "done", {"root_cause": "-", "summary": "改价在设置里"})
+            botflow.converge(config, number)
+            judge = botstore.links(db, number=number, bot_id="glm54")[0]
+            botstore.add_event(db, number, "verdict", {"kind": "bot", "bot": "glm54"}, verdict)
+            botstore.set_link(db, number, "glm54", "judge", judge["chat_id"], "done", verdict)
+            botstore.set_item(db, number, context={"drafts": verdict["drafts"], "verdict": verdict})
+            botflow.decide_push(config, number, verdict, judge="glm54")
+            # A question: the fixer and two ways out stand aside, and the group message waits for the owner.
+            self.assertEqual(botflow.converge(config, number)["state"], "needs_you")
+
+        def states() -> dict[str, str]:
+            return {row["bot_id"]: row["state"] for row in botstore.links(db, number=number)}
+
+        self.assertEqual({name: states()[name] for name in ("fixer", "outwebhook", "outspec", "outgitlab")}, {"fixer": "skipped", "outwebhook": "running", "outspec": "skipped", "outgitlab": "skipped"})
+        # The owner sees it was a bug after all: who stood aside is forgotten, and the question still open is asked first.
+        code, answer = self.panel.post(f"/api/items/{number}/type", {"task_type": "debug"})
+        self.assertEqual((code, answer["ok"], answer["state"]["state"]), (200, True, "needs_you"))
+        self.assertEqual(botstore.links(db, number=number, bot_id="fixer"), [])
+        ask = botstore.asks(db, item_number=number)[0]
+        with mock.patch.object(bothost, "start", STARTED):
+            self.assertTrue(bothost.answer(config, ask["id"], 1)["ok"])
+        # Then the bug's way is walked: with no repository in the ruling there is nothing to fix and nothing to merge.
+        after = states()
+        self.assertEqual({name: after[name] for name in ("outwebhook", "fixer", "outgitlab")}, {"outwebhook": "skipped", "fixer": "skipped", "outgitlab": "failed"})
+        self.assertEqual(botstore.item(db, number)["wait_event"], "出口「GitLab MR」 没走通：裁定没有写 repo，没有指到代码仓库，没有东西可以提合并请求。")
+        self.assertEqual([line["line"] for line in self.panel.get(f"/api/items/{number}")[1]["timeline"] if line["line"].startswith("你：使用咨询")], ["你：使用咨询 → 排障（改了类型）"])
+
+
+class SoulTest(PanelCase):
+    """A bot's words: read on the page, and written over there without the repository being touched."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+        self.shipped = dashboard.catalog.soul("glm54")
+
+    def test_a_bot_s_words_are_read_and_may_be_written_over_from_the_page(self) -> None:
+        code, answer = self.panel.get("/api/bots/glm54/soul")
+        self.assertEqual((code, answer), (200, {"ok": True, "soul": self.shipped, "overridden": False}))
+        words = "# 裁判长\n\n## How I work\n只管排障类事项，写清根因和位置。\n\n## Never\n- 不推送任何消息到群里。"
+        code, answer = self.panel.post("/api/bots/glm54/soul", {"soul": words})
+        self.assertEqual((code, answer), (200, {"ok": True, "overridden": True, "soul": words}))
+        path = Path(self.home.bot_config()["bots_root"]) / "glm54" / "SOUL.md"
+        self.assertEqual((path.read_text(encoding="utf-8"), path.stat().st_mode & 0o777), (words + "\n", 0o600))
+        # From now on it goes by them, under the name it goes by; the page reads the same words back.
+        bots = {bot["id"]: bot for bot in dashboard.catalog.definitions(self.home.bot_config())}
+        self.assertEqual(bots["glm54"]["soul"], "# GLM 5.4\n\n## How I work\n只管排障类事项，写清根因和位置。\n\n## Never\n- 不推送任何消息到群里。")
+        self.assertEqual(self.panel.get("/api/bots/glm54/soul")[1], {"ok": True, "soul": words, "overridden": True})
+        # An empty text takes the owner's words away, and the shipped ones stand again.
+        code, answer = self.panel.post("/api/bots/glm54/soul", {"soul": "  "})
+        self.assertEqual((code, answer), (200, {"ok": True, "overridden": False, "soul": self.shipped}))
+        self.assertFalse(path.exists())
+        # The page's "back to the shipped ones" only refills the box: saved as it is, that is the shipped ones, kept nowhere.
+        code, answer = self.panel.post("/api/bots/glm54/soul", {"soul": self.shipped})
+        self.assertEqual((code, answer), (200, {"ok": True, "overridden": False, "soul": self.shipped}))
+        self.assertFalse(path.exists())
+        # What is refused: words with no name at the top, a book, a bot that is not there, a call without the marker.
+        self.assertEqual(self.panel.post("/api/bots/glm54/soul", {"soul": "没有标题的人格"})[1], {"ok": False, "error": "人格要用 Markdown 写，第一行是它的名字，例如「# GLM 5.4」。"})
+        self.assertIn("太长了", self.panel.post("/api/bots/glm54/soul", {"soul": "# 太长\n" + "长" * dashboard.SOUL_CHARS})[1]["error"])
+        self.assertEqual(self.panel.get("/api/bots/nobody/soul")[0], 404)
+        self.assertEqual(self.panel.post("/api/bots/nobody/soul", {"soul": words})[0], 404)
+        self.assertEqual(self.panel.post("/api/bots/glm54/soul", {"soul": words}, marker=False)[0], 403)
+        self.assertEqual(self.use_panel(demo=True).post("/api/bots/glm54/soul", {"soul": words})[0], 409)
+        self.assertFalse(path.exists())
+
+    def test_a_bot_made_on_the_page_has_words_of_its_own_once_written(self) -> None:
+        self.panel.post("/api/bots", {"role": "judge", "model": "kimi-k2.9", "provider": "moonshot"})
+        code, answer = self.panel.get("/api/bots/kimik29/soul")
+        self.assertEqual((code, answer["overridden"]), (200, False))
+        self.assertTrue(answer["soul"].startswith("# Kimi K2.9\n"))
+        self.assertEqual(self.panel.post("/api/bots/kimik29/soul", {"soul": "# 另一个裁判\n\n## How I work\n只看日志。"})[1]["soul"], "# 另一个裁判\n\n## How I work\n只看日志。")
+        # Its first line is the only one that says who it is: it follows the name the bot goes by.
+        made = {bot["id"]: bot for bot in dashboard.catalog.definitions(self.home.bot_config())}["kimik29"]
+        self.assertEqual(made["soul"], "# Kimi K2.9\n\n## How I work\n只看日志。")
 
 
 class OldPipelineTest(PanelCase):
@@ -732,15 +1366,16 @@ class DemoTest(PanelCase):
         panel = self.use_panel(demo=True)
         code, state = panel.get("/api/state")
         self.assertEqual((code, state["source"], state["ready"]), (200, {"kind": "demo", "home": None}, {"ready": True, "problems": [], "warnings": [], "push": "ask"}))
-        self.assertEqual({row["number"]: row["status"] for row in state["items"]}, {1: "done", 2: "canceled", 3: "needs_you", 4: "needs_you", 5: "needs_you", 6: "working"})
-        self.assertEqual(state["counts"], {"needs_you": 3, "working": 1, "waiting": 0, "planned": 0, "closed": 2})
+        self.assertEqual({row["number"]: row["status"] for row in state["items"]}, {1: "done", 2: "canceled", 3: "needs_you", 4: "needs_you", 5: "needs_you", 6: "working", 7: "done"})
+        self.assertEqual(state["counts"], {"needs_you": 3, "working": 1, "waiting": 0, "planned": 0, "closed": 3})
         bots = {bot["id"]: bot for bot in state["bots"]}
         self.assertEqual((bots["m4"]["status"], bots["m4"]["line"], bots["m4"]["place"]), ("working", "正在回复", None))
         self.assertEqual((bots["ds"]["status"], bots["ds"]["line"], bots["ds"]["place"]), ("working", "正在回复", "#6"))
-        # GLM 5.4 ruled on #4 and its push is still to be confirmed: no bot waits for a person.
+        # GLM 5.4 ruled on #4 and the merge request is still to be confirmed: no bot waits for a person. The fixer handed in its fix.
         self.assertEqual((bots["glm54"]["status"], bots["glm54"]["line"], bots["glm54"]["needs_you"]), ("ruled", "已裁定", 1))
         # Qwen handed in its report on #6 and waits for the ruling; DS and GLM are at work in #6.
         self.assertEqual((bots["qwen"]["status"], bots["qwen"]["line"], bots["glm"]["status"]), ("waiting", "等裁定", "working"))
+        self.assertEqual((bots["fixer"]["status"], bots["fixer"]["line"], bots["fixer"]["needs_you"]), ("idle", bots["fixer"]["purpose"], 0))
         # One open question on DS's side and one push waiting for a word on GLM 5.4's.
         self.assertEqual([(bot["id"], bot["needs_you"]) for bot in state["bots"] if bot["needs_you"]], [("ds", 1), ("glm54", 1)])
         code, health = panel.get("/api/health")
@@ -749,23 +1384,34 @@ class DemoTest(PanelCase):
     def test_the_demo_is_read_the_way_a_live_home_is(self) -> None:
         panel = self.use_panel(demo=True)
         chat = panel.get("/api/chats/item-4-glm54")[1]
-        self.assertEqual([block["type"] for block in chat["blocks"]], ["message", "turn", "message", "card"])
+        # The judge's chat: the request, its turn, its ruling, what the ways out said there, and the card one of them left.
+        self.assertEqual([block["type"] for block in chat["blocks"]], ["message", "turn", "message", "message", "message", "message", "card"])
+        self.assertEqual([block.get("text", "")[:22] for block in chat["blocks"][3:6]], ["这件事是排障类事项，这里不接，没有参与。", "这件事是排障类事项，这里不接，没有参与。", "这件事交给了出口「GitLab MR」。"])
         card = chat["blocks"][-1]
-        self.assertEqual((card["ask_state"], card["question"], card["options"], card["recommended"]), ("open", "这两段稿子推到群里吗？", ["推送", "不推送"], 0))
+        self.assertEqual((card["ask_state"], card["question"], card["options"], card["recommended"]), ("open", "在 GitLab 上建合并请求吗？limao/recommend，2 个文件，目标分支 master", ["创建 MR", "不创建"], 0))
         item = panel.get("/api/items/4")[1]
-        self.assertEqual((item["title"], item["status"], item["reporter"], item["group_name"]), ("已推荐商家群内不弹消息", "needs_you", "书瑶", "新云犀-使用反馈群"))
+        self.assertEqual((item["title"], item["status"], item["reporter"], item["group_name"], item["task_label"]), ("已推荐商家群内不弹消息", "needs_you", "书瑶", "新云犀-使用反馈群", "排障"))
         self.assertEqual([report["name"] for report in item["reports"]], ["Qwen", "DS", "GLM"])
         self.assertTrue(item["drafts"]["feedback"].startswith("书瑶，查到了"))
-        self.assertEqual([(push["target"], push["status"]) for push in item["pushes"]], [("feedback", "draft"), ("deep", "draft")])
+        self.assertEqual([(push["target"], push["status"]) for push in item["pushes"]], [("gitlab", "draft")])
         self.assertEqual([(ask["kind"], ask["bot_id"]) for ask in item["asks"]], [("push_confirm", "glm54")])
+        # The fix as handed in, the copy it was made in, and how each way out stands.
+        self.assertEqual((item["fixer"]["bot"], item["fixer"]["state"], item["work"]), ("fixer", "done", {"repo": "limao/recommend", "branch": "master", "commit": "a3f5c21d9e47b8"}))
+        self.assertEqual([(outlet["id"], outlet["state"]) for outlet in item["outlets"]], [("outwebhook", "skipped"), ("outspec", "skipped"), ("outgitlab", "running")])
+        fixer = panel.get("/api/chats/item-4-fixer")[1]
+        self.assertEqual([step["name"] for block in fixer["blocks"] if block["type"] == "turn" for step in block["steps"]], ["fix_read", "fix_edit", "fix_write", "fix_diff", "submit_fix"])
         finished = panel.get("/api/items/1")[1]
-        self.assertEqual((finished["status"], finished["verdict"]["decision"], [push["status"] for push in finished["pushes"]]), ("done", "adopt", ["sent", "sent"]))
+        self.assertEqual((finished["status"], finished["verdict"]["decision"], finished["task_label"], [(push["target"], push["status"]) for push in finished["pushes"]]), ("done", "adopt", "使用咨询", [("webhook", "sent")]))
+        self.assertEqual([(outlet["way"], outlet["state"]) for outlet in finished["outlets"]], [("webhook", "done"), ("spec", "skipped"), ("gitlab", "skipped")])
+        wish = panel.get("/api/items/7")[1]
+        self.assertEqual((wish["status"], wish["task_label"], wish["close_note"], [(outlet["way"], outlet["state"]) for outlet in wish["outlets"] if outlet["state"] == "done"]), ("done", "需求", "spec.md：已写入 spec.md", [("spec", "done")]))
+        self.assertEqual(wish["verdict"]["spec"].splitlines()[0], "# 按客户标签筛选")
         self.assertIsNotNone(panel.get("/api/chats/item-6-ds")[1]["live_turn"])
         m4 = panel.get("/api/bots/m4")[1]
         self.assertEqual((m4["home"]["headline"], m4["home"]["automations"][0]["label"], m4["home"]["automations"][0]["enabled"]), ("3 个需要你", "扫群", False))
         glm54 = panel.get("/api/bots/glm54")[1]
         # Its own chat first, then one chat per item it ruled on, the latest first.
-        self.assertEqual([chat["id"] for chat in glm54["chats"]], ["home-glm54", "item-4-glm54", "item-3-glm54", "item-1-glm54"])
+        self.assertEqual([chat["id"] for chat in glm54["chats"]], ["home-glm54", "item-4-glm54", "item-3-glm54", "item-1-glm54", "item-7-glm54"])
         self.assertEqual((glm54["home"]["headline"], glm54["home"]["needs_you"]), ("2 个需要你", 2))
 
     def test_the_demo_refuses_every_request_that_would_do_something(self) -> None:
@@ -792,7 +1438,18 @@ class DemoTest(PanelCase):
         for absent in ("<script src=", "<link ", "https://", "http://", "/Users/", str(Path.home())):
             self.assertNotIn(absent, page)
         answers = json.loads(re.search(r"window\.__HLJ_ANSWERS__=(.*?);\s*window\.fetch=", page, re.S).group(1))
-        self.assertEqual({key.split("/")[2] for key in answers}, {"state", "bots", "chats", "items"})
+        self.assertEqual({key.split("/")[2] for key in answers}, {"state", "bots", "chats", "items", "workflow", "models"})
+        # The models to choose from travel with the page too, their marks inside the file, and nothing said about keys.
+        vendors = answers["/api/models"]["vendors"]
+        self.assertTrue(all(vendor["logo"].startswith("data:image/svg+xml;base64,") for vendor in vendors))
+        self.assertEqual({vendor["has_key"] for vendor in vendors}, {None})
+        # The flow travels with the page too: the demo shows the shipped shape, and nothing in it can be changed.
+        flow = answers["/api/workflow"]
+        self.assertEqual([node["id"] for node in flow["nodes"]], SHIPPED)
+        self.assertEqual((len(flow["edges"]), flow["library"]), (len(DRAWN_LINES), []))
+        # The demo says nothing about what this machine has: whether a way out is ready is left open.
+        self.assertEqual([outlet["configured"] for outlet in flow["outlets"]], [None, None, None])
+        self.assertEqual([node["id"] for node in answers["/api/state"]["workflow"]["nodes"]], SHIPPED)
         self.assertEqual([key for key in answers if key.startswith("/api/state")], ["/api/state"])
         for bot_id in TEAM:
             self.assertIn(f"/api/bots/{bot_id}", answers)

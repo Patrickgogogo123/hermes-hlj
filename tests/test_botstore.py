@@ -26,7 +26,10 @@ botstore = load("plugins/hlj-team/botstore.py")
 
 class StoreCase(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(__import__("tempfile").TemporaryDirectory())
+        # Cleaned up as enterContext would, which the 3.9 the repository runs on has not got.
+        scratch = __import__("tempfile").TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.tmp = scratch.name
         self.db = Path(self.tmp) / "bots.sqlite3"
 
     def sql(self, query: str, *args: object) -> list[tuple]:

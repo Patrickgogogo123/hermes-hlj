@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The panel: the team's home on one local page.
 
-Five bots work out of it. The page shows each one's chats, the items they
+A team of bots works out of it: the five it ships with, or whichever the
+owner keeps on the flow. The page shows each one's chats, the items they
 make of what they read, and what needs the owner; it starts a bot's turn when
 the owner writes to it. It listens on 127.0.0.1 only: the page can start
 processes and operate a window, so it is never served to a network.
@@ -35,10 +36,16 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import botgraph  # noqa: E402
+import botgitlab  # noqa: E402
+import botkeys  # noqa: E402
+import botmodel  # noqa: E402
+import botmodels  # noqa: E402
 import botstore  # noqa: E402
 import botview  # noqa: E402
 import bothost  # noqa: E402
 import launcher  # noqa: E402
+from bots import catalog  # noqa: E402
 from panel_page import PAGE  # noqa: E402
 
 HOME = launcher.default_home()
@@ -104,13 +111,16 @@ def _avatar_svg(bot: dict[str, Any]) -> str:
 
 
 def avatar(bot: dict[str, Any]) -> tuple[bytes, str]:
-    """The bot's picture: a file its owner put in the assets folder, else its initial on its colour."""
+    """The bot's picture: a file its owner put in the assets folder, else the mark of its model's vendor, else its initial on its colour."""
     config = _config()
     assets = Path(config["bots_root"]) / "assets"
     for candidate in (assets / f"{bot['id']}.svg", assets / f"{bot['id']}.png", assets / str(bot.get("avatar") or "")):
         name = str(candidate.name)
         if candidate.parent == assets and _NAME.fullmatch(name) and candidate.is_file() and candidate.stat().st_size <= 512 * 1024:
             return candidate.read_bytes(), "image/svg+xml" if candidate.suffix == ".svg" else "image/png"
+    mark = botmodels.tile(botmodels.vendor_of(bot.get("model")))
+    if mark:
+        return mark.encode("utf-8"), "image/svg+xml"
     return _avatar_svg(bot).encode("utf-8"), "image/svg+xml"
 
 
@@ -134,9 +144,9 @@ def _rows(db: Path) -> dict[str, list[dict[str, Any]]]:
 
 
 def _listing(config: dict[str, Any], rows: dict[str, list[dict[str, Any]]], now: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    team = bothost.bots(config)
-    side = botview.sidebar(team, rows["chats"], rows["live"] + rows["ended"], rows["asks"], now, _alive, rows["links"], rows["items"])
-    listing = botview.item_rows(rows["items"], rows["links"], rows["asks"], rows["live"], team, now, _alive)
+    # The side shows the team as it stands on the flow; an item on its way may still name a bot that was since taken off it.
+    side = botview.sidebar(bothost.bots(config), rows["chats"], rows["live"] + rows["ended"], rows["asks"], now, _alive, rows["links"], rows["items"])
+    listing = botview.item_rows(rows["items"], rows["links"], rows["asks"], rows["live"], bothost.library(config), now, _alive)
     return side, listing
 
 
@@ -149,8 +159,13 @@ def state() -> dict[str, Any]:
         listing = []
     else:
         side, listing = _listing(config, _rows(db), now)
+    # Whether each bot's key is there is said by name: a card that cannot work says so and asks for it.
+    keys = {bot["id"]: bothost.public(bot, config) for bot in bothost.bots(config)}
     for row in side:
         row["avatar_src"] = _avatar_src(row)
+        # The demo shows the team, not this machine: it says nothing about keys either.
+        row["has_key"] = None if DEMO else bool(keys.get(row["id"], {}).get("has_key"))
+        row["key_name"] = "" if DEMO else str(keys.get(row["id"], {}).get("key_name") or "")
     groups = botview.groups(listing, include_closed=True)
     return {
         "now": now,
@@ -159,14 +174,15 @@ def state() -> dict[str, Any]:
         "ready": {"ready": True, "problems": [], "warnings": [], "push": "ask"} if DEMO else bothost.readiness(config),
         "bots": side, "items": listing,
         "counts": {group["key"]: len(group["items"]) for group in groups},
+        # The flow as the page draws it, with whether each way out on it has what it needs, and what the kinds cost.
+        "workflow": {**botgraph.public(config), "outlets": _outlets(config), "waykinds": _way_kinds(config)},
     }
 
 
 def bot_view(bot_id: str) -> dict[str, Any] | None:
     """One bot's side panel: its activity, its chats and the schedules it runs on."""
     config, db = _config(), _db()
-    team = bothost.bots(config)
-    bot = next((entry for entry in team if entry["id"] == bot_id), None)
+    bot = _bot(config, bot_id)
     if bot is None:
         return None
     now = datetime.now(timezone.utc).isoformat()
@@ -182,8 +198,7 @@ def bot_view(bot_id: str) -> dict[str, Any] | None:
 def bot_dialogue(bot_id: str) -> dict[str, Any] | None:
     """One bot's conversations with the other bots, newest item first."""
     config, db = _config(), _db()
-    team = bothost.bots(config)
-    bot = next((entry for entry in team if entry["id"] == bot_id), None)
+    bot = _bot(config, bot_id)
     if bot is None:
         return None
     now = datetime.now(timezone.utc).isoformat()
@@ -197,7 +212,7 @@ def bot_dialogue(bot_id: str) -> dict[str, Any] | None:
         items, links, turns, asks, journals = [], [], [], [], {}
     return {
         "bot": bothost.public(bot, None if DEMO else config),
-        "threads": botview.dialogue(bot_id, team, items, links, journals, turns, asks, now, _alive),
+        "threads": botview.dialogue(bot_id, bothost.bots(config), items, links, journals, turns, asks, now, _alive),
         "now": now,
     }
 
@@ -207,7 +222,7 @@ def chat_view(chat_id: str) -> dict[str, Any] | None:
     chat = botstore.chat(db, chat_id) if Path(db).exists() else None
     if chat is None:
         return None
-    bot = next((entry for entry in bothost.bots(config) if entry["id"] == chat["bot_id"]), None)
+    bot = _bot(config, str(chat["bot_id"]))
     now = datetime.now(timezone.utc).isoformat()
     turns = botstore.turns(db, statuses=botstore.TURN_STATES, chat_id=chat_id)
     asks = [row for row in botstore.asks(db, status=None) if row["chat_id"] == chat_id]
@@ -228,7 +243,7 @@ def item_view(number: int) -> dict[str, Any] | None:
         return None
     now = datetime.now(timezone.utc).isoformat()
     return botview.item_detail(
-        item, botstore.events(db, number), botstore.links(db, number), botstore.asks(db, status=None), botstore.pushes(db, number), bothost.bots(config), now,
+        item, botstore.events(db, number), botstore.links(db, number), botstore.asks(db, status=None), botstore.pushes(db, number), bothost.library(config), now,
     )
 
 
@@ -271,8 +286,7 @@ def file(parts: list[str]) -> tuple[bytes, str] | None:
 def post_chat(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
     config = _config()
     bot_id = str(payload.get("bot_id") or "").strip()
-    team = {bot["id"] for bot in bothost.bots(config)}
-    if bot_id not in team:
+    if _bot(config, bot_id) is None:
         return {"ok": False, "error": "没有这个 bot。"}, 404
     wanted = payload.get("paths") if isinstance(payload.get("paths"), list) else []
     paths = launcher.safe_images(config, [str((entry or {}).get("path") if isinstance(entry, dict) else entry) for entry in wanted])
@@ -326,6 +340,84 @@ def retry_item(number: int) -> tuple[dict[str, Any], int]:
     return answer, 200 if answer.get("ok") else 400
 
 
+def set_type(number: int, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Change what kind of matter an item is. Whoever stood aside for the old kind gets its turn for the new one.
+
+    Once anything has left the flow for an item, its kind is what it was: to change it then would be to send it somewhere else.
+    """
+    import botflow
+
+    config, db = _config(), _db()
+    item = botstore.item(db, number)
+    if item is None:
+        return {"ok": False, "error": "没有找到这件事。"}, 404
+    task_type = str(payload.get("task_type") or "").strip()
+    if task_type not in catalog.TASK_TYPES:
+        return {"ok": False, "error": "事项只能是排障、使用咨询或需求。"}, 200
+    if item["status"] in botstore.CLOSED_STATUSES:
+        return {"ok": False, "error": "这件事已经关了，类型不能再改。"}, 200
+    if botflow.delivered(config, number):
+        return {"ok": False, "error": "这件事已经有东西送出去了，类型不能再改。"}, 200
+    was = str(item.get("task_type") or "debug")
+    state: dict[str, Any] = {}
+    if task_type != was:
+        botstore.set_item(db, number, task_type=task_type)
+        botstore.add_event(
+            db, number, "status", {"kind": "owner"},
+            {"from": botview.TASK_LABEL.get(was, was), "to": botview.TASK_LABEL[task_type], "note": "改了类型"},
+        )
+        if item["status"] != "planned":
+            # Whoever stood aside is forgotten, and what is at the top and has no link is begun again; the rest the flow works out.
+            botstore.clear_links(db, number, states=("skipped",))
+            botstore.set_status(db, number, "working", {"kind": "owner"}, note="改了类型")
+            botstore.set_item(db, number, wait_event=None)
+            botflow.revive(config, number)
+            state = botflow.converge(config, number)
+    return {"ok": True, "item": number, "task_type": task_type, "state": state}, 200
+
+
+# How long a soul may be: a page of instructions, not a book.
+SOUL_CHARS = 20000
+
+
+def soul_of(bot_id: str) -> tuple[dict[str, Any], int]:
+    """A bot's words, and whether they are its owner's or the ones it ships with."""
+    if _bot(_config(), bot_id) is None:
+        return {"ok": False, "error": "没有这个 bot。"}, 404
+    text, mine = catalog.soul_of(_config(), bot_id)
+    return {"ok": True, "soul": text, "overridden": mine}, 200
+
+
+def save_soul(bot_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Write over a bot's words from the page. They are kept in the bot's own folder in the home, so the repository is never touched.
+
+    An empty text takes the owner's words away: the bot goes back to the ones it ships with. So does a text that is
+    exactly those words: nothing is kept over them, and the page says the bot goes by the shipped ones.
+    A turn already running goes on with the words it started with; the next one starts with these.
+    """
+    config = _config()
+    if _bot(config, bot_id) is None:
+        return {"ok": False, "error": "没有这个 bot。"}, 404
+    text = str(payload.get("soul") or "").strip()
+    if len(text) > SOUL_CHARS:
+        return {"ok": False, "error": f"人格太长了，最多 {SOUL_CHARS} 个字符。"}, 200
+    if text and not text.lstrip().startswith("#"):
+        return {"ok": False, "error": "人格要用 Markdown 写，第一行是它的名字，例如「# GLM 5.4」。"}, 200
+    if text:
+        with suppress(OSError):
+            text = "" if catalog.soul(bot_id).strip() == text else text
+    path = Path(config["bots_root"]) / bot_id / "SOUL.md"
+    try:
+        if text:
+            botkeys.write_private(path, text + "\n")
+        else:
+            with suppress(OSError):
+                path.unlink()
+    except OSError:
+        return {"ok": False, "error": "没能写进 bot 的文件夹。"}, 500
+    return {"ok": True, "overridden": bool(text), "soul": catalog.soul_of(_config(), bot_id)[0]}, 200
+
+
 def save_uploads(body: bytes, content_type: str) -> tuple[list[str], str | None]:
     """Screenshots sent from the page, stored under the home's upload directory for the next message."""
     config = _config()
@@ -353,6 +445,404 @@ def save_uploads(body: bytes, content_type: str) -> tuple[list[str], str | None]
     if not saved and root.exists():
         root.rmdir()
     return saved, None if saved or not body else "没有可用的图片：只收 png / jpg / jpeg / webp / gif / bmp，每张不超过 20MB，最多 6 张。"
+
+
+# ---------------------------------------------------------------- a bot's key
+
+def _bot(config: dict[str, Any], bot_id: str) -> dict[str, Any] | None:
+    """A bot by its id, among all there are: one only in the library still has its chats, its key and its settings."""
+    return next((entry for entry in bothost.library(config) if entry["id"] == bot_id), None)
+
+
+def _key_name(bot: dict[str, Any], config: dict[str, Any]) -> str:
+    return str(bothost.public(bot, config).get("key_name") or "")
+
+
+def key_status(bot_id: str) -> tuple[dict[str, Any], int]:
+    """What the page may know about a bot's key: its variable's name, whether it holds something, who else answers with it."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    config = _config()
+    bot = _bot(config, bot_id)
+    if bot is None:
+        return {"ok": False, "error": "没有这个 bot。"}, 404
+    name = _key_name(bot, config)
+    # A key belongs to a provider, so every bot on that provider answers with the same one.
+    shared = [entry["name"] for entry in bothost.library(config) if entry["id"] != bot_id and name and _key_name(entry, config) == name]
+    return {"ok": True, "bot_id": bot_id, **botkeys.status(config.get("values") or {}, name), "shared_with": shared}, 200
+
+
+def save_key(bot_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Keep the key the owner typed, under the name this bot's provider names. The answer says the name, never the value."""
+    config = _config()
+    bot = _bot(config, bot_id)
+    if bot is None:
+        return {"ok": False, "error": "没有这个 bot。"}, 404
+    name = _key_name(bot, config)
+    if not name:
+        return {"ok": False, "error": "这个 bot 的服务商没有说密钥放在哪个变量里。"}, 200
+    try:
+        botkeys.save(HOME, name, payload.get("value"))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 200
+    except OSError:
+        return {"ok": False, "error": "没能写进 .env。"}, 500
+    # A value the panel started with would stand over the file until a restart: the new one takes its place now.
+    os.environ[name] = botkeys.value_of(payload.get("value"))
+    answer, status = key_status(bot_id)
+    return {**answer, "ok": True}, status
+
+
+# What a refused check means, in words; the rest come from the table the chat uses.
+_CHECK_LABELS = {"MODEL_NO_CREDENTIAL": "没有配置密钥", "MODEL_BAD_RESPONSE": "模型没有返回消息", "CHECK_FAILED": "没能验证"}
+
+
+def check_key(bot_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Whether a key opens this bot's model: one call of a single token, and nothing written anywhere."""
+    config = _config()
+    bot = _bot(config, bot_id)
+    if bot is None:
+        return {"ok": False, "error": "没有这个 bot。"}, 404
+    name = _key_name(bot, config)
+    try:
+        value = botkeys.value_of(payload.get("value"))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 200
+    probe = {**config, "values": {**(config.get("values") or {}), name: value}}
+    try:
+        botmodel.complete(probe, {**bot, "params": {"max_tokens": 1}}, [{"role": "user", "content": "ping"}], timeout=20)
+    except botmodel.ModelError as exc:
+        return {"ok": False, "code": exc.code, "label": _CHECK_LABELS.get(exc.code) or botview.reason(exc.code)}, 200
+    except Exception:  # noqa: BLE001 - whatever the gateway did, the owner gets a word and not a traceback
+        return {"ok": False, "code": "CHECK_FAILED", "label": _CHECK_LABELS["CHECK_FAILED"]}, 200
+    return {"ok": True}, 200
+
+
+# ---------------------------------------------------------------- the ways out and what they need of this machine
+
+# Which variable each way out's secret is kept under. spec.md writes a file of this machine and needs nothing.
+_OUTLET_ENVS: dict[str, tuple[str, ...]] = {"gitlab": (botgitlab.TOKEN_ENV,), "webhook": botgraph.WEBHOOK_ENVS, "spec": ()}
+
+
+def _outlet_env(way: str, payload: dict[str, Any]) -> tuple[str | None, str]:
+    """The variable one way out's secret goes under, from what the dialog sent. (None, why) when the name is no good."""
+    envs = _OUTLET_ENVS.get(way)
+    if not envs:
+        return None, ""
+    if len(envs) == 1:
+        return envs[0], ""
+    env = str(payload.get("env") or "").strip()
+    if env not in envs:
+        return None, "要用反馈群或研发群的地址变量。"
+    return env, ""
+
+
+def _webhook_url(value: str) -> str | None:
+    """A group robot's address as it will be sent to, or why it cannot be one. Only its shape is judged here."""
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return "群机器人地址要以 http 或 https 开头，还要有主机名。"
+    return None
+
+
+def save_outlet_key(way: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Keep what the owner pasted for a way out, under its variable's name. The answer says the name, never the value."""
+    env, why = _outlet_env(way, payload)
+    if env is None:
+        return {"ok": False, "error": why or "这个出口不用配密钥。"}, 404 if way not in _OUTLET_ENVS else 200
+    try:
+        value = botkeys.value_of(payload.get("value"))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 200
+    if way == "webhook":
+        why = _webhook_url(value)
+        if why:
+            return {"ok": False, "error": why}, 200
+    try:
+        botkeys.save(HOME, env, value)
+    except OSError:
+        return {"ok": False, "error": "没能写进 .env。"}, 500
+    # A value the panel started with would stand over the file until a restart: the new one takes its place now.
+    os.environ[env] = value
+    return {"ok": True, "name": env, "from_shell": env in launcher.SHELL_ENV}, 200
+
+
+def check_outlet_key(way: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Whether what was pasted would work, tried without writing anything anywhere.
+
+    GitLab is asked for /user with the token as typed; a group robot's address is only judged by its
+    shape here — pinging it would put a message in the group, and that is the owner's send, not a check.
+    """
+    env, why = _outlet_env(way, payload)
+    if env is None:
+        return {"ok": False, "error": why or "这个出口不用配密钥。"}, 404 if way not in _OUTLET_ENVS else 200
+    try:
+        value = botkeys.value_of(payload.get("value"))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 200
+    if way == "webhook":
+        why = _webhook_url(value)
+        if why:
+            return {"ok": False, "error": why}, 200
+        return {"ok": True, "message": "地址格式没问题。真的通不通，要等第一次推送才知道。"}, 200
+    try:
+        answer = botgitlab.check_token(_config(), value)
+    except botgitlab.GitlabError as exc:
+        return {"ok": False, "error": exc.message}, 200
+    return {"ok": True, "message": answer["message"]}, 200
+
+
+# ---------------------------------------------------------------- a bot's model and name, and a bot made on the page
+
+_BAD_MODEL = "模型 ID 只能用字母、数字和 . - _ : @，最多 120 个字符。"
+
+
+def providers() -> tuple[dict[str, Any], int]:
+    """The providers a bot may answer on: where each one is, the name of the variable that holds its key, and whether it does."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    config = _config()
+    values = config.get("values") or {}
+    listed = []
+    for alias, spec in (config.get("triage_providers") or {}).items():
+        if isinstance(spec, dict):
+            vendor = botmodels.vendor_named(alias)
+            listed.append({
+                "alias": alias, "name": vendor["name"] if vendor else "", "base_url": str(spec.get("base_url") or ""),
+                **botkeys.status(values, spec.get("auth_env")),
+            })
+    return {"ok": True, "providers": listed}, 200
+
+
+def _logo_src(vendor: str) -> str:
+    """Where the page finds a vendor's mark: the panel serves it, and a snapshot carries it inside its file."""
+    if SNAPSHOT:
+        return "data:image/svg+xml;base64," + base64.b64encode(botmodels.tile(vendor).encode("utf-8")).decode("ascii")
+    return botmodels.LOGO_ROUTE + vendor
+
+
+def models() -> tuple[dict[str, Any], int]:
+    """The vendors and the models there are to choose from, each with whether it can be called from this home.
+
+    The demo shows what there is to choose, and says nothing about this machine's keys.
+    """
+    shown = botmodels.presets(None if DEMO else _config())
+    for vendor in shown:
+        vendor["logo"] = _logo_src(vendor["id"])
+        if DEMO:
+            vendor.update(ready=True, has_key=None, key_name="")
+    return {"ok": True, "vendors": shown, "note": botmodels.NOTE}, 200
+
+
+def model_name(model: str, bot_id: str = "") -> tuple[dict[str, Any], int]:
+    """What a bot would be called with this model, and whose mark it would wear. One place decides, and the page asks rather than guessing.
+
+    A shipped bot keeps its shipped name for as long as it runs its shipped model, so the answer depends on who asks.
+    """
+    model = str(model or "").strip()[:200]
+    valid = bool(catalog.MODEL_NAME.fullmatch(model))
+    shipped = next((entry for entry in catalog.BOTS if entry["id"] == bot_id), None)
+    name = str(shipped["name"]) if shipped is not None and valid and shipped["model"] == model else catalog.model_label(model)
+    vendor = botmodels.vendor_of(model) if valid else ""
+    return {"ok": True, "valid": valid, "name": name if valid else "", "vendor": vendor, "logo": _logo_src(vendor) if vendor else ""}, 200
+
+
+def settings_of(bot_id: str) -> tuple[dict[str, Any], int]:
+    """What the settings dialog opens on: the bot's model, its provider, and the name its owner gave it, if any."""
+    config = _config()
+    bot = _bot(config, bot_id)
+    if bot is None:
+        return {"ok": False, "error": "没有这个 bot。"}, 404
+    saved = catalog.saved_of(config, bot_id)
+    return {
+        "ok": True, "model": str(bot.get("model") or ""), "provider": str(bot.get("provider") or ""), "name": str(saved.get("name") or "").strip()[:80],
+        # Who made the model, so that the dialog opens on that vendor's models.
+        "vendor": botmodels.vendor_of(bot.get("model")),
+    }, 200
+
+
+def save_settings(bot_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Change a bot from the page: the model that answers for it, the provider it answers on, the name it goes by.
+
+    It is written to the bot's own bot.json, so it outlives the panel. Nothing else about the bot moves.
+    """
+    config = _config()
+    if _bot(config, bot_id) is None:
+        return {"ok": False, "error": "没有这个 bot。"}, 404
+    saved = dict(catalog.saved_of(config, bot_id))
+    updates: dict[str, Any] = {}
+    if "model" in payload:
+        model = str(payload.get("model") or "").strip()
+        if not catalog.MODEL_NAME.fullmatch(model):
+            return {"ok": False, "error": _BAD_MODEL}, 200
+        updates["model"] = model
+    if "provider" in payload:
+        provider = str(payload.get("provider") or "").strip()
+        if provider not in (config.get("triage_providers") or {}):
+            return {"ok": False, "error": "没有这个服务商。"}, 200
+        updates["provider"] = provider
+    if "name" in payload:
+        # An empty name is no name: the bot goes back to being called after its model.
+        name = str(payload.get("name") or "").strip()[:80]
+        if name:
+            updates["name"] = name
+        else:
+            saved.pop("name", None)
+    if "params" in payload:
+        if not isinstance(payload["params"], dict):
+            return {"ok": False, "error": "模型参数必须是一个对象。"}, 200
+        updates["params"] = payload["params"]
+    if "role" in payload:
+        # A bot may change the part it plays, and with it the band it sits in; intake is the entry itself and does not move.
+        role = str(payload.get("role") or "").strip()
+        if role not in ("locator", "judge", "fixer"):
+            return {"ok": False, "error": "角色只能是定位、裁定或修复；采集是流程的入口，不在这里改。"}, 200
+        if str((_bot(config, bot_id) or {}).get("role") or "") == "intake":
+            return {"ok": False, "error": "采集是流程的入口，不能改成别的角色。"}, 200
+        updates["role"] = role
+    botkeys.write_json(Path(config["bots_root"]) / bot_id / "bot.json", {**saved, **updates})
+    if "model" in updates:
+        # A model named in .env would stand over the one chosen here, while the panel runs and after it restarts.
+        name = f"HLJ_BOT_{bot_id.upper()}_MODEL"
+        botkeys.unset(HOME, name)
+        os.environ.pop(name, None)
+    config = _config()
+    dropped: list[str] = []
+    if "role" in updates:
+        # A bot that changed parts can leave lines behind that would now run uphill: those are taken out and named,
+        # so the flow on file is always one the engine can run.
+        shape = botgraph.load(config)
+        roles = botgraph.parts(config, shape)
+        names = {bot["id"]: str(bot.get("name") or bot["id"]) for bot in catalog.definitions(config)}
+        names.update({node["id"]: botview.OUTLET_NAME.get(str(node.get("outlet") or ""), node["id"]) for node in shape["nodes"] if node["id"] not in names})
+        keep = [edge for edge in shape["edges"] if botgraph._downhill(str(roles.get(edge["from"]) or ""), str(roles.get(edge["to"]) or ""))]
+        fallen = [edge for edge in shape["edges"] if edge not in keep]
+        if fallen:
+            botgraph.save(config, {"nodes": shape["nodes"], "edges": keep})
+            dropped = [f"{names.get(edge['from'], edge['from'])} → {names.get(edge['to'], edge['to'])}" for edge in fallen]
+    return {"ok": True, "bot": bothost.public(_bot(config, bot_id) or {}, config), **({"dropped": dropped} if dropped else {})}, 200
+
+
+def make_bot(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """A bot made on the page: a folder of its own under the home with a bot.json in it, and nothing in the repository."""
+    config = _config()
+    role = str(payload.get("role") or "")
+    model = str(payload.get("model") or "").strip()
+    provider = str(payload.get("provider") or "").strip()
+    if role not in catalog.ROLES:
+        return {"ok": False, "error": "节点只能是采集、定位、裁定或修复。"}, 200
+    if not catalog.MODEL_NAME.fullmatch(model):
+        return {"ok": False, "error": _BAD_MODEL}, 200
+    if provider not in (config.get("triage_providers") or {}):
+        return {"ok": False, "error": "没有这个服务商。"}, 200
+    taken = {bot["id"] for bot in catalog.definitions(config)} | {node["id"] for node in botgraph.load(config)["nodes"]}
+    # The id is read off the model's name, within the letters and digits an id may have; a taken one gets a number.
+    stem = re.sub(r"[^a-z0-9]", "", catalog.model_label(model).lower())[:16]
+    # The names of the ways out are taken: a bot may not be called one of them.
+    if not catalog.BOT_ID.fullmatch(stem) or stem in botgraph.OUTLETS:
+        stem = (role[0] + stem)[:16]
+    bot_id, serial = stem, 1
+    while bot_id in taken:
+        serial += 1
+        bot_id = f"{stem[:14]}{serial}"
+    params = payload.get("params")
+    definition: dict[str, Any] = {"role": role, "model": model, "provider": provider, "params": params if isinstance(params, dict) else dict(catalog.DEFAULTS[role]["params"])}
+    name = str(payload.get("name") or "").strip()[:80]
+    if name:
+        definition["name"] = name
+    purpose = str(payload.get("purpose") or "").strip()[:200]
+    if purpose:
+        definition["purpose"] = purpose
+    botkeys.write_json(Path(config["bots_root"]) / bot_id / "bot.json", definition)
+    # It stands on the flow from the start, joined to nobody: the owner draws the lines from there.
+    shape = botgraph.load(config)
+    _kept, problems = botgraph.save(config, {"nodes": [*shape["nodes"], {"id": bot_id, "x": None, "y": None}], "edges": shape["edges"]})
+    # Its own chat is there before anything is ever said in it, as every other bot's is.
+    bothost.ensure(config)
+    bot = _bot(_config(), bot_id)
+    if bot is None:
+        return {"ok": False, "error": "没能建上这个 bot。"}, 500
+    answer: dict[str, Any] = {"ok": True, "id": bot_id, "bot": bothost.public(bot, _config()), "placed": not problems}
+    if problems:
+        answer["warning"] = f"建好了，但没能放到流程图上：{problems[0]}"
+    return answer, 200
+
+
+# ---------------------------------------------------------------- the flow
+
+def _card(bot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """What the page needs to draw a bot as a card: how it looks, and whether it can work."""
+    shown = bothost.public(bot, None if DEMO else config)
+    return {
+        "id": bot["id"], "name": bot["name"], "role": bot["role"], "model": bot["model"], "provider": bot["provider"],
+        "color": bot.get("color") or "", "avatar": bot.get("avatar") or "", "avatar_src": _avatar_src(bot), "types": list(bot.get("types") or []),
+        "has_key": None if DEMO else bool(shown["has_key"]), "key_name": "" if DEMO else str(shown.get("key_name") or ""),
+    }
+
+
+def _ready_ways(config: dict[str, Any]) -> dict[str, tuple[Any, str, tuple[str, ...]]]:
+    """What each kind of way out still needs of this machine: the name of a variable, never what is in it.
+
+    The demo says nothing about this machine, so there each is left open.
+    """
+    values = None if DEMO else (config.get("values") or {})
+    envs = botgraph.WEBHOOK_ENVS
+    return {
+        "webhook": (any(str(values.get(env) or "").strip() for env in envs) if values is not None else None, "群机器人地址（" + envs[0] + "）", envs),
+        "gitlab": (bool(values and str(values.get(botgitlab.TOKEN_ENV) or "").strip()) if values is not None else None, botgitlab.TOKEN_ENV, (botgitlab.TOKEN_ENV,)),
+        # A file on this machine needs nothing but the item's own folder.
+        "spec": (None if DEMO else True, "事项目录下的 spec.md", ()),
+    }
+
+
+def _outlet_card(node: dict[str, Any], way: str, ready: dict[str, tuple[Any, str, tuple[str, ...]]]) -> dict[str, Any]:
+    """One way-out node on the flow, as its card is drawn: which way it is, what it takes, and whether it is ready.
+
+    Two nodes of the same way differ in what they take and, for a message to a group, in which robot's address they use.
+    """
+    settings = node.get("settings") or {}
+    configured, detail, envs = ready[way]
+    if way == "webhook" and str(settings.get("env") or "") in botgraph.WEBHOOK_ENVS:
+        detail = "群机器人地址（" + str(settings["env"]) + "）"
+    return {"id": node["id"], "way": way, "name": botview.OUTLET_NAME[way], "types": list(node.get("types") or botgraph.OUTLET_TYPES[way]), "configured": configured, "detail": detail,
+            # A variable the shell already holds would stand over the file after a restart; the dialog says so.
+            "from_shell": None if configured is None else any(env in launcher.SHELL_ENV for env in envs)}
+
+
+def _outlets(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """The way-out nodes the flow carries now, each as its card is drawn. A flow may carry any number of each kind."""
+    ready = _ready_ways(config)
+    return [_outlet_card(node, botgraph.way_of(node), ready) for node in botgraph.load(config)["nodes"] if botgraph.way_of(node)]
+
+
+def _way_kinds(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """The kinds of way out there are, for the dialog that puts another one on the flow."""
+    ready = _ready_ways(config)
+    return [{"way": way, "name": botview.OUTLET_NAME[way], "types": list(botgraph.OUTLET_TYPES[way]), "configured": ready[way][0], "detail": ready[way][1]} for way in botgraph.WAY_NAMES]
+
+
+def workflow_view() -> tuple[dict[str, Any], int]:
+    """The flow as it is drawn, every bot that is not on it yet, the providers a new one may answer on, and the ways out."""
+    config = _config()
+    shape = botgraph.public(config)
+    on_flow = {node["id"] for node in shape["nodes"]}
+    return {
+        "ok": True, **shape,
+        "library": [_card(bot, config) for bot in bothost.library(config) if bot["id"] not in on_flow],
+        "providers": [] if DEMO else (providers()[0].get("providers") or []),
+        "outlets": _outlets(config),
+        "waykinds": _way_kinds(config),
+    }, 200
+
+
+def save_workflow(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Keep the flow as the owner drew it. What is wrong with it comes back in words, and nothing is kept then."""
+    kept, problems = botgraph.save(_config(), payload)
+    if problems:
+        return {"ok": False, "error": problems[0], "problems": problems}, 200
+    # A bot newly put on the flow gets its folder and its own chat, as every other bot has.
+    bothost.ensure(_config())
+    return workflow_view()
 
 
 # ---------------------------------------------------------------- the pipeline that ran before the team
@@ -492,9 +982,38 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 _json(self, {"ok": True, "source": "demo" if DEMO else "live", "home": None if DEMO else str(HOME), "port": PORT})
                 return
+            if path == "/api/providers":
+                _json(self, *providers())
+                return
+            if path == "/api/model-name":
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                _json(self, *model_name((query.get("model") or [""])[0], (query.get("bot") or [""])[0]))
+                return
+            if path == "/api/workflow":
+                _json(self, *workflow_view())
+                return
+            if path == "/api/models":
+                _json(self, *models())
+                return
+            if len(parts) == 3 and parts[:2] == ["api", "logos"]:
+                picture = botmodels.tile(parts[2])
+                if not picture:
+                    _json(self, {"error": "没有这个厂商的图标。"}, 404)
+                    return
+                _bytes(self, picture.encode("utf-8"), "image/svg+xml", {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+                return
             if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "dialogue":
                 found = bot_dialogue(parts[2])
                 _json(self, found if found else {"error": "没有这个 bot。"}, 200 if found else 404)
+                return
+            if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "key":
+                _json(self, *key_status(parts[2]))
+                return
+            if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "settings":
+                _json(self, *settings_of(parts[2]))
+                return
+            if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "soul":
+                _json(self, *soul_of(parts[2]))
                 return
             if len(parts) == 3 and parts[:2] == ["api", "bots"]:
                 found = bot_view(parts[2])
@@ -509,7 +1028,7 @@ class Handler(BaseHTTPRequestHandler):
                 _json(self, found if found else {"error": "没有找到这件事。"}, 200 if found else 404)
                 return
             if len(parts) == 3 and parts[:2] == ["api", "avatars"]:
-                team = {bot["id"]: bot for bot in bothost.bots(_config())}
+                team = {bot["id"]: bot for bot in bothost.library(_config())}
                 if parts[2] not in team:
                     _json(self, {"error": "没有这个 bot。"}, 404)
                     return
@@ -575,6 +1094,30 @@ class Handler(BaseHTTPRequestHandler):
                 answer, status = post_chat(payload)
                 _json(self, answer, status)
                 return
+            if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "key":
+                _json(self, *save_key(parts[2], payload))
+                return
+            if len(parts) == 5 and parts[:2] == ["api", "bots"] and parts[3:] == ["key", "check"]:
+                _json(self, *check_key(parts[2], payload))
+                return
+            if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "settings":
+                _json(self, *save_settings(parts[2], payload))
+                return
+            if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "soul":
+                _json(self, *save_soul(parts[2], payload))
+                return
+            if len(parts) == 4 and parts[:2] == ["api", "outlets"] and parts[3] == "key":
+                _json(self, *save_outlet_key(parts[2], payload))
+                return
+            if len(parts) == 5 and parts[:2] == ["api", "outlets"] and parts[3:] == ["key", "check"]:
+                _json(self, *check_outlet_key(parts[2], payload))
+                return
+            if path == "/api/bots":
+                _json(self, *make_bot(payload))
+                return
+            if path == "/api/workflow":
+                _json(self, *save_workflow(payload))
+                return
             if len(parts) == 4 and parts[:2] == ["api", "chats"] and parts[3] == "read":
                 if not botstore.chat(_db(), parts[2]):
                     _json(self, {"ok": False, "error": "没有找到这段聊天。"}, 404)
@@ -598,6 +1141,8 @@ class Handler(BaseHTTPRequestHandler):
                     answer, status = close_item(number, "done", "你标记为已完成")
                 elif action == "retry":
                     answer, status = retry_item(number)
+                elif action == "type":
+                    answer, status = set_type(number, payload)
                 else:
                     answer, status = {"ok": False, "error": "没有这个操作。"}, 404
                 _json(self, answer, status)
@@ -629,7 +1174,7 @@ def snapshot(destination: Path) -> None:
     """The demo page as one file: the same HTML, with the demo answers embedded instead of fetched."""
     global SNAPSHOT
     SNAPSHOT = True
-    answers: dict[str, object] = {"/api/state": state()}
+    answers: dict[str, object] = {"/api/state": state(), "/api/workflow": workflow_view()[0], "/api/models": models()[0]}
     db = _db()
     for bot in bothost.bots(_config()):
         answers[f"/api/bots/{bot['id']}"] = bot_view(bot["id"])

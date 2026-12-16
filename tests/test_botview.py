@@ -42,7 +42,10 @@ class TeamCase(unittest.TestCase):
     """A small team at work, written through the store's own functions."""
 
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        # Cleaned up as enterContext would, which the 3.9 the repository runs on has not got.
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.tmp = scratch.name
         self.db = Path(self.tmp) / "bots.sqlite3"
         botstore.ensure_home_chats(self.db, [bot["id"] for bot in BOTS])
 
@@ -151,7 +154,7 @@ class SidebarTests(TeamCase):
         botstore.append(self.db, "home-glm", "message", "bot", {"text": "报告写好了。"})
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "glm")
         self.assertEqual((row["status"], row["unread"]), ("idle", 1))
-        self.assertEqual([row["id"] for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)], ["m4", "qwen", "ds", "glm", "glm54"])
+        self.assertEqual([row["id"] for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)], ["m4", "qwen", "ds", "glm", "glm54", "fixer"])
 
 
 class ItemListTests(TeamCase):
@@ -186,7 +189,7 @@ class ItemListTests(TeamCase):
     def test_each_row_says_where_the_item_stands(self):
         self.build()
         stage = {row["number"]: row["stage"] for row in self.rows()}
-        self.assertEqual(stage[2], "等 M4 派发")
+        self.assertEqual(stage[2], "等采集派发")
         self.assertEqual(stage[3], "Qwen、DS、GLM 正在查")
         self.assertEqual(stage[4], "是在线索列表还是客户档案里搜的？")
         self.assertEqual(stage[1], "等数仓同步到今天的数据")

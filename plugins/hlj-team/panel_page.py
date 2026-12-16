@@ -97,33 +97,87 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .avatar img{display:block;width:100%;height:100%;border-radius:inherit;object-fit:cover}
 .avatar.sm{width:26px;height:26px;border-radius:9px}
 .avatar.none{border:1px dashed var(--line-strong)}
+/* A vendor's mark is a small white tile: it reads the same on the paper and in the dark. */
+.vlogo{display:inline-block;flex:none;width:22px;height:22px;border-radius:8px;background:#fff}
+.vlogo.lg{width:34px;height:34px;border-radius:12px}
+/* The models to choose from: one row of vendors, and under it that vendor's models. */
+.pick{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.pick-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;margin:0 0 8px;font-size:12.5px;font-weight:650;color:var(--ink)}
+.pick-head span{font-weight:400;color:var(--muted)}
+.vendors{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.vendors button{position:relative;display:flex;align-items:center;gap:6px;height:36px;padding:0 11px 0 6px;border:1px solid var(--line);border-radius:12px;background:var(--bg);font-size:12.5px;color:var(--ink);transition:border-color .12s,background .12s}
+.vendors button:hover{border-color:var(--line-strong)}
+.vendors button.on{border-color:var(--accent);background:var(--accent-soft)}
+.vendors button i{position:absolute;top:-3px;right:-3px;width:9px;height:9px;border-radius:50%;background:var(--fail);border:2px solid var(--card)}
+.presets{display:grid;gap:6px}
+.presets button{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 10px;padding:8px 12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);text-align:left;transition:border-color .12s,background .12s}
+.presets button:hover{border-color:var(--line-strong)}
+.presets button.on{border-color:var(--accent);background:var(--accent-soft)}
+.presets b{font-size:13.5px;color:var(--ink)}
+.presets code{align-self:center;font:12px var(--mono);color:var(--muted)}
+.presets span{grid-column:1/-1;font-size:12px;color:var(--muted)}
 
-/* ---- the flow: who is above whom, and the pipes between them */
+/* ---- the flow: a canvas of cards, each where the owner put it, and the pipes between them */
 .main{display:flex;flex-direction:column;min-height:0;min-width:0}
-.flow{flex:1;min-height:0;overflow:hidden auto;padding:22px 28px 40px}
+.flow{flex:1;min-height:0;overflow:auto;padding:22px 28px 40px}
 .flow-head{display:flex;align-items:flex-start;gap:16px;max-width:960px;margin:0 auto 20px}
 .flow-head h2{margin:0 0 4px;font-size:19px;font-weight:650;letter-spacing:.01em}
 .flow-head p{margin:0;max-width:44rem;font-size:13px;line-height:1.65;color:var(--muted)}
+/* While the flow is edited its toolbar stays in view: the drawing is taller than the window, and the tools work on the card
+   selected far below. It sticks flush with the top of the flow, over the padding, and covers what scrolls under it; the help
+   below it scrolls away. */
+.flow-head.stay{position:sticky;top:-22px;z-index:6;align-items:center;margin-top:-22px;padding:22px 0 12px}
+.flow-head.stay::before{content:'';position:absolute;inset:0 -28px;z-index:-1;background:linear-gradient(var(--bg) 76%,color-mix(in srgb,var(--bg) 0%,transparent))}
+.flow-help{margin:0 auto 20px;max-width:44rem;font-size:13px;line-height:1.65;color:var(--muted)}
+.flow-tools{flex:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.flow-tools .ghost{margin-left:0}
+.selinfo{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--muted)}
 .ghost{flex:none;margin-left:auto;display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 13px;border:1px dashed var(--line-strong);border-radius:999px;background:transparent;color:var(--muted);font-size:12.5px;white-space:nowrap}
 .ghost:hover{color:var(--accent);border-color:var(--accent)}
-.stage{position:relative;display:flex;flex-direction:column;gap:60px;max-width:960px;margin:0 auto;padding:2px 0 20px}
+/* The canvas is as wide as its cards need and never narrower than the page: its cards sit at fixed pixels, so the pipes can be drawn to them. */
+.canvas{position:relative;z-index:0;margin:0 auto;min-width:100%}
 .pipes{position:absolute;left:0;top:0;z-index:0;pointer-events:none;overflow:visible}
 .pipe{fill:none;stroke:var(--pipe);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .pipe.live{stroke:color-mix(in srgb,var(--accent) 42%,transparent)}
+.pipe.sel{stroke:var(--fail);stroke-width:3}
+.pipe.new{stroke:var(--accent);stroke-dasharray:6 6}
+/* A line is thin: while the flow is edited, a wide one nobody sees lies over it so that it can be clicked. */
+.pipe.hit{stroke:transparent;stroke-width:18}
+.editing .pipe.hit{pointer-events:stroke;cursor:pointer}
 .pour{fill:none;stroke:var(--accent);stroke-width:2.5;stroke-linecap:round;stroke-dasharray:5 19;animation:pour 1s linear infinite}
 @keyframes pour{to{stroke-dashoffset:-48}}
 .port{fill:var(--bg);stroke:var(--pipe);stroke-width:2}
 .port.live{stroke:var(--accent)}
-/* A lane is a column of nodes with its name written down the side, clear of the pipes. */
-.lane{position:relative;z-index:1;display:grid;grid-template-columns:22px minmax(0,1fr);gap:12px;align-items:start}
-.lane-tag{display:flex;flex-direction:column;align-items:center;gap:8px;padding-top:2px;font:600 11.5px/1.3 var(--mono);color:var(--faint)}
-.lane-tag .no{flex:none;display:grid;place-items:center;width:20px;height:20px;border:1px solid var(--line-strong);border-radius:50%;font-size:11px}
-.lane-tag .lt{writing-mode:vertical-rl;letter-spacing:.2em}
-.nodes{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
-.lane-intake .nodes,.lane-judge .nodes{max-width:400px;margin:0 auto;grid-template-columns:minmax(0,1fr)}
-.node{position:relative;display:flex;flex-direction:column;gap:8px;min-width:0;padding:14px 14px 12px;border:1px solid var(--line);border-radius:16px;background:var(--card);color:var(--ink);text-align:left;box-shadow:var(--shadow);transition:transform .12s,border-color .12s,box-shadow .12s}
-.node:hover{transform:translateY(-2px);border-color:var(--line-strong)}
-.node[aria-current="true"]{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft),var(--shadow)}
+/* A band for each part of the flow, with its number and name written across the top of it. */
+.lane-band{position:absolute;left:0;right:0;z-index:0;border-radius:20px;background:color-mix(in srgb,var(--raised) 52%,transparent)}
+.lane-tag{position:absolute;left:16px;z-index:1;display:inline-flex;align-items:center;gap:7px;height:22px;padding:0 10px 0 3px;border:1px solid var(--line);border-radius:999px;background:var(--bg);font:600 11.5px/1 var(--mono);color:var(--faint);white-space:nowrap}
+.lane-tag .no{display:grid;place-items:center;width:16px;height:16px;border:1px solid var(--line-strong);border-radius:50%;font-size:10px}
+.node{position:absolute;z-index:1;display:flex;flex-direction:column;width:236px;height:184px;box-sizing:border-box;padding:0;border:1px solid var(--line);border-radius:16px;background:var(--card);color:var(--ink);text-align:left;box-shadow:var(--shadow);cursor:pointer;user-select:none;transition:border-color .12s,box-shadow .12s}
+.node:hover{border-color:var(--line-strong)}
+.node-body{display:flex;flex:1;flex-direction:column;gap:6px;min-height:0;overflow:hidden;padding:12px 12px 10px;border-radius:inherit}
+.node[aria-current="true"],.node.sel{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft),var(--shadow)}
+.node.dragging{z-index:5;box-shadow:0 14px 36px rgba(0,0,0,.3)}
+/* The card a dragged line would land on, and one it may not join. */
+.node.can-take{border-color:var(--success);box-shadow:0 0 0 3px color-mix(in srgb,var(--success) 24%,transparent)}
+/* A way out is drawn like a bot's card with a dashed edge, so that it reads as where work leaves rather than who does it. */
+.node.outlet{border-style:dashed}
+/* What a way out still needs is named on its card and can be longer than the card: it gives way, and its chevron stays. */
+.node.outlet .node-foot .mono{flex:none}
+.node.outlet .node-more{flex:0 1 auto;min-width:0}
+.node-more .more-text{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.node-more .icon{flex:none}
+.avatar.omark{display:flex;align-items:center;justify-content:center;background:var(--accent-soft);color:var(--accent)}
+.libshelf .icon{margin-right:5px;vertical-align:-3px}
+.mbody fieldset{margin:12px 0 0;padding:0;border:0}
+.mbody legend{padding:0;margin-bottom:6px;font-size:12.5px;color:var(--muted)}
+.mbody .typechip{display:inline-flex;align-items:center;gap:6px;margin:0 6px 6px 0;padding:6px 12px;border:1px solid var(--line);border-radius:999px;background:var(--bg);cursor:pointer;font-size:13px;color:var(--ink)}
+.mbody .typechip.on{border-color:var(--accent);background:var(--accent-soft)}
+.mbody .typechip input{margin:0;accent-color:var(--accent)}
+.mbody textarea.soul{display:block;width:100%;min-height:220px;margin-top:8px;padding:10px 12px;border:1px solid var(--input);border-radius:10px;background:var(--bg);color:var(--ink);font:12.5px/1.6 var(--mono);outline:none;resize:vertical}
+.chip.type-pick{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.chip.type-pick select{border:0;background:transparent;color:inherit;font:inherit;font-weight:650;cursor:pointer;outline:none}
+.outlet-link a{color:var(--accent);font-weight:650}
+.node.no-take{border-color:var(--fail);box-shadow:0 0 0 3px color-mix(in srgb,var(--fail) 20%,transparent)}
 .node-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .node-id{flex:1;min-width:70px;display:flex;flex-direction:column}
 .node-name{font-size:15px;font-weight:650;line-height:20px}
@@ -138,13 +192,30 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .node.ruled .node-state i{background:var(--success)}
 .node.failed .node-state{color:var(--fail)}
 .node.failed .node-state i{background:var(--fail)}
-.node-thread{font-size:12.5px;line-height:18px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.node-thread{min-height:18px;font-size:12.5px;line-height:18px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .node-thumb{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:42px;font-size:13.5px;line-height:21px;color:var(--ink)}
 .node-thumb b{font-weight:650}
 .node-foot{display:flex;align-items:center;gap:8px;padding-top:8px;border-top:1px dashed var(--line);font-size:11.5px;color:var(--faint)}
 .node-foot .mono{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .node-more{margin-left:auto;display:inline-flex;align-items:center;gap:3px;flex:none;color:var(--accent)}
+/* A bot with no key cannot work: its card says so, and one click on it asks for the key. */
+.node.nokey{border-style:dashed;border-color:color-mix(in srgb,var(--ask) 46%,transparent)}
+.node.nokey .node-state,.node.nokey .node-more{color:var(--ask)}
+.node.nokey .node-state i{background:var(--ask)}
+/* The two dots a line is dragged between, shown only while the flow is being edited. */
+.nport{position:absolute;left:50%;z-index:2;display:none;width:16px;height:16px;box-sizing:border-box;margin-left:-8px;border-radius:50%;border:2px solid var(--pipe);background:var(--bg);cursor:crosshair}
+.nport.out{bottom:-9px}
+.nport.in{top:-9px}
+.nport.hot{border-color:var(--accent);background:var(--accent-soft)}
+.editing .nport{display:block}
+.editing .node{cursor:grab;touch-action:none}
+.editing .node.dragging{cursor:grabbing}
+.editing .node-more{visibility:hidden}
+.editing .node-foot{padding-top:6px}
 .flow-empty{padding:60px 24px;text-align:center;color:var(--muted)}
+.libshelf{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}
+.libshelf .button{height:30px;font-size:12.5px}
+.libshelf .avatar{width:20px;height:20px;border-radius:7px}
 
 /* ---- one bot's words to the other bots */
 .sheet{position:fixed;top:0;right:0;bottom:0;z-index:30;width:min(600px,100vw);display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line);box-shadow:-18px 0 48px rgba(0,0,0,.22);transform:translateX(102%);visibility:hidden;transition:transform .22s ease-out,visibility 0s linear .22s}
@@ -208,6 +279,11 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .shots img{display:block;width:84px;max-height:120px;object-fit:cover;border-radius:8px;border:1px solid var(--line);cursor:zoom-in}
 .empty{padding:44px 16px;text-align:center;color:var(--muted);font-size:13px;line-height:1.6}
 .empty h2{margin:0 0 6px;font-size:16px;color:var(--ink);font-weight:650}
+/* Where the owner writes to a bot: Enter sends, Shift+Enter starts a new line. */
+.composer{flex:none;display:flex;align-items:flex-end;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:var(--bg)}
+.composer textarea{flex:1;min-width:0;min-height:36px;max-height:160px;padding:7px 10px;border:1px solid var(--input);border-radius:10px;background:var(--card);color:var(--ink);resize:none;outline:none}
+.composer textarea:focus{border-color:var(--accent)}
+.composer .button{flex:none}
 
 /* ---- one item */
 .page{flex:1;min-height:0;overflow:hidden auto;padding:24px 28px 56px}
@@ -282,6 +358,24 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .mbody dd{margin:0;overflow-wrap:anywhere}
 .mbody pre{margin:0;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);white-space:pre-wrap;font:14px/1.65 var(--font)}
 .mbody p{margin:0 0 10px}
+/* Words the owner types into a dialog: a key, a model's name. */
+.mbody .text{width:100%;padding:8px 10px;border:1px solid var(--input);border-radius:10px;background:var(--bg);color:var(--ink);outline:none}
+.mbody .text:focus{border-color:var(--accent)}
+.mbody .kresult{margin:8px 0 0;font-size:12.5px;color:var(--muted)}
+.mbody .kresult.with-logo{display:flex;align-items:center;gap:8px}
+.mbody .kresult.good{color:var(--success)}
+.mbody .kresult.bad{color:var(--fail)}
+.mbody .macts{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
+/* A dialog that asks for something: a labelled field, and a choice between parts. */
+.mbody .field{display:block;margin-top:12px;font-size:12.5px;color:var(--muted)}
+.mbody .field .text{display:block;margin-top:4px;font-size:13.5px;color:var(--ink)}
+.mbody select.text{height:38px}
+.mbody .roles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:12px}
+.mbody .role{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);cursor:pointer;transition:border-color .12s,background .12s}
+.mbody .role.on{border-color:var(--accent);background:var(--accent-soft)}
+.mbody .role input{margin:0 0 4px;accent-color:var(--accent)}
+.mbody .role b{font-size:13.5px;color:var(--ink)}
+.mbody .role span{font-size:12px;line-height:1.5;color:var(--muted)}
 .lightbox{display:flex;flex-direction:column;align-items:center;gap:8px;max-width:100%}
 .lightbox img{display:block;max-width:100%;max-height:calc(100vh - 96px);border-radius:10px;background:#000}
 .lightbox span{color:#fff;font-size:13px}
@@ -298,10 +392,10 @@ button:disabled{cursor:not-allowed;opacity:.45}
   #scrim.show{display:block;position:fixed;top:53px;left:0;right:0;bottom:0;z-index:15;background:var(--overlay)}
   .flow{padding:18px 16px 36px}
   .flow-head{flex-direction:column;gap:10px}
+  .flow-head.stay{top:-18px;margin-top:-18px;padding-top:18px}
+  .flow-head.stay::before{left:-16px;right:-16px}
   .ghost{margin-left:0}
-  .stage{gap:48px}
-  .nodes{gap:10px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
-  .node{padding:12px 12px 10px}
+  .flow-tools{justify-content:flex-start}
   .node-foot .mono{display:none}
   .page{padding:16px 16px 40px}
   .topbar{padding:0 14px}
@@ -336,6 +430,10 @@ button:disabled{cursor:not-allowed;opacity:.45}
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script>
 const ICONS={
+  // The three ways out: a message sent, a branch offered for merging, a file written.
+  send:'<path d="M1.8 8.1L14.2 2.2l-3.4 11.6-3.2-4.3z"/><path d="M7.6 9.5l6.6-7.3"/>',
+  git:'<path d="M5 5v6.2"/><path d="M5 9.5c4 0 4.5-1.2 6-1.2"/><circle cx="5" cy="3.2" r="1.7"/><circle cx="5" cy="12.8" r="1.7"/><circle cx="13" cy="10.6" r="1.7"/>',
+  file:'<path d="M4 1.8h5.2L13 5.6v8.6H4z"/><path d="M9 1.8v4h4"/>',
   check:'<path d="M3.5 8.5l3 3 6-7"/>',x:'<path d="M4 4l8 8M12 4l-8 8"/>',
   alert:'<path d="M8 2.5l6 11H2z"/><path d="M8 6.5v3M8 11.5v.4"/>',
   sun:'<path d="M8 5a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/><path d="M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1"/>',
@@ -358,15 +456,22 @@ const SIC={
 const GROUPS=['needs_you','working','waiting','planned','closed'];
 const GROUP_LABEL={needs_you:'需要你',working:'进行中',waiting:'等待中',planned:'已计划',closed:'已关闭'};
 const LINK_LABEL={queued:'排队中',running:'进行中',done:'已交报告',failed:'失败',skipped:'未参与'};
-const TYPE_LABEL={debug:'排障',consultation:'使用咨询',requirement:'需求分析'};
-const ROLE={intake:'采集 · 分发',locator:'定位',judge:'裁定 · 推送'};
+const TYPE_LABEL={debug:'排障',consultation:'使用咨询',requirement:'需求'};
+const ROLE={intake:'采集 · 分发',locator:'定位',judge:'裁定',fixer:'修复',outlet:'出口'};
+const PUSH_NAME={feedback:'反馈群摘要',report:'研发群报告',webhook:'群消息',gitlab:'GitLab MR',spec:'spec.md'};
+// The ways an item leaves the flow, as the card of each says: a message to a group, a merge request, a file on this machine.
+const OUTLET={webhook:{name:'群消息',icon:'send',text:'把给同事的回复推到群里'},gitlab:{name:'GitLab MR',icon:'git',text:'把修复提交成一个合并请求'},spec:{name:'spec.md',icon:'file',text:'把需求说明写成本机的一个文件'}};
 const STATE={working:'正在回复',waiting:'等裁定',ruled:'已裁定',idle:'空闲',failed:'上一轮没完成'};
-// The lanes of the flow, top to bottom. A bot whose part is not one of these stands in the middle lane.
-const LANES=[['intake','1','采集 · 分发'],['locator','2','定位'],['judge','3','裁定 · 推送']];
+// The parts of the flow from top to bottom, each with the name its band wears, and who may hand work to whom: only downwards.
+const LANES=[['intake','采集 · 分发'],['locator','定位'],['judge','裁定'],['fixer','修复'],['outlet','出口']];
+const RANK={intake:0,locator:1,judge:2,fixer:3,outlet:4};
+// A card's size and the room between cards, bands and the edge of the canvas, in pixels.
+const CARD_W=236,CARD_H=184,GAP_X=28,GAP_Y=58,LANE_TOP=18,LANE_PAD=14,PAD_X=16,PAD_B=24;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({"&":'&amp;',"<":'&lt;',">":'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const $=(sel,root=document)=>root.querySelector(sel);
 const POST={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
-const api=async(url,options)=>{const r=await fetch(url,Object.assign({cache:'no-store',headers:{'X-HLJ-Panel':'1'}},options||{}));const data=await r.json().catch(()=>({ok:false,error:'面板返回了读不懂的内容'}));if(!r.ok&&data.ok===undefined)data.ok=false;return data;};
+// A call may bring headers of its own; they join the panel's marker, they never take its place.
+const api=async(url,options)=>{const o=options||{};const r=await fetch(url,Object.assign({cache:'no-store'},o,{headers:Object.assign({'X-HLJ-Panel':'1'},o.headers||{})}));const data=await r.json().catch(()=>({ok:false,error:'面板返回了读不懂的内容'}));if(!r.ok&&data.ok===undefined)data.ok=false;return data;};
 function SPAN(s){if(s==null||s<0)return'';s=Math.floor(s);if(s<60)return s+' 秒';if(s<3600){const m=Math.floor(s/60),r=s%60;return m+' 分'+(r?' '+r+' 秒':'');}return Math.floor(s/3600)+' 小时'+Math.floor((s%3600)/60)+' 分';}
 const sic=(status,spin)=>'<span class="sic '+esc(status)+(spin?' live':'')+'"><svg viewBox="0 0 16 16" aria-hidden="true">'+(SIC[status]||SIC.planned)+'</svg></span>';
 const isDemo=()=>!!(S.source&&S.source.kind==='demo');
@@ -376,12 +481,13 @@ const plain=s=>String(s??'').replace(/\*\*([^*]+)\*\*/g,'$1').replace(/`([^`]+)`
 const short=name=>{const m=String(name||'').match(/(\d+(?:\.\d+)?)\s*$/);return m?m[1]:String(name||'').slice(0,2);};
 const EVERY=m=>m%60===0?(m/60)+' 小时':m+' 分钟';
 
-const S={bots:[],items:[],counts:{},ready:null,source:null,serverNow:null,loading:true,failures:0,pauseUntil:0,busy:false,
+const S={bots:[],pick:null,items:[],counts:{},ready:null,source:null,serverNow:null,loading:true,failures:0,pauseUntil:0,busy:false,
   view:'flow',item:null,itemData:null,sheet:null,sheetAuto:null,sheetScroll:0,dialogs:{},dialogAt:{},dialogBusy:{},
-  open:new Set(),comment:'',sideClosed:false,flowSig:'',itemSig:'',sideSig:'',sheetSig:'',mainKey:''};
+  open:new Set(),comment:'',drafts:{},keyBot:null,settings:null,add:null,sideClosed:false,flowSig:'',itemSig:'',sideSig:'',sheetSig:'',mainKey:'',
+  flow:{version:0,nodes:[],edges:[]},flowLib:[],editing:false,sel:null,gesture:null,suppressClick:false,flowSaving:0};
 
 function botById(id){return S.bots.find(b=>b.id===id)||null;}
-function nameOf(id){const b=botById(id);return b?b.name:(id==='flow'?'流程':String(id||''));}
+function nameOf(id){const b=botById(id);if(b)return b.name;const o=outletOf(id);return o?'出口「'+(OUTLET[o.outlet]||{name:id}).name+'」':(id==='flow'?'流程':String(id||''));}
 // A request written before the page showed who was speaking began with the sender's own name.
 function words(b){const name=nameOf(b.who),text=String(b.text||'');return b.role==='request'&&name&&text.startsWith(name)?text.slice(name.length).replace(/^[\s，,：:]+/,''):text;}
 function avatar(bot,cls){return '<span class="avatar'+(cls?' '+cls:'')+(bot?'':' none')+'">'+(bot?'<img src="'+esc(bot.avatar_src||'')+'" alt="" title="'+esc(bot.name)+'">':'')+'</span>';}
@@ -427,6 +533,15 @@ function renderSide(force){
 }
 
 // ---- the flow
+// A way out stands on the flow like a bot, but is no bot: it has no chat and no model. What its card needs is said here.
+function outletOf(id){const n=flowNode(id);return n&&n.role==='outlet'?n:null;}
+function outletCard(id){
+  const n=outletOf(id),meta=OUTLET[n.outlet]||{name:id,text:'',icon:'file'},info=((S.flowOutlets||[]).find(o=>o.id===id))||{};
+  // Whether it has what it needs is known only outside the demo, which says nothing about this machine.
+  return {id,role:'outlet',outlet:n.outlet,name:meta.name,text:meta.text,icon:meta.icon,types:n.types||info.types||[],configured:info.configured,detail:info.detail||'',has_key:null,status:'idle',model:'',purpose:''};
+}
+// Whatever stands on the flow as a card: a bot, or a way out.
+function cardOf(id){return botById(id)||(outletOf(id)?outletCard(id):null);}
 function thumb(b){
   const d=S.dialogs[b.id],th=d&&d.threads&&d.threads[0];
   if(!th)return esc(b.status==='working'?'正在回复…':(b.purpose||'还没有派活'));
@@ -435,19 +550,93 @@ function thumb(b){
   return '<b>'+esc(nameOf(last.who))+'</b>：'+esc(plain(words(last)));
 }
 // What a node says about itself, straight from the team: at work, waiting for the ruling, done with its own, idle, or a round that did not finish.
-function nodeState(b){const st=STATE[b.status]?b.status:'idle';return {cls:st,label:STATE[st]};}
-function nodeHtml(b){
-  const d=S.dialogs[b.id],th=d&&d.threads&&d.threads[0],state=nodeState(b);
-  const where=th?'<span class="mono">#'+esc(th.item)+'</span> '+esc(th.title):(b.place?'<span class="mono">'+esc(b.place)+'</span> 正在回复':esc(b.purpose));
-  return '<button type="button" class="node '+state.cls+'" data-bot="'+esc(b.id)+'" aria-current="'+(S.sheet===b.id)+'">'+
-    '<span class="node-top">'+avatar(b,'')+'<span class="node-id"><span class="node-name">'+esc(b.name)+'</span><span class="node-role">'+esc(ROLE[b.role]||b.role)+'</span></span><span class="node-state"><i></i>'+esc(state.label)+'</span></span>'+
+// A bot with no key says that first: it cannot take a turn until the owner gives it one.
+function nodeState(b){const st=STATE[b.status]?b.status:'idle';if(st==='idle'&&b.has_key===false)return {cls:'nokey',label:'缺密钥'};return {cls:st,label:STATE[st]};}
+// Which kinds of item a bot on the flow takes: what was said of its node, else of the bot; nothing when it takes them all.
+function takesOf(b){const n=flowNode(b.id),said=(n&&Array.isArray(n.types)&&n.types)||(Array.isArray(b.types)&&b.types)||[];return said.length&&said.length<Object.keys(TYPE_LABEL).length?said:[];}
+function nodeHtml(b,pos){
+  if(b.role==='outlet')return outletHtml(b,pos);
+  const takes=takesOf(b);
+  const d=S.dialogs[b.id],th=d&&d.threads&&d.threads[0],state=nodeState(b),nokey=b.has_key===false,id=esc(b.id);
+  // The purpose is said once, by the thumb; the thread line only says where the bot is.
+  const where=th?'<span class="mono">#'+esc(th.item)+'</span> '+esc(th.title):(b.place?'<span class="mono">'+esc(b.place)+'</span> 正在回复':'');
+  return '<button type="button" class="node '+state.cls+(S.sel==='node:'+b.id?' sel':'')+'" data-bot="'+id+'" style="left:'+pos.x+'px;top:'+pos.y+'px" aria-current="'+(S.sheet===b.id)+'"'+(nokey&&!S.editing?' title="点一下，配置密钥"':'')+'>'+
+    '<span class="node-body"><span class="node-top">'+avatar(b,'')+'<span class="node-id"><span class="node-name">'+esc(b.name)+'</span><span class="node-role">'+esc(ROLE[b.role]||b.role)+(takes.length?' · 只接'+esc(takes.map(t=>TYPE_LABEL[t]||t).join('、')):'')+'</span></span><span class="node-state"><i></i>'+esc(state.label)+'</span></span>'+
     '<span class="node-thread">'+where+'</span><span class="node-thumb">'+thumb(b)+'</span>'+
-    '<span class="node-foot"><span class="mono">'+esc(b.model)+'</span><span class="node-more">看对话'+icon('right')+'</span></span></button>';
+    '<span class="node-foot"><span class="mono">'+esc(b.model)+'</span><span class="node-more">'+(nokey?'配置密钥':'看对话')+icon('right')+'</span></span></span>'+
+    // The dots are for the pointer: what the card is called does not include them.
+    '<span class="nport in" data-port="in" data-bot="'+id+'" aria-hidden="true" title="线从这里进来"></span><span class="nport out" data-port="out" data-bot="'+id+'" aria-hidden="true" title="按住拖到另一张卡片，连一条线"></span></button>';
 }
-function lanes(){
-  const groups={intake:[],locator:[],judge:[]};
-  for(const b of S.bots)groups[groups[b.role]?b.role:'locator'].push(b);
-  return LANES.map(l=>({role:l[0],no:l[1],label:l[2],bots:groups[l[0]]})).filter(l=>l.bots.length);
+// A way out's card: what it does, which kinds of item it takes, and whether it has what it needs.
+// What it still needs is spelled out whole in the card's tooltip; on the card it is cut to what fits.
+function outletHtml(b,pos){
+  const id=esc(b.id),missing=b.configured===false,state=missing?{cls:'nokey',label:'没配置'}:{cls:'done',label:'已配置'},needs=esc(b.detail||'配置');
+  return '<button type="button" class="node outlet '+state.cls+(S.sel==='node:'+b.id?' sel':'')+'" data-bot="'+id+'" data-outlet="'+esc(b.outlet)+'" style="left:'+pos.x+'px;top:'+pos.y+'px" aria-current="false" title="'+(missing?'还缺'+needs+'。':'')+'点一下，改这个出口的设置">'+
+    '<span class="node-body"><span class="node-top"><span class="avatar omark">'+icon(b.icon)+'</span><span class="node-id"><span class="node-name">'+esc(b.name)+'</span><span class="node-role">出口</span></span><span class="node-state"><i></i>'+esc(state.label)+'</span></span>'+
+    '<span class="node-thread"></span><span class="node-thumb">'+esc(b.text)+'</span>'+
+    '<span class="node-foot"><span class="mono">接：'+esc((b.types||[]).map(t=>TYPE_LABEL[t]||t).join('、')||'全部')+'</span><span class="node-more"><span class="more-text">'+(missing?needs:'设置')+'</span>'+icon('right')+'</span></span></span>'+
+    '<span class="nport in" data-port="in" data-bot="'+id+'" aria-hidden="true" title="线从这里进来"></span><span class="nport out" data-port="out" data-bot="'+id+'" aria-hidden="true"></span></button>';
+}
+// Where every card goes. A card the owner dragged sits where it was put. The rest are laid out in the band of
+// their part, each below whoever hands to them, centred, and kept clear of the cards already placed.
+function layout(flow,room){
+  const nodes=flow.nodes.filter(n=>cardOf(n.id));
+  const up={},down={};nodes.forEach(n=>{up[n.id]=[];down[n.id]=[];});
+  flow.edges.forEach(e=>{if(up[e.from]&&down[e.to]){down[e.from].push(e.to);up[e.to].push(e.from);}});
+  // How far down the flow a card is: one below the furthest card above it.
+  const depth={},open={};
+  const level=id=>{if(depth[id]!=null)return depth[id];if(open[id])return 0;open[id]=1;depth[id]=up[id].reduce((m,p)=>Math.max(m,level(p)+1),0);open[id]=0;return depth[id];};
+  nodes.forEach(n=>level(n.id));
+  const bandOf={};LANES.forEach(l=>bandOf[l[0]]={role:l[0],label:l[1],rows:{},ids:[]});
+  // A card joined to nothing belongs with the first row of its part that is joined to something, not above it.
+  const part=n=>bandOf[(cardOf(n.id)||{}).role||n.role]||bandOf.locator;
+  nodes.forEach(n=>part(n).ids.push(n.id));
+  LANES.forEach(l=>{const band=bandOf[l[0]];band.floor=Math.min(...band.ids.filter(id=>up[id].length||down[id].length).map(id=>depth[id]),...band.ids.map(()=>Infinity));});
+  nodes.forEach(n=>{const band=part(n),d=band.ids.some(id=>up[id].length||down[id].length)?Math.max(depth[n.id],band.floor):depth[n.id];(band.rows[d]=band.rows[d]||[]).push(n.id);});
+  const bands=LANES.map(l=>bandOf[l[0]]).filter(b=>b.ids.length);
+  bands.forEach((b,i)=>b.no=String(i+1));
+  const cols=Math.max(1,...bands.map(b=>Math.max(0,...Object.keys(b.rows).map(k=>b.rows[k].length))));
+  const span=PAD_X*2+cols*CARD_W+(cols-1)*GAP_X;
+  const left=Math.max(PAD_X,Math.round((Math.max(room,span)-span)/2)+PAD_X);
+  const pos={},rects=[];
+  const free=(x,y)=>!rects.some(r=>x<r.x+CARD_W+GAP_X/2&&x+CARD_W+GAP_X/2>r.x&&y<r.y+CARD_H+GAP_Y/2&&y+CARD_H+GAP_Y/2>r.y);
+  nodes.slice().sort((a,b)=>(b.y!=null)-(a.y!=null)).forEach(n=>{if(n.x!=null&&n.y!=null){pos[n.id]={x:n.x,y:n.y,placed:true};rects.push({x:n.x,y:n.y});}});
+  let y=LANE_TOP;
+  bands.forEach(band=>{
+    const top=y,rows=Object.keys(band.rows).map(Number).sort((a,b)=>a-b);
+    band.top=top;band.height=LANE_PAD*2+rows.length*CARD_H+(rows.length-1)*GAP_Y;y+=band.height+GAP_Y;
+    rows.forEach((d,i)=>band.rows[d].forEach((id,c)=>{
+      if(pos[id])return;
+      let x=Math.round(left+(cols-band.rows[d].length)*(CARD_W+GAP_X)/2+c*(CARD_W+GAP_X)),yy=top+LANE_PAD+i*(CARD_H+GAP_Y);
+      // Out of the way of what is already there: to the right first, then below.
+      for(let guard=0;guard<400&&!free(x,yy);guard++){if(free(x+CARD_W+GAP_X,yy))x+=CARD_W+GAP_X;else if(free(x,yy+CARD_H+GAP_Y))yy+=CARD_H+GAP_Y;else x+=CARD_W+GAP_X;}
+      pos[id]={x,y:yy};rects.push({x,y:yy});
+    }));
+  });
+  const w=Math.ceil(Math.max(room,span,...rects.map(r=>r.x+CARD_W+PAD_X))),h=Math.ceil(Math.max(y-GAP_Y,...rects.map(r=>r.y+CARD_H))+PAD_B);
+  return {pos,bands,w,h};
+}
+// One sentence on how work goes down the flow as it stands, made from its cards rather than written once.
+function flowText(){
+  const who=role=>S.bots.filter(b=>b.role===role).map(b=>b.name).join('、'),parts=[];
+  if(who('intake'))parts.push(who('intake')+' 把事项派下去');
+  if(who('locator'))parts.push(who('locator')+' 查日志、查数仓、读代码');
+  if(who('judge'))parts.push(who('judge')+' 裁定、写稿');
+  if(who('fixer'))parts.push(who('fixer')+' 在工作副本里改代码');
+  const ways=(S.flow&&S.flow.nodes||[]).filter(n=>n.role==='outlet').map(n=>{const c=cardOf(n.id);return c?c.name+(c.types&&c.types.length?'（'+c.types.map(t=>TYPE_LABEL[t]||t).join('、')+'）':''):'';}).filter(Boolean);
+  if(ways.length)parts.push('从出口送出去：'+ways.join('、'));
+  return parts.length?parts.join('；')+'。点开任何一个 bot，看它和别的 bot 说了什么。':'这支队伍里还没有 bot。';
+}
+// What the toolbar offers for whatever is selected while the flow is edited.
+function selTools(){
+  if(!S.sel)return '';
+  const kind=S.sel.slice(0,S.sel.indexOf(':')),id=S.sel.slice(kind.length+1);
+  if(kind==='node'){
+    const b=cardOf(id);
+    return '<span class="selinfo">已选：'+esc(b?b.name:id)+'</span><button type="button" class="button" data-act="edit-settings">设置</button><button type="button" class="button danger" data-act="edit-drop">从流程里拿掉</button>';
+  }
+  const ends=id.split('>'),from=cardOf(ends[0]),to=cardOf(ends[1]);
+  return '<span class="selinfo">已选：'+esc(from?from.name:nameOf(ends[0]))+' → '+esc(to?to.name:nameOf(ends[1]))+'</span><button type="button" class="button danger" data-act="edit-cut">删除这条线</button>';
 }
 // A pipe between two bots: straight down the middle of the gap, with a wave in it that dies out at both ends.
 function wave(x1,y1,x2,y2){
@@ -456,31 +645,59 @@ function wave(x1,y1,x2,y2){
   for(let i=1;i<=N;i++){const t=i/N,e=t*t*(3-2*t);d+=' L'+(x1+dx*e+Math.sin(t*Math.PI*2*turns)*amp*Math.sin(t*Math.PI)).toFixed(1)+' '+(y1+dy*t).toFixed(1);}
   return d;
 }
-function pipeLive(a,b){const A=botById(a),B=botById(b);return !!((A&&A.status==='working')||(B&&B.status==='working'));}
+function pipeLive(a,b){const A=botById(a),B=botById(b);return !!((A&&A.status==='working')||(B&&B.status==='working'));}// Where every card on the canvas is, measured from its corner: what the pipes are drawn against.
+function cardRects(){
+  const c=$('#canvas'),out={};if(!c)return out;
+  const box=c.getBoundingClientRect();
+  c.querySelectorAll('.node').forEach(el=>{const r=el.getBoundingClientRect();out[el.dataset.bot]={x:r.left-box.left,y:r.top-box.top,w:r.width,h:r.height};});
+  return out;
+}
+// A line runs from the middle of one card's bottom edge to the middle of the other's top edge. One that has
+// room below it is a wave; two cards side by side are joined by a line that leaves one from below and comes into the other from above.
+function pipePath(r,a,b){
+  const p={x:r[a].x+r[a].w/2,y:r[a].y+r[a].h},q={x:r[b].x+r[b].w/2,y:r[b].y};
+  if(q.y-p.y>=CARD_H/3)return {d:wave(p.x,p.y,q.x,q.y),p,q};
+  const k=Math.max(40,Math.abs(q.x-p.x)*0.45);
+  return {d:'M'+p.x.toFixed(1)+' '+p.y.toFixed(1)+' C'+p.x.toFixed(1)+' '+(p.y+k).toFixed(1)+' '+q.x.toFixed(1)+' '+(q.y-k).toFixed(1)+' '+q.x.toFixed(1)+' '+q.y.toFixed(1),p,q};
+}
 function drawPipes(){
-  const stage=$('#stage'),svg=$('#pipes');if(!stage||!svg)return;
-  const box=stage.getBoundingClientRect(),w=stage.offsetWidth,h=stage.offsetHeight;
+  const stage=$('#canvas'),svg=$('#pipes');if(!stage||!svg)return;
+  const w=stage.offsetWidth,h=stage.offsetHeight,r=cardRects();
   svg.setAttribute('width',w);svg.setAttribute('height',h);svg.setAttribute('viewBox','0 0 '+w+' '+h);
-  const rows=[...stage.querySelectorAll('.lane')];let out='';
-  for(let i=0;i<rows.length-1;i++){
-    const from=[...rows[i].querySelectorAll('.node')],to=[...rows[i+1].querySelectorAll('.node')];
-    for(const a of from)for(const b of to){
-      const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();
-      const x1=ra.left+ra.width/2-box.left,y1=ra.bottom-box.top,x2=rb.left+rb.width/2-box.left,y2=rb.top-box.top;
-      const live=pipeLive(a.dataset.bot,b.dataset.bot),d=wave(x1,y1,x2,y2);
-      out+='<path class="pipe'+(live?' live':'')+'" d="'+d+'"/>'+(live?'<path class="pour" d="'+d+'"/>':'')+
-        '<circle class="port'+(live?' live':'')+'" cx="'+x1.toFixed(1)+'" cy="'+y1.toFixed(1)+'" r="3.5"/><circle class="port'+(live?' live':'')+'" cx="'+x2.toFixed(1)+'" cy="'+y2.toFixed(1)+'" r="3.5"/>';
-    }
+  let out='';
+  for(const e of S.flow.edges){
+    if(!r[e.from]||!r[e.to])continue;
+    const line=pipePath(r,e.from,e.to),live=pipeLive(e.from,e.to),sel=S.editing&&S.sel==='edge:'+e.from+'>'+e.to;
+    const ports=S.editing?'':'<circle class="port'+(live?' live':'')+'" cx="'+line.p.x.toFixed(1)+'" cy="'+line.p.y.toFixed(1)+'" r="3.5"/><circle class="port'+(live?' live':'')+'" cx="'+line.q.x.toFixed(1)+'" cy="'+line.q.y.toFixed(1)+'" r="3.5"/>';
+    out+='<path class="pipe'+(live?' live':'')+(sel?' sel':'')+'" d="'+line.d+'"/>'+ports;
+    // While the flow is edited the wave stands still, and every line has its wide twin to be clicked.
+    if(S.editing)out+='<path class="pipe hit" data-edge="'+esc(e.from+'>'+e.to)+'" d="'+line.d+'"/>';
+    else if(live)out+='<path class="pour" d="'+line.d+'"/>';
+  }
+  const g=S.gesture;
+  if(g&&g.kind==='wire'&&r[g.from]){
+    const p={x:r[g.from].x+r[g.from].w/2,y:r[g.from].y+r[g.from].h},k=Math.max(30,Math.abs(g.x-p.x)*0.45);
+    out+='<path class="pipe new" d="M'+p.x.toFixed(1)+' '+p.y.toFixed(1)+' C'+p.x.toFixed(1)+' '+(p.y+k).toFixed(1)+' '+g.x.toFixed(1)+' '+(g.y-k).toFixed(1)+' '+g.x.toFixed(1)+' '+g.y.toFixed(1)+'"/><circle class="port live" cx="'+g.x.toFixed(1)+'" cy="'+g.y.toFixed(1)+'" r="4"/>';
   }
   svg.innerHTML=out;
 }
 function renderFlow(force){
   const flow=$('#flow');if(!flow)return;
-  const key=JSON.stringify([S.loading,S.sheet,S.bots.map(b=>[b.id,b.status,b.place,b.name,b.model,b.purpose]),S.bots.map(b=>thumb(b))]);
+  // Nothing is rebuilt under a pointer that is dragging a card: the pipes follow the card, and the page waits for it to let go.
+  if(S.gesture&&!force)return;
+  const key=JSON.stringify([S.loading,S.editing,S.sel,S.sheet,S.flow,S.bots.map(b=>[b.id,b.status,b.place,b.name,b.model,b.purpose,b.has_key]),S.bots.map(b=>thumb(b))]);
   if(!force&&key===S.flowSig)return;S.flowSig=key;
-  const ls=lanes();
-  flow.innerHTML='<div class="flow-head"><div><h2>流程</h2><p>M4 读反馈群，把问题切成事项往下派；三个定位员各查各的；GLM 5.4 对照三份报告裁定、写稿。点开任何一个 bot，看它和别的 bot 说了什么。</p></div><button type="button" class="ghost" data-act="add-bot">'+icon('plus')+'加一个 bot</button></div>'+
-    (ls.length?'<div class="stage" id="stage"><svg class="pipes" id="pipes" aria-hidden="true"></svg>'+ls.map(l=>'<div class="lane lane-'+l.role+'"><div class="lane-tag"><span class="no">'+l.no+'</span><span class="lt">'+l.label+'</span></div><div class="nodes">'+l.bots.map(nodeHtml).join('')+'</div></div>').join('')+'</div>':'<div class="flow-empty">'+(S.loading?'正在读取…':'这支队伍里还没有 bot。')+'</div>');
+  const style=getComputedStyle(flow),room=Math.max(0,flow.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight));
+  const plan=layout(S.flow,room),cards=S.flow.nodes.filter(n=>cardOf(n.id));
+  const head=S.editing
+    ?'<div class="flow-head stay"><div><h2>编辑流程</h2></div><div class="flow-tools">'+selTools()+'<button type="button" class="ghost" data-act="add-bot">'+icon('plus')+'加节点</button><button type="button" class="button primary" data-act="edit-done">完成</button></div></div><p class="flow-help">拖动卡片摆放。从一个卡片下面的圆点拖到另一张卡片上，就连一条线；线只能往下走：采集 → 定位 → 裁定 → 修复 → 出口，定位可以再接定位，裁定可以再接裁定，只有裁定和修复能连到出口。点一张卡片或一条线选中，再用上面工具栏里的按钮拿掉，或按删除键。每个动作做完就保存。</p>'
+    :'<div class="flow-head"><div><h2>流程</h2><p>'+flowText()+'</p></div><div class="flow-tools">'+(isDemo()?'':'<button type="button" class="ghost" data-act="edit-start">编辑流程</button>')+'<button type="button" class="ghost" data-act="add-bot">'+icon('plus')+'加一个 bot</button></div></div>';
+  const canvas=cards.length
+    ?'<div class="canvas'+(S.editing?' editing':'')+'" id="canvas" style="width:'+plan.w+'px;height:'+plan.h+'px"><svg class="pipes" id="pipes" aria-hidden="true"></svg>'+
+      plan.bands.map(b=>'<div class="lane-band" style="top:'+b.top+'px;height:'+b.height+'px"></div><div class="lane-tag" style="top:'+(b.top-11)+'px"><span class="no">'+b.no+'</span>'+b.label+'</div>').join('')+
+      cards.map(n=>nodeHtml(cardOf(n.id),plan.pos[n.id])).join('')+'</div>'
+    :'';
+  flow.innerHTML=head+(canvas||'<div class="flow-empty">'+(S.loading?'正在读取…':'流程图上还没有 bot。点「加一个 bot」放一个上去。')+'</div>');
   drawPipes();
 }
 
@@ -527,15 +744,19 @@ function renderSheet(force){
   if(!S.sheet){el.classList.remove('open');el.innerHTML='';S.sheetSig='';$('#scrim').classList.remove('show');return;}
   const bot=botById(S.sheet)||{},d=S.dialogs[S.sheet];
   const autos=(S.sheetAuto&&S.sheetAuto.home&&S.sheetAuto.home.automations)||[];
-  const key=JSON.stringify([S.sheet,d&&d.threads,autos,[...S.open]]);
+  // The bot's own model and name are part of what is drawn, so a settings save redraws the header too.
+  const key=JSON.stringify([S.sheet,d&&d.threads,autos,[...S.open],bot.model,bot.name,bot.purpose]);
   if(!force&&key===S.sheetSig)return;S.sheetSig=key;
   const open=[...el.querySelectorAll('details[open][data-key]')].map(x=>x.dataset.key);
   const threads=d&&d.threads?d.threads:[];
+  const typing=keepTyping(el);
   el.innerHTML='<header class="sheet-head"><button type="button" class="icon-button" data-act="close-sheet" aria-label="关闭">'+icon('x')+'</button><div class="who">'+avatar(bot,'')+'<div style="min-width:0"><div class="name">'+esc(bot.name)+'<span class="tag">'+esc(ROLE[bot.role]||bot.role)+'</span></div><div class="sub">'+esc(bot.model)+' · '+esc(bot.purpose)+'</div></div></div><button type="button" class="icon-button" data-act="settings" aria-label="这个 bot 的设置">'+icon('gear')+'</button></header>'+
     '<div class="sheet-body" id="sheet-body">'+autos.map(autoHtml).join('')+(d?'':'<div class="empty"><p>正在读取…</p></div>')+
-    (threads.length?threads.map(threadHtml).join(''):(d?'<div class="empty"><h2>它还没有和别的 bot 说过话</h2><p>等活派下来，这里就有它和别的 bot 的对话。</p></div>':''))+'</div>';
+    (threads.length?threads.map(threadHtml).join(''):(d?'<div class="empty"><h2>它还没有和别的 bot 说过话</h2><p>等活派下来，这里就有它和别的 bot 的对话。</p></div>':''))+'</div>'+
+    '<div class="composer"><textarea id="say-text" rows="1" maxlength="4000" placeholder="跟 '+esc(bot.name)+' 说点什么（回车发送，Shift+回车换行）" aria-label="跟 '+esc(bot.name)+' 说的话">'+esc(S.drafts[S.sheet]||'')+'</textarea><button type="button" class="button primary" data-act="say">发送</button></div>';
   el.querySelectorAll('details[data-key]').forEach(x=>{if(open.includes(x.dataset.key))x.open=true;});
   const body=$('#sheet-body');if(body)body.scrollTop=S.sheetScroll||0;
+  restoreTyping(el,typing);
   el.classList.add('open');
   if(window.innerWidth<1181)$('#scrim').classList.add('show');else $('#scrim').classList.remove('show');
 }
@@ -575,22 +796,26 @@ function reportHtml(r){
 function renderItem(){
   const page=$('#item-page'),d=S.itemData;if(!page)return;
   if(!d){page.innerHTML='<div class="empty"><p>正在读取这件事…</p></div>';return;}
-  const key=JSON.stringify([d.status,d.version,d.reports,d.judge,d.verdict,d.asks,d.pushes,d.timeline,d.comments,d.drafts]);
+  const key=JSON.stringify([d.status,d.version,d.task_type,d.reports,d.judge,d.verdict,d.fixer,d.fix,d.outlets,d.asks,d.pushes,d.timeline,d.comments,d.drafts]);
   if(key===S.itemSig)return;S.itemSig=key;
   const sec=(title,inner,right,cls)=>'<section class="sec'+(cls?' '+cls:'')+'"><h2>'+title+(right?'<span class="r">'+right+'</span>':'')+'</h2>'+inner+'</section>';
   const ask=d.asks.find(a=>a.kind==='push_confirm');
   const judgeChip=d.judge?esc(d.judge.reason||(ask?'已裁定':LINK_LABEL[d.judge.state]||d.judge.state)):'';
   const failed=d.reports.some(r=>r.state==='failed')||(d.judge&&d.judge.state==='failed');
   const typing=keepTyping(page);
+  // The kind of matter is the owner's to change until something has left the flow for it.
+  const typeChip=d.delivered||d.group==='closed'||isDemo()?'<span class="chip planned" title="'+(d.delivered?'已经有东西送出去了，类型不能再改。':'')+'">'+esc(d.task_label||TYPE_LABEL[d.task_type]||d.task_type||'排障')+'</span>':'<label class="chip planned type-pick" title="改了类型，流程按新的类型接着走">类型 <select id="item-type" aria-label="事项类型">'+Object.keys(TYPE_LABEL).map(t=>'<option value="'+t+'"'+(t===d.task_type?' selected':'')+'>'+TYPE_LABEL[t]+'</option>').join('')+'</select></label>';
   const shots=d.screenshots.length?'<div class="shots">'+d.screenshots.map(u=>'<img src="'+esc(u)+'" alt="截图" data-zoom>').join('')+'</div>':'';
-  page.innerHTML='<div class="page-head">'+sic(d.status,d.group==='working')+'<span class="num">#'+d.number+'</span><h2>'+esc(d.title)+'</h2><span class="chip '+esc(d.status)+'">'+esc(d.status_label)+'</span>'+(d.task_type?'<span class="chip planned">'+esc(TYPE_LABEL[d.task_type]||d.task_type)+'</span>':'')+
+  page.innerHTML='<div class="page-head">'+sic(d.status,d.group==='working')+'<span class="num">#'+d.number+'</span><h2>'+esc(d.title)+'</h2><span class="chip '+esc(d.status)+'">'+esc(d.status_label)+'</span>'+typeChip+
     '<div class="acts">'+(failed&&d.group!=='closed'&&!isDemo()?'<button type="button" class="button primary" data-act="retry-item">'+icon('retry')+'重试失败的环节</button>':'')+(d.group!=='closed'?'<button type="button" class="button" data-act="done">'+icon('check')+'完成</button><button type="button" class="button danger" data-act="cancel">取消事项</button>':'')+'<button type="button" class="button" data-act="back">返回流程</button></div></div>'+
-    sec('提问', '<p class="prose">'+esc(d.description||'（没有更多描述）')+'</p><div class="meta">'+(d.group_name?'<span>群 <b>'+esc(d.group_name)+'</b></span>':'')+(d.reporter?'<span>提问者 <b>'+esc(d.reporter)+'</b></span>':'')+(d.happened_at?'<span>时间 <b>'+esc(d.happened_at)+'</b></span>':'')+'</div>'+shots+(d.done_means?'<p class="note">完成的标准：'+esc(d.done_means)+'</p>':'')+(d.seen?'<details class="note"><summary class="link">M4 在截图里看到的</summary><p class="prose" style="margin-top:6px">'+esc(d.seen)+'</p></details>':''))+
-    sec('三份报告', d.reports.length?'<div class="reports">'+d.reports.map(reportHtml).join('')+'</div>':'<p class="note" style="margin:0">'+(d.status==='planned'?'还没有派发。':'定位 bot 还没有接手。')+'</p>')+
-    sec('裁定', d.judge?'<div class="card" style="margin:0"><div style="padding:12px 14px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+avatar(botById(d.judge.bot)||null,'sm')+'<b>'+esc(d.judge.name)+'</b><span class="chip '+esc(d.judge.state==='done'?'done':d.judge.state==='failed'?'failed':ask?'waiting':'working')+'">'+judgeChip+'</span><span style="flex:1"></span><button type="button" class="button" data-bot="'+esc(d.judge.bot)+'">看它的对话</button></div>'+(d.verdict?'<p class="prose" style="margin-top:10px">'+esc(d.verdict.summary||'')+'</p>'+(d.verdict.insufficient?'<p class="note"><b>资料不足</b>：还缺下面这些</p>'+missingHtml(d.verdict.missing):'')+(d.verdict.chosen&&d.verdict.chosen.length?'<p class="note">采信：'+esc(d.verdict.chosen.map(c=>nameOf(c)).join('、'))+'</p>':'')+(d.verdict.reasoning?'<p class="note">依据：'+esc(d.verdict.reasoning)+'</p>':'')+(typeof d.verdict.confidence==='number'?'<p class="note">置信度 '+esc(d.verdict.confidence)+'</p>':''):'')+'</div></div>':'<p class="note" style="margin:0">'+(d.status==='planned'?'定位报告到齐后才会裁定。':'定位报告到齐后，GLM 5.4 会在这里裁定。')+'</p>')+
+    sec('提问', '<p class="prose">'+esc(d.description||'（没有更多描述）')+'</p><div class="meta">'+(d.group_name?'<span>群 <b>'+esc(d.group_name)+'</b></span>':'')+(d.reporter?'<span>提问者 <b>'+esc(d.reporter)+'</b></span>':'')+(d.happened_at?'<span>时间 <b>'+esc(d.happened_at)+'</b></span>':'')+'</div>'+shots+(d.done_means?'<p class="note">完成的标准：'+esc(d.done_means)+'</p>':'')+(d.seen?'<details class="note"><summary class="link">'+esc(nameOf(d.owner_bot_id)||'采集')+' 在截图里看到的</summary><p class="prose" style="margin-top:6px">'+esc(d.seen)+'</p></details>':''))+
+    sec('定位报告', d.reports.length?'<div class="reports">'+d.reports.map(reportHtml).join('')+'</div>':'<p class="note" style="margin:0">'+(d.status==='planned'?'还没有派发。':'定位 bot 还没有接手。')+'</p>')+
+    sec('裁定', d.judge?'<div class="card" style="margin:0"><div style="padding:12px 14px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+avatar(botById(d.judge.bot)||null,'sm')+'<b>'+esc(d.judge.name)+'</b><span class="chip '+esc(d.judge.state==='done'?'done':d.judge.state==='failed'?'failed':ask?'waiting':'working')+'">'+judgeChip+'</span><span style="flex:1"></span><button type="button" class="button" data-bot="'+esc(d.judge.bot)+'">看它的对话</button></div>'+(d.verdict?'<p class="prose" style="margin-top:10px">'+esc(d.verdict.summary||'')+'</p>'+(d.verdict.insufficient?'<p class="note"><b>资料不足</b>：还缺下面这些</p>'+missingHtml(d.verdict.missing):'')+(d.verdict.chosen&&d.verdict.chosen.length?'<p class="note">采信：'+esc(d.verdict.chosen.map(c=>nameOf(c)).join('、'))+'</p>':'')+(d.verdict.reasoning?'<p class="note">依据：'+esc(d.verdict.reasoning)+'</p>':'')+(typeof d.verdict.confidence==='number'?'<p class="note">置信度 '+esc(d.verdict.confidence)+'</p>':''):'')+'</div></div>':'<p class="note" style="margin:0">'+(d.status==='planned'?'定位报告到齐后才会裁定。':'上游报告到齐后，裁判会在这里裁定。')+'</p>')+
+    (d.fixer?sec('修复',fixHtml(d)):'')+
     sec('稿子与推送', d.drafts.feedback||d.drafts.report?'<div class="drafts"><div class="draft"><div class="dh">反馈群摘要<span class="chip planned">回给提问的同事</span></div><pre>'+esc(d.drafts.feedback)+'</pre></div><div class="draft"><div class="dh">研发群报告<span class="chip planned">带证据的精简版</span></div><pre>'+esc(d.drafts.report)+'</pre></div></div>'+(d.drafts.errors.length?'<ul class="errors">'+d.drafts.errors.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':'')+
-      '<div class="pushes">'+(d.pushes.length?d.pushes.map(p=>'<span class="chip '+(p.status==='sent'?'done':p.status==='failed'?'failed':p.status==='skipped'?'canceled':'waiting')+'">'+esc(p.target==='feedback'?'反馈群摘要':'研发群报告')+'：'+esc({draft:'待确认',approved:'发送中',sent:'已发送',failed:'发送失败',skipped:'没有推送'}[p.status]||p.status)+'</span>').join(''):'')+
-      (ask&&!isDemo()?'<button type="button" class="button primary" data-immediate data-choice="0" data-ask="'+esc(ask.id)+'">推送到群</button><button type="button" class="button" data-immediate data-choice="1" data-ask="'+esc(ask.id)+'">不推送</button>':'')+(ask&&isDemo()?'<span class="note" style="margin:0">确认后才推送</span>':'')+'</div>':'<p class="note" style="margin:0">'+(d.verdict?'稿子还没有写好。':'裁定之后才写稿。')+'</p>')+
+      '<div class="pushes">'+(d.pushes.length?d.pushes.map(p=>'<span class="chip '+(p.status==='sent'?'done':p.status==='failed'?'failed':p.status==='skipped'?'canceled':'waiting')+'">'+esc(PUSH_NAME[p.target]||p.target)+'：'+esc({draft:'待确认',approved:'发送中',sent:'已发送',failed:'发送失败',skipped:'没有推送'}[p.status]||p.status)+'</span>').join(''):'')+
+      (ask&&!isDemo()?'<button type="button" class="button primary" data-immediate data-choice="0" data-ask="'+esc(ask.id)+'">'+esc((ask.options||[])[0]||'推送')+'</button><button type="button" class="button" data-immediate data-choice="1" data-ask="'+esc(ask.id)+'">'+esc((ask.options||[])[1]||'不推送')+'</button>':'')+(ask&&isDemo()?'<span class="note" style="margin:0">确认后才推送</span>':'')+'</div>':'<p class="note" style="margin:0">'+(d.verdict?'稿子还没有写好。':'裁定之后才写稿。')+'</p>')+
+    (d.outlets&&d.outlets.length?sec('出口',outletRows(d)):'')+
     sec('经过', d.timeline.length?'<ol class="timeline">'+d.timeline.map(e=>'<li><b>'+esc(e.who)+'</b>'+(/^[：:]/.test(e.line.slice(e.who.length).trim())?'':' ')+esc(e.line.startsWith(e.who)?e.line.slice(e.who.length).trim():e.line)+'<span class="when">'+esc(e.clock)+'</span></li>').join('')+'</ol>':'<p class="note" style="margin:0">还没有记录。</p>')+
     sec('评论', d.comments.map(c=>'<div class="comment"><b>'+esc(c.who)+' · '+esc(c.clock)+'</b>'+esc(c.text)+'</div>').join('')+'<div class="cform"><textarea id="comment-text" rows="2" maxlength="2000" placeholder="添加评论…" aria-label="评论">'+esc(S.comment)+'</textarea><button type="button" class="button" data-act="comment">评论</button></div>');
   restoreTyping(page,typing);
@@ -626,9 +851,26 @@ async function act(fn){
   catch(e){status(e.message||'操作没有生效',true);}
 }
 async function doAct(name){
-  if(name==='settings'){showSettings();return;}
+  if(name==='edit-start'){S.editing=true;S.sel=null;if(S.sheet)closeSheet();S.flowSig='';renderFlow();return;}
+  if(name==='edit-done'){S.editing=false;S.sel=null;S.flowSig='';renderFlow();return;}
+  if(name==='edit-settings'){if(S.sel&&S.sel.startsWith('node:'))showSettings(S.sel.slice(5));return;}
+  if(name==='edit-cut'){cutSelection();return;}
+  if(name==='edit-drop'){askDropNode();return;}
+  if(name==='edit-drop-yes'){closeOverlay();await dropSelection();return;}
+  if(name==='settings'||name==='edit-bot'){showSettings();return;}
+  if(name==='say'){await sendSay();return;}
+  if(name==='key-check'){await keyCheck();return;}
+  if(name==='key-save'){await keySave();return;}
+  if(name==='key-open'){if(S.settings)showKey(S.settings.id);return;}
+  if(name==='settings-save'){await saveSettings();return;}
+  if(name==='add-save'){await addBot();return;}
+  if(name==='outlet-save'){await saveOutlet();return;}
+  if(name==='outlet-check'){await outletKey(false);return;}
+  if(name==='outlet-secret-save'){await outletKey(true);return;}
+  if(name==='soul-save'){await saveSoul(false);return;}
+  if(name==='soul-reset'){await saveSoul(true);return;}
   if(name==='close'){closeOverlay();return;}
-  if(name==='add-bot'||name==='edit-bot'){showBotHook(name);return;}
+  if(name==='add-bot'){showAddBot();return;}
   if(name==='close-sheet'){closeSheet();return;}
   if(name==='back'){backToFlow();return;}
   if(name==='retry'){S.failures=0;$('#banner').hidden=true;tick();return;}
@@ -638,7 +880,8 @@ async function doAct(name){
   if(name==='cancel-yes'){closeOverlay();await closeItem('cancel');return;}
   if(name==='retry-item'){await act(async()=>{const out=await api('/api/items/'+S.item+'/retry',POST);if(out&&out.ok){S.itemSig='';status('已经重新派出去了。');}return out;});return;}
 }
-function closeOverlay(){$('#overlay').hidden=true;$('#overlay').innerHTML='';}
+// Closing a dialog takes with it every word typed into it: a key above all.
+function closeOverlay(){$('#overlay').hidden=true;$('#overlay').innerHTML='';S.keyBot=null;S.settings=null;S.add=null;S.pick=null;S.outlet=null;}
 function askCancel(){
   $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="cancel-title"><header><h2 id="cancel-title">取消这件事？</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody"><p>正在为它干活的 bot 会停下来，稿子也不会再推送。这件事会记为已取消。</p><div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="button" data-act="close">先不取消</button><button type="button" class="button danger" data-act="cancel-yes">取消这件事</button></div></div></div>';
   $('#overlay').hidden=false;$('[data-act="cancel-yes"]').focus();
@@ -646,19 +889,505 @@ function askCancel(){
 async function closeItem(name){
   await act(async()=>{const out=await api('/api/items/'+S.item+'/'+name,POST);if(out&&out.ok){S.itemSig='';}return out;});
 }
-function showSettings(){
-  // What the bot is on this machine comes from its own page; its picture from the list.
-  const bot=Object.assign({},botById(S.sheet)||{},(S.sheetAuto&&S.sheetAuto.bot)||{});
-  if(!bot.id)return;
-  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header>'+avatar(bot,'')+'<h2 id="settings-title">'+esc(bot.name)+' 的设置</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody"><dl><dt>职责</dt><dd>'+esc(ROLE[bot.role]||bot.role)+'</dd><dt>模型</dt><dd>'+esc(bot.model)+'（'+esc(bot.provider)+'）</dd><dt>密钥</dt><dd>'+(bot.has_key===false?'还没有配置 '+esc(bot.key_name):'已配置 '+esc(bot.key_name))+'</dd><dt>文件夹</dt><dd class="mono">'+esc(bot.home||'')+'</dd></dl><pre>'+esc(bot.soul||'')+'</pre><div style="display:flex;justify-content:flex-end;margin-top:14px"><button type="button" class="button" data-act="edit-bot">改这个 bot</button></div></div></div>';
-  $('#overlay').hidden=false;$('[data-act="close"]').focus();
+// The owner's words to a bot, in its own chat: the panel starts a turn for them.
+async function sendSay(){
+  if(S.busy||!S.sheet)return;
+  const box=$('#say-text'),text=String((box&&box.value)||'').trim();
+  if(!text)return;
+  status('');S.busy=true;
+  try{
+    const out=await api('/api/chats',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bot_id:S.sheet,text})});
+    // A turn that could not start is said here and now, not left for the owner to find in the chat.
+    if(!out.ok||(out.started===false&&out.error))throw new Error(out.error||'没有发出去');
+    S.drafts[S.sheet]='';S.sheetSig='';await refreshDialogue(S.sheet,true);
+  }catch(e){status(e.message||'没有发出去',true);}
+  finally{S.busy=false;}
 }
-// Where adding, removing and changing a bot will live. Until it is built, the page says where the same thing is done by hand.
-function showBotHook(kind){
-  const root=S.source&&S.source.home?S.source.home+'/hlj-team/bots':'本机面板的 hlj-team/bots 目录';
-  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="hook-title"><header><h2 id="hook-title">'+(kind==='add-bot'?'加一个 bot':'改这个 bot')+'</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody"><p>流程图上已经留了位置，但增删改 bot 的界面还没有做。</p><p>现在要改，先去它的文件夹里改 <span class="mono">bot.json</span>（名字、头像、模型），再重启面板；要加一个，就在下面这个目录里新建一个文件夹，放一份 <span class="mono">bot.json</span>，同样重启面板。</p><p class="mono" style="overflow-wrap:anywhere">'+esc(root)+'</p></div></div>';
-  $('#overlay').hidden=false;$('[data-act="close"]').focus();
+// ---- a bot's key
+// A bot with no key asks for it here. The value goes to the panel and is not kept on the page a moment longer than that.
+async function showKey(id){
+  const bot=botById(id);if(!bot)return;
+  const info=await api('/api/bots/'+encodeURIComponent(id)+'/key');
+  if(!info||!info.ok){status((info&&info.error)||('没能读到 '+bot.name+' 的密钥状态。'),true);return;}
+  const shared=info.shared_with||[];
+  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="key-title"><header>'+avatar(bot,'')+'<h2 id="key-title">给 '+esc(bot.name)+' 配置密钥</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+    '<dl><dt>服务商</dt><dd>'+esc(bot.provider)+'</dd><dt>存到</dt><dd class="mono">'+esc(info.key_name)+'</dd><dt>现在</dt><dd>'+(info.has_key?'已经有一把，可以换掉':'还没有')+'</dd>'+(shared.length?'<dt>同时用于</dt><dd>'+esc(shared.join('、'))+'</dd>':'')+'</dl>'+
+    (shared.length?'<p>密钥按服务商共用：这里保存的这把，'+esc(shared.join('、'))+' 也会用上。</p>':'')+
+    (info.from_shell?'<p>启动面板的终端里也设了这个变量。面板重启后，以终端里的值为准。</p>':'')+
+    '<input class="text" type="password" id="key-value" autocomplete="off" spellcheck="false" maxlength="512" placeholder="粘贴 '+esc(info.key_name)+' 的值" aria-label="密钥">'+
+    '<p class="kresult" id="key-result" role="status" aria-live="polite"></p>'+
+    '<div class="macts"><button type="button" class="button" data-act="key-check">验证</button><button type="button" class="button primary" data-act="key-save">保存</button></div>'+
+    '<p class="note">只写进本机的 .env，权限 600。页面不显示、不记住这个值。</p></div></div>';
+  S.keyBot=id;
+  $('#overlay').hidden=false;const box=$('#key-value');if(box)box.focus();
 }
+function keyResult(text,kind){const el=$('#key-result');if(!el)return;el.className='kresult'+(kind?' '+kind:'');el.textContent=text;}
+// One call of a single token to the provider, with what was typed: it says whether the key opens the model, and writes nothing.
+async function keyCheck(){
+  const box=$('#key-value');if(!box||S.busy||!S.keyBot)return;
+  const value=box.value.trim();if(!value){keyResult('先粘贴密钥，再验证。','bad');return;}
+  S.busy=true;keyResult('正在验证：向服务商发一个最小的请求…','');
+  try{
+    const r=await api('/api/bots/'+encodeURIComponent(S.keyBot)+'/key/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({value})});
+    if(r&&r.ok)keyResult('可用：这把密钥能打开 '+nameOf(S.keyBot)+' 的模型。','good');
+    else keyResult('不能用：'+((r&&(r.label||r.error))||'没有验证成')+'。','bad');
+  }catch(e){keyResult('没能验证：'+(e.message||'')+'。','bad');}
+  finally{S.busy=false;}
+}
+async function keySave(){
+  const box=$('#key-value');if(!box||S.busy||!S.keyBot)return;
+  const value=box.value.trim();if(!value){keyResult('先粘贴密钥，再保存。','bad');return;}
+  const id=S.keyBot;
+  S.busy=true;keyResult('正在保存…','');
+  try{
+    const r=await api('/api/bots/'+encodeURIComponent(id)+'/key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({value})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没有保存成功');
+    const shared=(r.shared_with||[]).join('、');
+    // The box is gone with the dialog, and with it the value: the page never holds on to it.
+    closeOverlay();
+    status('已保存。'+nameOf(id)+' 可以干活了。'+(shared?' '+shared+' 也用上了这把密钥。':''));
+    S.flowSig='';if(S.sheet===id){S.sheetSig='';refreshAuto(id);}
+  }catch(e){keyResult((e.message||'没有保存成功')+'。','bad');}
+  finally{S.busy=false;tick();}
+}
+// ---- a bot's settings, and a bot made on the page
+// The providers a bot may answer on, each with whether its key is there. Read from the panel, never guessed.
+async function providers(){
+  const r=await api('/api/providers');
+  return r&&r.ok?(r.providers||[]):[];
+}
+const optionsHtml=(list,current)=>list.map(p=>'<option value="'+esc(p.alias)+'"'+(p.alias===current?' selected':'')+'>'+esc(p.name?p.name+' · '+p.alias:p.alias)+(p.has_key?'':'（还没有密钥）')+'</option>').join('');
+// What a model is called is the panel's one decision; the page shows what it says.
+let previewTimer=null;
+function previewName(prefix){
+  const model=$('#'+prefix+'-model'),custom=$('#'+prefix+'-name'),out=$('#'+prefix+'-preview');if(!model||!out)return;
+  clearTimeout(previewTimer);
+  const mine=custom&&custom.value.trim();
+  if(mine){out.className='kresult';out.textContent='名字是你起的：'+mine;return;}
+  const id=model.value.trim();
+  if(!id){out.className='kresult';out.textContent='名字跟着模型走：填了模型 ID 就能看到。';return;}
+  previewTimer=setTimeout(async()=>{
+    // A bot that still runs its shipped model keeps its shipped name, so the panel is told who is asking.
+    const who=prefix==='set'&&S.settings?'&bot='+encodeURIComponent(S.settings.id):'';
+    const r=await api('/api/model-name?model='+encodeURIComponent(id)+who);
+    if(!document.body.contains(out))return;
+    if(r&&r.ok&&r.valid){
+      // The mark of whoever made the model stands beside its name; a model made by nobody known here has none.
+      out.className='kresult'+(r.logo?' with-logo':'');out.innerHTML=(r.logo?'<img class="vlogo" src="'+esc(r.logo)+'" alt="">':'')+'名字跟着模型走：'+esc(r.name);
+      followVendor(prefix,r.vendor);
+    }
+    else{out.className='kresult bad';out.textContent='模型 ID 只能用字母、数字和 . - _ : @。';}
+  },200);
+}
+// ---- the models there are to choose from
+// The vendors and their models are read as a dialog opens. What was picked is kept until the dialog is saved:
+// a preset is a provider, a model, and the parameters that go with the part the bot plays.
+function pickOpen(prefix,list,current,editable,maker){
+  const vendors=list&&list.ok&&Array.isArray(list.vendors)?list.vendors:[];
+  const found=vendors.find(v=>v.models.some(m=>m.model===current));
+  // The row opens on the vendor of the model in the box: the one that offers that very model, or else the one that made it.
+  const vendor=found||vendors.find(v=>v.id===maker)||vendors[0]||{id:''};
+  return {prefix,vendors,vendor:vendor.id,model:found?current:'',params:null,editable:!!editable};
+}
+const vendorLogo=(src,cls)=>src?'<img class="vlogo'+(cls?' '+cls:'')+'" src="'+esc(src)+'" alt="">':'';
+function pickHtml(){
+  const pick=S.pick;if(!pick||!pick.vendors.length)return '';
+  const v=pick.vendors.find(x=>x.id===pick.vendor)||{models:[]};
+  const note=v.ready?(v.has_key===false?'还没有 '+v.key_name+'：选好保存后，点卡片配置。':(v.key_name?'密钥 '+v.key_name+' 已经配好。':'')):'这台面板上没有 '+v.name+' 的服务商，选了也调不到。';
+  return '<div class="pick"><p class="pick-head">热门模型<span>先点厂商，再点型号：服务商、模型 ID 和参数一起填好</span></p>'+
+    '<div class="vendors">'+pick.vendors.map(x=>'<button type="button" class="vchip'+(x.id===pick.vendor?' on':'')+'" data-vendor="'+esc(x.id)+'" aria-pressed="'+(x.id===pick.vendor)+'" title="'+esc(x.name)+(x.ready?'':'：这台面板上没有它的服务商')+'"'+(pick.editable?'':' disabled')+'>'+vendorLogo(x.logo)+esc(x.name)+(x.ready&&x.has_key===false?'<i title="还没有密钥"></i>':'')+'</button>').join('')+'</div>'+
+    '<div class="presets">'+v.models.map(m=>'<button type="button" class="preset'+(pick.model===m.model?' on':'')+'" data-model="'+esc(m.model)+'" aria-pressed="'+(pick.model===m.model)+'"'+(pick.editable?'':' disabled')+'><b>'+esc(m.name)+'</b><code>'+esc(m.model)+'</code><span>'+esc(m.note)+'</span></button>').join('')+'</div>'+
+    '<p class="kresult">'+esc(note)+'</p></div>';
+}
+function renderPick(){
+  const pick=S.pick,box=pick&&$('#'+pick.prefix+'-pick');if(!box)return;
+  box.innerHTML=pickHtml();
+}
+// The part the bot plays decides the parameters a model is sent: the one chosen in the dialog, or the bot's own.
+function pickRole(prefix){
+  if(prefix==='set'){const bot=S.settings&&botById(S.settings.id);return (bot&&bot.role)||'locator';}
+  const picked=document.querySelector('input[name="add-role"]:checked');return (picked&&picked.value)||'locator';
+}
+function pickPreset(model){
+  const pick=S.pick;if(!pick||!pick.editable)return;
+  const v=pick.vendors.find(x=>x.id===pick.vendor),m=v&&v.models.find(x=>x.model===model);if(!m)return;
+  pick.model=model;pick.params=Object.assign({},(m.params||{})[pickRole(pick.prefix)]||{});
+  const select=$('#'+pick.prefix+'-provider');if(select&&v.provider)select.value=v.provider;
+  const box=$('#'+pick.prefix+'-model');if(box)box.value=model;
+  renderPick();previewName(pick.prefix);addKeyNote();
+}
+// A model typed by hand is no longer the preset it replaced: the bot keeps whatever parameters it already had.
+function pickTyped(prefix){
+  const pick=S.pick;if(!pick||!pick.editable)return;
+  const box=$('#'+prefix+'-model');if(!box||box.value.trim()===pick.model)return;
+  pick.model='';pick.params=null;renderPick();
+}
+// While nothing was picked, the row of vendors follows whoever made the model being typed.
+function followVendor(prefix,vendor){
+  const pick=S.pick;if(!pick||!pick.editable||pick.params||!vendor||vendor===pick.vendor||!pick.vendors.some(v=>v.id===vendor))return;
+  pick.vendor=vendor;renderPick();
+}
+async function showSettings(id){
+  const botId=id||S.sheet,bot=botById(botId);
+  // A way out has no model and no key: what can be changed of it is which kinds of item it takes.
+  if(!bot&&outletOf(botId)){showOutlet(botId);return;}
+  if(!bot)return;
+  const [info,cfg,list,choice,words]=await Promise.all([api('/api/bots/'+encodeURIComponent(botId)+'/key'),api('/api/bots/'+encodeURIComponent(botId)+'/settings'),providers(),api('/api/models'),api('/api/bots/'+encodeURIComponent(botId)+'/soul')]);
+  const soul=words&&words.ok?words:{soul:bot.soul||'',overridden:false};
+  const key=info&&info.ok?info:{},editable=!!(cfg&&cfg.ok&&list.length>0&&!isDemo()),locked=editable?'':' disabled';
+  S.settings={id:botId,name:bot.name,role:bot.role,node:JSON.stringify(flowNode(botId)||null)};S.pick=pickOpen('set',choice,cfg&&cfg.ok?cfg.model:'',editable,cfg&&cfg.vendor);
+  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header>'+avatar(bot,'')+'<h2 id="settings-title">'+esc(bot.name)+' 的设置</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+    '<dl><dt>角色</dt><dd id="set-role-now">'+esc(ROLE[bot.role]||bot.role)+'</dd><dt>密钥</dt><dd>'+(key.key_name?(key.has_key?'已配置 ':'还没有配置 ')+'<span class="mono">'+esc(key.key_name)+'</span>':'')+(key.key_name&&!isDemo()?' <button type="button" class="link" data-act="key-open">'+(key.has_key?'换一把':'配置密钥')+'</button>':'')+'</dd></dl>'+
+    // The bands are fixed; the bot is not. Moving it to another part is picking the part here, and its card moves with it.
+    (editable&&bot.role!=='intake'?'<fieldset><legend>演哪个角色（改了就挪到那条带上）</legend><div class="roles">'+['locator','judge','fixer'].map(r=>'<label class="role'+(r===bot.role?' on':'')+'"><input type="radio" name="set-role" value="'+r+'"'+(r===bot.role?' checked':'')+'><b>'+ROLE[r]+'</b><span>'+ROLE_HINT[r]+'</span></label>').join('')+'</div></fieldset>':'')+
+    '<div id="set-pick">'+pickHtml()+'</div>'+
+    '<label class="field">服务商<select class="text" id="set-provider"'+locked+'>'+optionsHtml(list,cfg.provider)+'</select></label>'+
+    '<label class="field">模型 ID<input class="text" id="set-model" value="'+esc(cfg.model)+'" maxlength="120" spellcheck="false" placeholder="例如 glm-5.3-flash"'+locked+'></label>'+
+    '<p class="kresult" id="set-preview"></p>'+
+    '<label class="field">名字（留空就跟模型走）<input class="text" id="set-name" value="'+esc(cfg.name)+'" maxlength="80" placeholder="自动"'+locked+'></label>'+
+    typeChecks('set-type',takesOf(bot),locked,'接哪几类事项（不勾就是都接）')+
+    '<div class="macts">'+(editable?'<button type="button" class="button primary" data-act="settings-save">保存</button>':'')+'<button type="button" class="button" data-act="close">关闭</button></div>'+
+    (editable?'':'<p class="note">'+(isDemo()?'演示模式只用来查看。':'没能读到服务商列表。')+'</p>')+
+    '<details class="note" id="soul-box"><summary class="link">它的人格（SOUL）'+(soul.overridden?'：你改过':'：仓库自带')+'</summary>'+
+      '<p style="margin-top:8px">它怎么干活、从不做什么，都写在这里。第一行是它的名字，跟着上面设置的名字走。保存后，它的下一轮就用新的。</p>'+
+      '<textarea class="soul" id="set-soul" rows="12" spellcheck="false" aria-label="人格"'+locked+'>'+esc(soul.soul||'')+'</textarea>'+
+      (editable?'<div class="macts"><button type="button" class="button" data-act="soul-reset">恢复自带的</button><button type="button" class="button primary" data-act="soul-save">保存人格</button></div>':'')+
+    '</details>'+
+    '</div></div>';
+  $('#overlay').hidden=false;previewName('set');
+}
+// The words a bot lives by are kept in its own folder in the home; an empty text takes them away, and the shipped ones return.
+async function saveSoul(reset){
+  if(S.busy||!S.settings)return;
+  const id=S.settings.id,box=$('#set-soul'),text=reset?'':String((box||{}).value||'');
+  S.busy=true;
+  try{
+    const r=await api('/api/bots/'+encodeURIComponent(id)+'/soul',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({soul:text})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没有保存成功');
+    if(box)box.value=r.soul||'';
+    const summary=$('#soul-box summary');if(summary)summary.textContent='它的人格（SOUL）：'+(r.overridden?'你改过':'仓库自带');
+    status(r.overridden?'人格已保存，它的下一轮就用新的。':'已恢复仓库自带的人格。');
+    S.flowSig='';if(S.sheet===id){S.sheetSig='';refreshAuto(id);}
+  }catch(e){status((e.message||'没有保存成功')+'。',true);}
+  finally{S.busy=false;}
+}
+async function saveSettings(){
+  if(S.busy||!S.settings)return;
+  const id=S.settings.id,was=S.settings.name,model=String(($('#set-model')||{}).value||'').trim(),provider=String(($('#set-provider')||{}).value||''),name=String(($('#set-name')||{}).value||'').trim();
+  if(!model){const out=$('#set-preview');if(out){out.className='kresult bad';out.textContent='先填模型 ID。';}return;}
+  S.busy=true;
+  try{
+    // What it takes is said on its node on the flow, and kept there first: a flow that will not hold it says why.
+    const node=flowNode(id);
+    if(node){
+      const kinds=Array.from(document.querySelectorAll('input[name="set-type"]:checked')).map(box=>box.value).sort();
+      if(kinds.length===Object.keys(TYPE_LABEL).length)delete node.types;else if(kinds.length)node.types=kinds;
+      if(JSON.stringify(node)!==JSON.stringify(S.settings.node)){if(!(await saveFlow()))return;}
+    }
+    // The parameters go along only when a preset was picked: a model typed by hand leaves the bot's own alone.
+    const picked=S.pick&&S.pick.params?{params:S.pick.params}:{};
+    const roleBox=document.querySelector('input[name="set-role"]:checked'),role=roleBox?roleBox.value:'';
+    const r=await api('/api/bots/'+encodeURIComponent(id)+'/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,provider,name,...(role?{role}:{}),...picked})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没有保存成功');
+    const shown=r.bot&&r.bot.name,moved=role&&role!==S.settings.role;
+    closeOverlay();status('已保存。'+(moved?'它改演'+ROLE[role]+'，卡片挪到了那条带上。':'')+(r.dropped&&r.dropped.length?'连不上的线拆掉了：'+r.dropped.join('、')+'。':'')+(shown&&shown!==was?'它现在叫 '+shown+'。':''));
+    S.flowSig='';if(S.sheet===id){S.sheetSig='';refreshAuto(id);}
+  }catch(e){const out=$('#set-preview');if(out){out.className='kresult bad';out.textContent=(e.message||'没有保存成功')+'。';}else status(e.message||'没有保存成功',true);}
+  finally{S.busy=false;tick();}
+}
+const ROLE_HINT={intake:'读到反馈，把一件事建成事项，派给下游',locator:'查日志、查数仓、读代码，交一份自己的报告',judge:'对照上游交来的报告裁定，按事项的类型交出结论和两段稿子',fixer:'在工作副本里改代码，交出修复；出厂只接排障'};
+const ROLE_ORDER=['intake','locator','judge','fixer'];
+// The kinds of item a node may be said to take, as checkboxes: a dialog reads them back under one name.
+function typeChecks(name,taken,locked,legend){
+  const all=Object.keys(TYPE_LABEL);
+  return '<fieldset><legend>'+esc(legend)+'</legend>'+all.map(t=>'<label class="typechip'+(!taken.length||taken.includes(t)?' on':'')+'"><input type="checkbox" name="'+name+'" value="'+t+'"'+(!taken.length||taken.includes(t)?' checked':'')+locked+'>'+TYPE_LABEL[t]+'</label>').join('')+'</fieldset>';
+}
+// A bot made here is a folder with a bot.json under the home, and nothing in the repository.
+async function showAddBot(){
+  // What the library holds beyond the flow is read as the dialog opens: a bot taken off the flow is put back from here.
+  const w=await api('/api/workflow');if(w&&w.ok)takeFlow(w);
+  const [list,choice]=await Promise.all([providers(),api('/api/models')]);
+  if(!list.length){status(isDemo()?'演示模式只用来查看。':'没能读到服务商列表。',true);return;}
+  const shelf=(S.flowLib||[]).filter(b=>!flowNode(b.id)),ways=(S.flowWays||[]);
+  // A new bot opens on the vendor of the provider the form starts with.
+  S.add={list};S.pick=pickOpen('add',choice,'',true);
+  const first=S.pick.vendors.find(v=>v.provider===list[0].alias);if(first)S.pick.vendor=first.id;
+  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title"><header>'+icon('plus')+'<h2 id="add-title">'+(S.editing?'加节点':'加一个 bot')+'</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+    (ways.length?'<p>出口，点一下放一个到流程图上（同一种可以放多个，各自接各自的事、用各自的地址）：</p><div class="libshelf">'+ways.map(o=>'<button type="button" class="button" data-outlet-add="'+esc(o.way)+'" title="接 '+esc((o.types||[]).map(t=>TYPE_LABEL[t]||t).join('、'))+'">'+icon((OUTLET[o.way]||{}).icon||'file')+esc(o.name)+(o.configured===false?'（还没配置）':'')+'</button>').join('')+'</div>':'')+
+    (shelf.length?'<p>库里现成的，点一下放到流程图上：</p><div class="libshelf">'+shelf.map(b=>'<button type="button" class="button" data-lib="'+esc(b.id)+'" title="'+esc(b.model)+'">'+avatar(b,'sm')+esc(b.name)+' · '+esc(ROLE[b.role]||b.role)+'</button>').join('')+'</div>':'')+
+    '<p>一个新的 bot 就是流程图上的一个节点：说它演哪个角色，再填它用的模型。它存进本机的库里，流程图上随时可以加上或拿掉。</p>'+
+    '<div class="roles">'+ROLE_ORDER.map(r=>'<label class="role'+(r==='locator'?' on':'')+'"><input type="radio" name="add-role" value="'+r+'"'+(r==='locator'?' checked':'')+'><b>'+ROLE[r]+'</b><span>'+ROLE_HINT[r]+'</span></label>').join('')+'</div>'+
+    '<div id="add-pick">'+pickHtml()+'</div>'+
+    '<label class="field">服务商<select class="text" id="add-provider">'+optionsHtml(list,list[0].alias)+'</select></label>'+
+    '<label class="field">模型 ID<input class="text" id="add-model" maxlength="120" spellcheck="false" placeholder="例如 qwen3.8-flash"></label>'+
+    '<p class="kresult" id="add-preview"></p>'+
+    '<label class="field">名字（留空就跟模型走）<input class="text" id="add-name" maxlength="80" placeholder="自动"></label>'+
+    '<p class="note" id="add-key"></p>'+
+    '<div class="macts"><button type="button" class="button" data-act="close">先不加</button><button type="button" class="button primary" data-act="add-save">加上</button></div></div></div>';
+  // The model box takes the keyboard without being scrolled to: the dialog opens from its top, where a way out or a bot of
+  // the library that is not on the flow waits to be put back.
+  S.add={list};$('#overlay').hidden=false;$('#add-model').focus({preventScroll:true});addKeyNote();
+}
+function addKeyNote(){
+  const out=$('#add-key'),box=$('#add-provider');if(!out||!box)return;
+  const found=((S.add&&S.add.list)||[]).find(p=>p.alias===box.value);
+  if(!found||found.has_key){out.textContent=found&&found.key_name?'这个服务商的密钥（'+found.key_name+'）已经配好。':'';return;}
+  out.textContent='这个服务商还没有密钥。加上以后点它的卡片，就能配置。';
+}
+async function addBot(){
+  if(S.busy||!S.add)return;
+  const picked=document.querySelector('input[name="add-role"]:checked'),model=String(($('#add-model')||{}).value||'').trim(),provider=String(($('#add-provider')||{}).value||''),name=String(($('#add-name')||{}).value||'').trim();
+  if(!picked)return;
+  if(!model){const out=$('#add-preview');if(out){out.className='kresult bad';out.textContent='先填模型 ID。';}return;}
+  S.busy=true;
+  try{
+    const r=await api('/api/bots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:picked.value,model,provider,name,...(S.pick&&S.pick.params?{params:S.pick.params}:{})})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没能加上');
+    const shown=r.bot&&r.bot.name,nokey=!!(r.bot&&r.bot.has_key===false);
+    // It stands on the flow from the start, joined to nobody: the lines are drawn from it in edit mode.
+    const placed=r.placed!==false;
+    closeOverlay();status('加上了 '+shown+'。'+(!placed&&r.warning?r.warning:placed?'它已经在流程图上，还没连线。':'')+(nokey?'它还没有密钥，点它的卡片配置。':''));
+    S.flowSig='';
+  }catch(e){const out=$('#add-preview');if(out){out.className='kresult bad';out.textContent=(e.message||'没能加上')+'。';}else status(e.message||'没能加上',true);}
+  finally{S.busy=false;tick();}
+}
+// ---- the ways out
+// A way out joins the flow joined to nobody: edit mode opens to draw its line from a ruling or a fix. The same kind may
+// be put on any number of times, each under a name of its own after the way: webhook, webhook-2, …
+function nextOutletId(way){
+  let id=way,n=1;
+  while(flowNode(id)){n++;id=way+'-'+n;}
+  return id;
+}
+async function addOutlet(way){
+  const kind=((S.flowWays||[]).find(x=>x.way===way));if(!kind||S.busy)return;
+  const id=nextOutletId(way);
+  S.flow.nodes.push({id,role:'outlet',outlet:way,types:(kind.types||[]).slice(),x:null,y:null});
+  const ok=await saveFlow();
+  closeOverlay();
+  if(ok){S.editing=true;status('把出口 '+kind.name+' 放到了流程图上，还没连线：从裁定或修复下面的圆点拖一条线过来。');tick();}
+  S.sel=null;S.flowSig='';renderFlow(true);
+}
+// What a way out asks to be given, pasted like a bot's key: GitLab its token, the group its robot's address. spec.md asks nothing.
+function outletSecretHtml(way,locked){
+  const label=way==='gitlab'?'GITLAB_TOKEN':'群机器人地址',kind=way==='gitlab'?'password':'text',mark=way==='gitlab'?'GITLAB_TOKEN 的值':'机器人的推送地址';
+  if(way!=='gitlab'&&way!=='webhook')return '';
+  return '<label class="field" style="margin-top:12px">'+label+'（粘贴，保存后不再显示）<input class="text" type="'+kind+'" id="outlet-secret" autocomplete="off" spellcheck="false" maxlength="512" placeholder="粘贴 '+mark+'" aria-label="'+label+'"'+locked+'></label>'+
+    '<p class="kresult" id="outlet-secret-note" role="status" aria-live="polite"></p>'+
+    '<div class="macts">'+(locked?'':'<button type="button" class="button" data-act="outlet-check">验证</button><button type="button" class="button primary" data-act="outlet-secret-save">保存</button>')+'</div>'+
+    '<p class="note">只写进本机的 .env，权限 600。页面不显示、不记住这个值。</p>';
+}
+// A way out's settings: which kinds of item it takes, and what it needs to do its work.
+async function showOutlet(id){
+  const n=flowNode(id),card=cardOf(id);if(!n||!card)return;
+  const editable=!isDemo(),locked=editable?'':' disabled',settings=n.settings||{},env=settings.env||'HLJ_FEEDBACK_WEBHOOK_URL';
+  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="outlet-title"><header><span class="avatar omark">'+icon(card.icon)+'</span><h2 id="outlet-title">出口：'+esc(card.name)+'</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+    '<p>'+esc(card.text)+'。</p>'+
+    '<dl><dt>配置</dt><dd id="outlet-ready">'+(card.configured==null?'':(card.configured?'已配置 ':'还没有配置 ')+'<span class="mono">'+esc(card.detail||'')+'</span>')+'</dd></dl>'+
+    (card.from_shell?'<p class="note">启动面板的终端里也设了这个变量。面板重启后，以终端里的值为准。</p>':'')+
+    outletSecretHtml(n.outlet,locked)+
+    typeChecks('outlet-type',(card.types||[]).length?card.types:[],locked,'接哪几类事项（至少一类）')+
+    (n.outlet==='gitlab'?'<label class="field">目标分支<input class="text" id="outlet-branch" value="'+esc(settings.branch||'master')+'" maxlength="80" spellcheck="false" placeholder="master"'+locked+'></label>':'')+
+    (n.outlet==='webhook'?'<label class="field">用哪个群的机器人地址<select class="text" id="outlet-env"'+locked+'><option value="HLJ_FEEDBACK_WEBHOOK_URL"'+(env==='HLJ_FEEDBACK_WEBHOOK_URL'?' selected':'')+'>反馈群（HLJ_FEEDBACK_WEBHOOK_URL）</option><option value="HLJ_DEEP_WEBHOOK_URL"'+(env==='HLJ_DEEP_WEBHOOK_URL'?' selected':'')+'>研发群（HLJ_DEEP_WEBHOOK_URL）</option></select></label>':'')+
+    '<p class="note">只有裁定和修复能连到出口。事项按类型走：不接这类事项的出口不参与，接着往下走。排障 → GitLab MR；使用咨询 → 群消息；需求 → spec.md。</p>'+
+    '<div class="macts">'+(editable?'<button type="button" class="button primary" data-act="outlet-save">保存</button>':'')+'<button type="button" class="button" data-act="close">关闭</button></div></div></div>';
+  S.outlet=id;$('#overlay').hidden=false;
+}
+async function saveOutlet(){
+  if(S.busy||!S.outlet)return;
+  const id=S.outlet,n=flowNode(id);if(!n){closeOverlay();return;}
+  const types=Array.from(document.querySelectorAll('input[name="outlet-type"]:checked')).map(box=>box.value);
+  if(!types.length){status('出口至少要接一类事项。',true);return;}
+  n.types=types.slice();
+  if(n.outlet==='gitlab'){const branch=String(($('#outlet-branch')||{}).value||'').trim();n.settings=branch&&branch!=='master'?{branch}:{};}
+  if(n.outlet==='webhook'){const env=String(($('#outlet-env')||{}).value||'');n.settings=env&&env!=='HLJ_FEEDBACK_WEBHOOK_URL'?{env}:{};}
+  S.busy=true;
+  try{
+    // What the panel will not keep, saveFlow takes back itself, so the card says what is true.
+    if(await saveFlow()){closeOverlay();status(nameOf(id)+'的设置已保存。');tick();}
+  }finally{S.busy=false;}
+  S.flowSig='';renderFlow();
+}
+// What was pasted for a way out: tried without writing when checking, kept in the home's .env when saved. The value comes
+// back from nowhere, so the dialog only ever says the variable's name.
+function outletSecretNote(text,kind){const el=$('#outlet-secret-note');if(!el)return;el.className='kresult'+(kind?' '+kind:'');el.textContent=text;}
+async function outletKey(save){
+  const box=$('#outlet-secret');if(!box||S.busy||!S.outlet)return;
+  const n=flowNode(S.outlet),way=n&&n.outlet;if(way!=='gitlab'&&way!=='webhook')return;
+  const value=box.value.trim();if(!value){outletSecretNote(save?'先粘贴，再保存。':'先粘贴，再验证。','bad');return;}
+  const env=way==='webhook'?String(($('#outlet-env')||{}).value||''):'';
+  S.busy=true;outletSecretNote(save?'正在保存…':'正在验证…','');
+  try{
+    const r=await api('/api/outlets/'+way+'/key'+(save?'':'/check'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({value,env})});
+    if(!r||!r.ok)throw new Error((r&&((save?r.error:(r.label||r.error)))||'没有'+(save?'保存':'验证')+'成'));
+    if(save){
+      // The line under 配置 is rewritten here: the poll would bring the same news a moment later.
+      const ready=$('#outlet-ready');if(ready)ready.innerHTML='已配置 <span class="mono">'+esc(r.name)+'</span>';
+      outletSecretNote('已保存，写进了本机的 .env。'+(r.from_shell?'注意：终端里也设了这个变量，重启后以终端里的为准。':''),'good');
+      box.value='';tick();
+    }else outletSecretNote(r.message||'可以。','good');
+  }catch(e){outletSecretNote((e.message||'').replace(/。+$/,'')+'。','bad');}
+  finally{S.busy=false;}
+}
+// ---- what the item page shows of a fix and of the ways out
+function fixHtml(d){
+  const f=d.fixer,x=d.fix||{},state=f&&(f.state==='done'?'done':f.state==='failed'?'failed':'working');
+  const head=f?'<div class="card" style="margin:0"><div style="padding:12px 14px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+avatar(botById(f.bot)||null,'sm')+'<b>'+esc(f.name)+'</b><span class="chip '+state+'">'+esc(f.reason||(f.state==='done'?'已交修复':f.note||(LINK_LABEL[f.state]||f.state)))+'</span><span style="flex:1"></span><button type="button" class="button" data-bot="'+esc(f.bot)+'">看它的对话</button></div>':'';
+  const files=(x.files||[]).map(file=>'<li><span class="mono">'+esc(file.path)+'</span> · '+esc({added:'新增',modified:'修改',deleted:'删除'}[file.status]||file.status)+'</li>').join('');
+  return head+(x.summary?'<p class="prose" style="margin-top:10px">'+esc(x.summary)+'</p>'+(x.tests?'<p class="note">验证：'+esc(x.tests)+'</p>':'')+(files?'<p class="note" style="margin-bottom:2px">改动的文件</p><ul class="note">'+files+'</ul>':''):'')+
+    (d.work&&d.work.repo?'<p class="note">仓库 '+esc(d.work.repo)+(d.work.branch?' · 分支 '+esc(d.work.branch):'')+'</p>':'')+'</div></div>';
+}
+function outletRows(d){
+  return d.outlets.map(o=>{
+    const r=o.result||{},state=o.state==='done'?'done':o.state==='failed'?'failed':o.state==='skipped'?'canceled':'waiting';
+    let body='';
+    if(o.state==='done'){
+      if(o.way==='gitlab'&&r.url)body='<p class="outlet-link"><a href="'+esc(r.url)+'" target="_blank" rel="noopener noreferrer">打开合并请求'+(r.iid!=null?' !'+esc(String(r.iid)):'')+'</a>（'+esc(r.branch||'')+' → '+(d.verdict&&d.verdict.repo?esc(d.verdict.repo):'仓库')+'）</p>';
+      else if(o.way==='spec')body='<p>已写入 <span class="mono">'+esc(String(r.path||'spec.md'))+'</span></p><pre>'+esc((d.verdict&&d.verdict.spec)||'')+'</pre>';
+      else body='<p>'+esc(r.note||'已发送到群')+'</p>';
+    }
+    return '<div class="card" style="margin:0 0 8px"><div style="padding:12px 14px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="avatar omark sm">'+icon((OUTLET[o.way]||{}).icon||'file')+'</span><b>'+esc(o.name)+'</b><span class="chip '+state+'">'+esc(o.label)+'</span></div>'+
+      (o.state==='failed'?'<p class="note" style="color:var(--fail)">'+esc(r.note||'没有走通')+'</p>':o.state==='skipped'?'<p class="note">'+esc(r.note||'没有参与')+'</p>':body)+'</div></div>';
+  }).join('');
+}
+// ---- the flow as the owner draws it
+function flowNode(id){return S.flow.nodes.find(n=>n.id===id)||null;}
+// The flow as the panel keeps it is the one the page shows: it arrives with every answer that carries it.
+function takeFlow(w){
+  if(w&&Array.isArray(w.nodes))S.flow={version:Number(w.version)||0,nodes:w.nodes,edges:Array.isArray(w.edges)?w.edges:[]};
+  if(w&&Array.isArray(w.library))S.flowLib=w.library;
+  // The ways out there are, with whether each has what it needs: the outlet cards are drawn from this.
+  if(w&&Array.isArray(w.outlets))S.flowOutlets=w.outlets;
+  // The kinds of way out there are, for the dialog that puts another one on the flow: any number of each may stand there.
+  if(w&&Array.isArray(w.waykinds))S.flowWays=w.waykinds;
+}
+function reaches(from,to){
+  const stack=[from],seen=new Set();
+  while(stack.length){const id=stack.pop();if(id===to)return true;if(seen.has(id))continue;seen.add(id);S.flow.edges.forEach(e=>{if(e.from===id)stack.push(e.to);});}
+  return false;
+}
+// Why a line may not be drawn from one card to another, in words; nothing back means it may. The panel checks the same rules again.
+function canLink(a,b){
+  if(a===b)return '一张卡片连不到自己。';
+  if(!flowNode(a)||!flowNode(b))return '';
+  if(S.flow.edges.some(e=>e.from===a&&e.to===b))return '这两个已经连上了。';
+  const ra=RANK[(cardOf(a)||{}).role],rb=RANK[(cardOf(b)||{}).role];
+  if(ra===undefined||rb===undefined)return '';
+  // Only a ruling or a fix may be sent out of the flow, and nothing leads anywhere from a way out.
+  if(rb===RANK.outlet&&ra<RANK.judge)return '只有裁定和修复能连到出口。';
+  if(ra===RANK.outlet)return '出口是流程的终点，后面不能再接。';
+  if(ra>rb||(ra===rb&&((cardOf(a)||{}).role==='intake'||(cardOf(a)||{}).role==='outlet')))return '线只能往下走：采集 → 定位 → 裁定 → 修复 → 出口；定位可以再接定位，裁定可以再接裁定。';
+  if(reaches(b,a))return '这样会绕成一个圈。';
+  return '';
+}
+// Every change is kept at once, and taken back if the panel will not have it.
+async function saveFlow(){
+  const before=JSON.stringify(S.flow);S.flowSaving++;
+  try{
+    const out=await api('/api/workflow',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(S.flow)});
+    if(!out||!out.ok){S.flow=JSON.parse(before);status((out&&out.error)||'没有保存成功，已经改回去。',true);return false;}
+    takeFlow(out);return true;
+  }catch(e){S.flow=JSON.parse(before);status(e.message||'没有保存成功，已经改回去。',true);return false;}
+  finally{S.flowSaving--;}
+}
+async function linkBots(a,b){
+  const why=canLink(a,b);if(why){status(why,true);return;}
+  S.flow.edges.push({from:a,to:b});S.sel='edge:'+a+'>'+b;
+  const ok=await saveFlow();
+  if(ok){status(nameOf(a)+' → '+nameOf(b)+' 连上了。');tick();}
+  S.flowSig='';renderFlow();
+}
+function cutSelection(){
+  if(!S.sel||!S.sel.startsWith('edge:'))return;
+  const ends=S.sel.slice(5).split('>'),from=ends[0],to=ends[1];
+  S.flow.edges=S.flow.edges.filter(e=>!(e.from===from&&e.to===to));S.sel=null;
+  saveFlow().then(ok=>{if(ok)status(nameOf(from)+' → '+nameOf(to)+' 的线删掉了。');S.flowSig='';renderFlow();});
+}
+function askDropNode(){
+  if(!S.sel||!S.sel.startsWith('node:'))return;
+  const id=S.sel.slice(5),b=cardOf(id),lines=S.flow.edges.filter(e=>e.from===id||e.to===id).length;
+  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="drop-title"><header><h2 id="drop-title">从流程里拿掉 '+esc(b?b.name:id)+'？</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody"><p>'+(b&&b.role==='outlet'?'随时能从「加节点」里放回来。':'它还留在库里，对话和事项都在，随时能从「加节点」里放回来。')+(lines?'连着它的 '+lines+' 条线也会一起去掉。':'')+'</p><div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="button" data-act="close">先不拿掉</button><button type="button" class="button danger" data-act="edit-drop-yes">拿掉</button></div></div></div>';
+  $('#overlay').hidden=false;$('[data-act="edit-drop-yes"]').focus();
+}
+async function dropSelection(){
+  if(!S.sel||!S.sel.startsWith('node:'))return;
+  const id=S.sel.slice(5),b=cardOf(id);
+  S.flow.nodes=S.flow.nodes.filter(n=>n.id!==id);S.flow.edges=S.flow.edges.filter(e=>e.from!==id&&e.to!==id);S.sel=null;
+  if(S.sheet===id)closeSheet();
+  const ok=await saveFlow();
+  if(ok){status('把 '+(b?b.name:id)+(b&&b.role==='outlet'?' 从流程里拿掉了，随时能从「加节点」里放回来。':' 从流程里拿掉了，它还在库里。'));tick();}
+  S.flowSig='';renderFlow();
+}
+// A bot from the library joins the flow where there is room in the band of its part, joined to nobody: edit mode opens to draw its lines.
+async function addLibraryNode(id){
+  if(flowNode(id)||S.busy)return;
+  const b=(S.flowLib||[]).find(x=>x.id===id);
+  S.flow.nodes.push({id,x:null,y:null});
+  const ok=await saveFlow();
+  closeOverlay();
+  if(ok){S.editing=true;status('把 '+(b?b.name:id)+' 放到了流程图上，还没连线。');tick();}
+  S.sel=null;S.flowSig='';renderFlow(true);
+}
+// A line being dragged follows the pointer. The card it would land on lights up, and one it may not join says why in red.
+function moveWire(e){
+  const g=S.gesture,c=$('#canvas');if(!g||g.kind!=='wire'||!c)return;
+  const box=c.getBoundingClientRect();g.x=e.clientX-box.left;g.y=e.clientY-box.top;
+  const under=document.elementFromPoint(e.clientX,e.clientY),card=under&&under.closest?under.closest('#canvas .node'):null;
+  const other=card&&card.dataset.bot!==g.from?card.dataset.bot:null;
+  const why=other?canLink(g.from,other):'',want=other&&!why?other:null;
+  if(want!==g.to||why!==g.why){
+    g.to=want;g.why=why;
+    c.querySelectorAll('.node').forEach(n=>{n.classList.toggle('can-take',n.dataset.bot===want);n.classList.toggle('no-take',n.dataset.bot===other&&!!why);});
+  }
+  drawPipes();
+}
+document.addEventListener('pointerdown',e=>{
+  if(!S.editing||S.gesture||e.button!==0)return;
+  const card=e.target.closest('#canvas .node');if(!card)return;
+  const canvas=$('#canvas');if(!canvas)return;
+  const box=canvas.getBoundingClientRect();
+  if(e.target.closest('.nport')){
+    S.gesture={kind:'wire',from:card.dataset.bot,to:null,x:0,y:0};
+    e.target.classList.add('hot');e.target.setPointerCapture(e.pointerId);moveWire(e);e.preventDefault();return;
+  }
+  const r=card.getBoundingClientRect();
+  // A card is dragged by wherever the pointer came down on it.
+  S.gesture={kind:'drag',id:card.dataset.bot,dx:e.clientX-r.left,dy:e.clientY-r.top,x:Math.round(r.left-box.left),y:Math.round(r.top-box.top),moved:false};
+  card.setPointerCapture(e.pointerId);card.classList.add('dragging');e.preventDefault();
+});
+document.addEventListener('pointermove',e=>{
+  const g=S.gesture;if(!g)return;
+  if(g.kind==='wire'){moveWire(e);return;}
+  const card=$('#canvas .node[data-bot="'+g.id+'"]'),box=$('#canvas').getBoundingClientRect();if(!card)return;
+  const x=Math.max(0,Math.round(e.clientX-box.left-g.dx)),y=Math.max(0,Math.round(e.clientY-box.top-g.dy));
+  if(x!==g.x||y!==g.y)g.moved=true;
+  g.x=x;g.y=y;card.style.left=x+'px';card.style.top=y+'px';drawPipes();
+});
+async function endGesture(e){
+  const g=S.gesture;if(!g)return;S.gesture=null;
+  // The click that follows a drag is not a click on the card.
+  S.suppressClick=true;setTimeout(()=>{S.suppressClick=false;},0);
+  const canvas=$('#canvas');
+  if(g.kind==='wire'){
+    if(canvas)canvas.querySelectorAll('.node').forEach(n=>n.classList.remove('can-take','no-take'));
+    document.querySelectorAll('.nport.hot').forEach(n=>n.classList.remove('hot'));
+    moveWire(e);
+    // Let go on a card it may not join: the line is not drawn, and the owner is told why.
+    if(g.to)await linkBots(g.from,g.to);else{if(g.why)status(g.why,true);drawPipes();}
+    return;
+  }
+  const card=canvas&&canvas.querySelector('.node[data-bot="'+g.id+'"]');if(card)card.classList.remove('dragging');
+  if(!g.moved){S.sel=S.sel==='node:'+g.id?null:'node:'+g.id;S.flowSig='';renderFlow();return;}
+  const node=flowNode(g.id);if(!node)return;
+  const was={x:node.x,y:node.y};node.x=g.x;node.y=g.y;
+  const ok=await saveFlow();
+  if(!ok){node.x=was.x;node.y=was.y;}
+  S.flowSig='';renderFlow();
+}
+document.addEventListener('pointerup',endGesture);
+document.addEventListener('pointercancel',endGesture);
+// A card that loses the pointer before it is let go (it was taken out of the page, the window changed under it) is let go where it stands.
+document.addEventListener('lostpointercapture',endGesture);
 function lightbox(src){$('#overlay').innerHTML='<div class="lightbox"><img src="'+esc(src)+'" alt="截图"><span>点击任意处关闭</span></div>';$('#overlay').hidden=false;}
 
 // ---- every second
@@ -687,6 +1416,8 @@ async function tick(){
   try{
     const data=await api('/api/state');
     S.bots=data.bots||[];S.items=data.items||[];S.counts=data.counts||{};S.ready=data.ready;S.source=data.source;S.serverNow=data.now;S.loading=false;
+    // The flow comes with the overview, unless a change to it is on its way to the panel: that answer is the newer one.
+    if(!S.flowSaving&&data.workflow)takeFlow(data.workflow);
     if(S.failures){S.failures=0;$('#banner').hidden=true;}
     renderTop();renderSide(false);renderMain();
     for(const b of S.bots)refreshDialogue(b.id,false);
@@ -705,8 +1436,19 @@ document.addEventListener('click',async e=>{
   if(e.target.id==='overlay'){closeOverlay();return;}
   if(e.target.id==='scrim'){closePanes();closeSheet();return;}
   const link=e.target.closest('a[data-item]');if(link){e.preventDefault();openItem(Number(link.dataset.item));return;}
+  if(S.editing){
+    // While the flow is edited a click selects: a line, or a card by a press that did not drag it. The bare canvas clears the selection.
+    const line=e.target.closest?e.target.closest('.pipe.hit'):null;
+    if(line){S.sel='edge:'+line.dataset.edge;S.flowSig='';renderFlow();return;}
+    if(e.target.id==='canvas'&&S.sel){S.sel=null;S.flowSig='';renderFlow();return;}
+  }
   const b=e.target.closest('button');if(!b||b.disabled)return;
-  if(b.dataset.bot){openSheet(b.dataset.bot);return;}
+  // The models to choose from: a vendor's name shows its models, and a model fills the form in.
+  if(S.pick&&b.dataset.vendor!==undefined){S.pick.vendor=b.dataset.vendor;renderPick();return;}
+  if(S.pick&&b.dataset.model!==undefined){pickPreset(b.dataset.model);return;}
+  if(b.dataset.lib){addLibraryNode(b.dataset.lib);return;}
+  if(b.dataset.outletAdd){addOutlet(b.dataset.outletAdd);return;}
+  if(b.dataset.bot){const bot=botById(b.dataset.bot);if(b.classList.contains('node')&&(S.editing||S.suppressClick))return;if(b.classList.contains('node')&&outletOf(b.dataset.bot))showOutlet(b.dataset.bot);else if(b.classList.contains('node')&&bot&&bot.has_key===false&&!isDemo())showKey(bot.id);else openSheet(b.dataset.bot);return;}
   if(b.dataset.item){openItem(Number(b.dataset.item));return;}
   if(b.dataset.turnToggle){const id=b.dataset.turnToggle;if(S.open.has(id))S.open.delete(id);else S.open.add(id);renderSheet(true);return;}
   // The two buttons of a push confirmation answer at once.
@@ -717,17 +1459,48 @@ document.addEventListener('click',async e=>{
   if(b.id==='side-toggle'){togglePane('sidebar',b);return;}
 });
 document.addEventListener('change',async e=>{
-  const sel=e.target.closest('select[data-auto]');if(!sel)return;
+  const sel=e.target.closest('select[data-auto]');
+  // What kind of matter an item is decides where it comes out: the flow takes it on from here for the new kind.
+  if(e.target.id==='item-type'){const want=e.target.value;await act(async()=>{const out=await api('/api/items/'+S.item+'/type',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_type:want})});if(out&&out.ok){S.itemSig='';S.flowSig='';renderFlow();status('类型改了，流程按新的类型接着走。');}return out;});return;}
+  if(!sel)return;
   await act(async()=>{const out=await api('/api/automations/'+encodeURIComponent(sel.dataset.id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'every',every_minutes:Number(sel.value)})});if(out&&out.ok&&S.sheet)await refreshAuto(S.sheet);return out;});
 });
 document.addEventListener('input',e=>{
   if(e.target.id==='comment-text'){S.comment=e.target.value;}
+  if(e.target.id==='say-text'){S.drafts[S.sheet]=e.target.value;}
+  if(e.target.id==='set-model'||e.target.id==='set-name'){pickTyped('set');previewName('set');}
+  if(e.target.id==='add-model'||e.target.id==='add-name'){pickTyped('add');previewName('add');}
+});
+document.addEventListener('change',e=>{
+  if(e.target.name==='add-role'||e.target.name==='set-role'){
+    document.querySelectorAll('.mbody .role').forEach(label=>label.classList.toggle('on',!!(label.querySelector('input')&&label.querySelector('input').checked)));
+    // The parameters of a preset are the part's: a model picked before is picked again for the part chosen now.
+    if(e.target.name==='add-role'&&S.pick&&S.pick.model)pickPreset(S.pick.model);
+  }
+  if(e.target.id==='add-provider')addKeyNote();
+  if(e.target.name==='outlet-type'&&e.target.closest('.typechip'))e.target.closest('.typechip').classList.toggle('on',!!e.target.checked);
+  if(e.target.name==='set-type'&&e.target.closest('.typechip'))e.target.closest('.typechip').classList.toggle('on',!!e.target.checked);
+  // A provider chosen by hand brings its vendor's models up.
+  if(S.pick&&(e.target.id==='add-provider'||e.target.id==='set-provider')){const v=S.pick.vendors.find(x=>x.provider===e.target.value);if(v){S.pick.vendor=v.id;renderPick();}}
 });
 document.addEventListener('toggle',e=>{if(e.target.classList&&e.target.classList.contains('side-closed'))S.sideClosed=e.target.open;},true);
 document.addEventListener('scroll',e=>{if(e.target.id==='sheet-body')S.sheetScroll=e.target.scrollTop;},true);
 $('#overlay').addEventListener('keydown',e=>{if(e.key==='Escape'){closeOverlay();}});
-document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(!$('#overlay').hidden){closeOverlay();}else if(S.sheet){closeSheet();}else closePanes();});
-window.addEventListener('resize',()=>{drawPipes();if(S.sheet){if(window.innerWidth<1181)$('#scrim').classList.add('show');else $('#scrim').classList.remove('show');}});
+// An Enter that confirms a candidate in a Chinese input method is not the Enter that sends.
+document.addEventListener('keydown',e=>{if(e.key!=='Enter'||e.shiftKey||e.isComposing)return;if(e.target.id==='say-text'){e.preventDefault();sendSay();}else if(e.target.id==='key-value'){e.preventDefault();keySave();}else if(e.target.id==='outlet-secret'){e.preventDefault();outletKey(true);}});
+document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(!$('#overlay').hidden){closeOverlay();}else if(S.sheet){closeSheet();}else if(S.editing&&S.sel){S.sel=null;S.flowSig='';renderFlow();}else closePanes();});
+// The delete key takes away whatever is selected while the flow is edited: a line at once, a card after it is asked.
+document.addEventListener('keydown',e=>{
+  if(!S.editing||S.gesture||!S.sel||(e.key!=='Delete'&&e.key!=='Backspace'))return;
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)||!$('#overlay').hidden)return;
+  e.preventDefault();
+  if(S.sel.startsWith('edge:'))cutSelection();else askDropNode();
+});
+// The cards are laid out for the room they have, so a page that changes width is laid out again once it stops.
+let relayoutTimer=null;
+// A card being dragged is never rebuilt under the pointer: when it is let go, that is when the page is laid out again.
+function relayout(){clearTimeout(relayoutTimer);relayoutTimer=setTimeout(()=>{if(S.gesture)return;if(S.view==='flow')renderFlow(true);else drawPipes();},120);}
+window.addEventListener('resize',()=>{relayout();if(S.sheet){if(window.innerWidth<1181)$('#scrim').classList.add('show');else $('#scrim').classList.remove('show');}});
 function paintTheme(){const dark=document.documentElement.dataset.theme==='dark';$('#theme').innerHTML=icon(dark?'sun':'moon');$('#theme').setAttribute('aria-label',dark?'切换到浅色':'切换到深色');}
 function init(){
   try{const saved=localStorage.getItem('hlj-theme');if(saved)document.documentElement.dataset.theme=saved;}catch(_){ }
@@ -735,7 +1508,7 @@ function init(){
   renderTop();renderSide(true);renderMain();tick();setInterval(tick,1000);setInterval(updateElapsed,1000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick();});
   const main=$('#main');
-  if(window.ResizeObserver&&main)new ResizeObserver(()=>drawPipes()).observe(main);
+  if(window.ResizeObserver&&main)new ResizeObserver(relayout).observe(main);
   if(document.fonts&&document.fonts.ready)document.fonts.ready.then(()=>drawPipes());
 }
 init();

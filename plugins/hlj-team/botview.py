@@ -16,7 +16,11 @@ GROUP_LABEL = {"needs_you": "需要你", "working": "进行中", "waiting": "等
 GROUP_ORDER = ("needs_you", "working", "waiting", "planned", "closed")
 CLOSED_GROUP = "closed"
 LINK_LABEL = {"queued": "排队中", "running": "进行中", "done": "已交报告", "failed": "失败", "skipped": "未参与"}
-ROLE_LABEL = {"intake": "采集", "locator": "定位", "judge": "裁判"}
+ROLE_LABEL = {"intake": "采集", "locator": "定位", "judge": "裁判", "fixer": "修复", "outlet": "出口"}
+# What kind of matter an item is, and the ways an item leaves the flow, as the owner reads them.
+TASK_LABEL = {"debug": "排障", "consultation": "使用咨询", "requirement": "需求"}
+OUTLET_NAME = {"webhook": "群消息", "gitlab": "GitLab MR", "spec": "spec.md"}
+PUSH_LABEL = {"feedback": "反馈群摘要", "deep": "研发群报告", "report": "研发群报告", "webhook": "群消息", "gitlab": "GitLab MR", "spec": "spec.md"}
 ACTOR_LABEL = {"owner": "你", "flow": "流程"}
 
 # What a failure code means, in words a person can act on. The same words are
@@ -56,6 +60,15 @@ REASONS = {
 def reason(code: Any) -> str:
     text = str(code or "")
     return REASONS.get(text, text or "未知原因")
+
+
+def count_word(count: Any) -> str:
+    """A small number as it is said in Chinese, and a large one as it is written: 三 for 3, 两 for 2, 12 for 12."""
+    try:
+        number = int(count)
+    except (TypeError, ValueError):
+        return "0"
+    return ("零一两三四五六七八九十")[number] if 0 <= number <= 10 else str(number)
 
 
 def _time(value: Any) -> datetime | None:
@@ -218,6 +231,8 @@ def sidebar(
                 status, line = _standing(str(bot.get("role") or ""), bot_id, links, open_items, ruled, str(bot.get("purpose") or ""))
         rows.append({
             "id": bot_id, "name": bot["name"], "purpose": bot.get("purpose") or "", "role": bot.get("role") or "",
+            # Which kinds of item it takes, when it was said to take only some.
+            "types": [str(kind) for kind in bot.get("types") or []],
             "model": bot.get("model") or "", "provider": bot.get("provider") or "", "color": bot.get("color") or "",
             "avatar": bot.get("avatar") or "", "chat_id": f"home-{bot_id}",
             "status": status, "line": line, "place": place, "needs_you": len(open_asks), "unread": unread,
@@ -227,14 +242,30 @@ def sidebar(
 
 # ---------------------------------------------------------------- items
 
+def outlet_way(item: dict[str, Any], node_id: str) -> str:
+    """Which way out a node of the item's flow is: what it is called there, or "" for anything else."""
+    context = item.get("context")
+    flow = context.get("flow") if isinstance(context, dict) else None
+    return str((flow.get("outlets") or {}).get(node_id) or "") if isinstance(flow, dict) else ""
+
+
+def _node_label(item: dict[str, Any], link: dict[str, Any], names: dict[str, str]) -> str:
+    """What one link is called on the page: a bot by its name, a way out by what it does."""
+    if link.get("role") == "outlet":
+        return OUTLET_NAME.get(outlet_way(item, str(link.get("bot_id"))), str(link.get("bot_id")))
+    return str(names.get(str(link.get("bot_id")), link.get("bot_id")))
+
+
 def stage(item: dict[str, Any], item_links: list[dict[str, Any]], open_asks: list[dict[str, Any]], names: dict[str, str]) -> str:
     """Where the item stands, in one sentence for the list."""
     status = item.get("status")
     if status == "planned":
-        return "等 M4 派发"
+        return "等采集派发"
     if status == "working":
-        running = [names.get(link["bot_id"], link["bot_id"]) for link in item_links if link.get("state") == "running"]
-        return "、".join(running) + (" 正在裁定" if any(link.get("role") == "judge" and link.get("state") == "running" for link in item_links) else " 正在查") if running else "正在处理"
+        running = [_node_label(item, link, names) for link in item_links if link.get("state") == "running"]
+        roles = {link.get("role") for link in item_links if link.get("state") == "running"}
+        word = "正在改代码" if "fixer" in roles else "正在裁定" if "judge" in roles else "正在送达" if "outlet" in roles else "正在查"
+        return "、".join(running) + " " + word if running else "正在处理"
     if status == "waiting":
         return str(item.get("wait_event") or "等待中")
     if status == "needs_you":
@@ -371,10 +402,25 @@ def event_line(event: dict[str, Any], names: dict[str, str]) -> str:
         return said(who, "交了报告")
     if kind == "verdict":
         return said(who, f"裁定：{data.get('summary') or '已裁定'}")
+    if kind == "fix":
+        return said(who, f"交了修复：{str(data.get('summary') or '')[:80]}")
+    if kind == "work":
+        return f"没有做修复：{data.get('note')}" if data.get("status") == "skipped" else f"为修复建好了工作副本（{data.get('repo')}）"
+    if kind == "outlet":
+        name = OUTLET_NAME.get(str(data.get("way")), "出口")
+        if data.get("status") == "failed":
+            return f"{name}没走通：{data.get('note')}"
+        return f"{name}：{data.get('note') or '已完成'}" if data.get("status") == "done" else f"{name}没有参与"
     if kind == "compose":
         return said(who, "写好了两段稿子")
     if kind == "push":
-        return said(who, f"{'推送了' if data.get('status') == 'sent' else '没有推送'}{ {'feedback': '反馈群摘要', 'deep': '研发群报告'}.get(str(data.get('target')), '') }")
+        if data.get("status") == "flow":
+            return said(who, "把这件事交给了下游")
+        if data.get("status") == "ask":
+            return said(who, "等主人确认推送")
+        if data.get("status") == "blocked":
+            return said(who, "稿子没过校验，没有推送")
+        return said(who, f"{'推送了' if data.get('status') == 'sent' else '没有推送'}{PUSH_LABEL.get(str(data.get('target')), '')}")
     if kind == "commented":
         return str(data.get("text") or "")
     return f"{who}：{kind}"
@@ -399,7 +445,14 @@ def item_detail(
         }
         for link in mine if link.get("role") == "locator"
     ]
-    judge = next((link for link in mine if link.get("role") == "judge"), None)
+    # With judges one below another on the item's flow, the one at the bottom is the one whose word is shown.
+    flow = context.get("flow") if isinstance(context.get("flow"), dict) else {}
+    order = [str(bot_id) for bot_id in (flow.get("nodes") or [])]
+    judges = sorted(
+        (link for link in mine if link.get("role") == "judge"),
+        key=lambda link: order.index(link["bot_id"]) if link["bot_id"] in order else -1,
+    )
+    judge = judges[-1] if judges else None
     return {
         "number": number, "uid": item.get("uid"), "title": item.get("title") or "", "description": item.get("description") or "",
         "done_means": item.get("done_means") or "", "status": item.get("status"), "status_label": STATUS_LABEL.get(str(item.get("status")), ""),
@@ -407,7 +460,9 @@ def item_detail(
         "owner_bot_id": item.get("owner_bot_id"), "owner_name": names.get(str(item.get("owner_bot_id")), ""), "source_chat_id": item.get("source_chat_id"),
         "reporter": context.get("reporter") or "", "group_name": context.get("group") or "", "happened_at": context.get("happened_at") or "",
         "seen": context.get("seen") or "", "screenshots": list(context.get("screenshots") or []), "files": list(context.get("files") or []),
-        "context": context, "close_note": item.get("close_note") or "", "wait_event": item.get("wait_event") or "",
+        # Where the working copy is on this machine is not the page's to know: the copy is named by its repository alone.
+        "context": {**context, "work": {key: value for key, value in context["work"].items() if key in ("repo", "branch", "commit")}} if isinstance(context.get("work"), dict) else context,
+        "close_note": item.get("close_note") or "", "wait_event": item.get("wait_event") or "",
         "created_at": item.get("created_at"), "created_clock": clock(item.get("created_at"), now), "updated_at": item.get("updated_at"),
         "reports": reports, "judge": (
             {"bot": judge["bot_id"], "name": names.get(judge["bot_id"], judge["bot_id"]), "state": judge.get("state"), "label": LINK_LABEL.get(str(judge.get("state")), ""),
@@ -415,6 +470,26 @@ def item_detail(
             if judge else None
         ),
         "verdict": verdicts[-1] if verdicts else None,
+        "task_label": TASK_LABEL.get(str(item.get("task_type") or ""), "排障"),
+        # The fix as it was handed in and how far the fixer got; the copy it was written in is named by its repository only.
+        "fix": dict(context.get("fix") or {}), "work": {
+        key: value for key, value in (context.get("work") or {}).items() if key in ("repo", "branch", "commit")
+        },
+        "fixer": next(({
+            "bot": link["bot_id"], "name": names.get(link["bot_id"], link["bot_id"]), "state": link.get("state"), "label": LINK_LABEL.get(str(link.get("state")), ""),
+            "note": str((link.get("report") or {}).get("note") or ""), "reason": reason(link.get("error_code")) if link.get("state") == "failed" else "",
+        } for link in mine if link.get("role") == "fixer"), None),
+        # The ways out, in the order the item's flow reaches them, and how each ended.
+        "outlets": [
+            {
+                "id": link["bot_id"], "way": outlet_way(item, str(link["bot_id"])), "name": OUTLET_NAME.get(outlet_way(item, str(link["bot_id"])), str(link["bot_id"])),
+                "state": link.get("state"), "label": "待确认" if link.get("state") == "running" else ("已完成" if link.get("state") == "done" else LINK_LABEL.get(str(link.get("state")), "")),
+                "result": dict(link.get("report") or {}), "chat_id": link.get("chat_id"),
+            }
+            for link in sorted((link for link in mine if link.get("role") == "outlet"), key=lambda link: order.index(link["bot_id"]) if link["bot_id"] in order else -1)
+        ],
+        # Once anything has left the flow, what kind of matter it was can no longer be changed.
+        "delivered": any(push.get("status") == "sent" for push in push_rows) or any(link.get("role") == "outlet" and link.get("state") == "done" for link in mine),
         "drafts": {"feedback": str(drafts.get("feedback") or ""), "report": str(drafts.get("report") or ""), "errors": list(drafts.get("errors") or [])},
         "pushes": push_rows, "asks": open_asks,
         "comments": [

@@ -38,6 +38,9 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 # Only these may carry a credential to the engine; everything else stays out.
 PROVIDER_AUTH_ENV = frozenset({"GLM_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "HLJ_HPLUS_COOKIE", "HLJ_HPLUS_TOKEN"})
 RESERVED_ENV = frozenset({"PATH", "HOME", "CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
+# The names this process was started with, taken before any .env is read into it. For them the environment
+# stands over the home's .env, so a key the page saves under one of them holds only until the panel restarts.
+SHELL_ENV: frozenset[str] = frozenset(os.environ)
 _AUTH_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 # Alias -> endpoint and credential variable. Each triage model names the
 # provider it answers on; the file under the home may add or replace aliases.
@@ -45,6 +48,13 @@ DEFAULT_TRIAGE_PROVIDERS = {
     "dashscope": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "auth_env": "DASHSCOPE_API_KEY"},
     "zhipu": {"base_url": "https://open.bigmodel.cn/api/paas/v4", "auth_env": "ZHIPU_API_KEY"},
     "minimax": {"base_url": "https://api.minimaxi.com/v1", "auth_env": "MINIMAX_API_KEY"},
+    # Each of these takes the same request as the three above, at an address of its own that was built for it.
+    "moonshot": {"base_url": "https://api.moonshot.cn/v1", "auth_env": "MOONSHOT_API_KEY"},
+    "deepseek": {"base_url": "https://api.deepseek.com/v1", "auth_env": "DEEPSEEK_API_KEY"},
+    "openai": {"base_url": "https://api.openai.com/v1", "auth_env": "OPENAI_API_KEY"},
+    "anthropic": {"base_url": "https://api.anthropic.com/v1", "auth_env": "ANTHROPIC_API_KEY"},
+    "google": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "auth_env": "GEMINI_API_KEY"},
+    "xai": {"base_url": "https://api.x.ai/v1", "auth_env": "XAI_API_KEY"},
 }
 SLS_KEY_ENV = "AGENT_SCOPE_SLS_API_KEY"
 

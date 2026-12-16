@@ -31,7 +31,9 @@ import botmodel  # noqa: E402
 import botstore  # noqa: E402
 import bottools  # noqa: E402
 import bothost  # noqa: E402
+import botview  # noqa: E402
 import launcher  # noqa: E402
+from bots import catalog  # noqa: E402
 
 # How much of a chat the model is shown: the newest rows, each cut, so a long
 # item does not push its own question out of the window.
@@ -56,13 +58,20 @@ RULES: dict[str, str] = {
     "locator": (
         "你在一个事项的聊天里，事项的标题和经过在下面。"
         "先查日志、查数仓、读代码，再下结论；查完必须用 submit_report 交报告，缺关键信息就用 ask_owner 问主人，不要猜。"
+        "上面有上游交来的报告时，先读它们，再接着查，并在报告里说明你和上游哪里不一样。"
         "事项写了发生时间时，查日志用 from 和 to 指到那段时间（相隔不超过 7 天），不要只看最近半小时。"
         "报告里的订单号、traceId、代码位置只能来自你查到的内容。"
     ),
     "judge": (
-        "你在一个事项的聊天里，三份定位报告在下面。逐条对照它们的证据，一致的采信，不一致的看谁的对得上。"
-        "裁定后必须用 submit_verdict 交出裁定和两段稿子：给同事的摘要不写内部标识和操作步骤，给研发的报告写清结论、位置和证据。"
-        "三份都不足，或分歧大到判不了，就在 decision 里写「证据不足」，不要编。"
+        "你在一个事项的聊天里，上游交来的报告在下面。逐条对照它们的证据，一致的采信，不一致的看谁的对得上。"
+        "裁定后必须用 submit_verdict 交出裁定和稿子。事项写了类型：排障，给研发的报告写清根因、位置和证据，问题在代码里就填 repo；"
+        "使用咨询，给同事看的摘要就是答案，不写内部标识和操作步骤；需求，把规格说明写进 spec，必须写。"
+        "都不足，或分歧大到判不了，就在 decision 里写「证据不足」，不要编。上面没有报告时，就事项本身查证再裁定。"
+    ),
+    "fixer": (
+        "你在一个事项的聊天里，上游的裁定在下面；改的是哪个仓库写在事项的 work 里，文件都在为这件事建好的工作副本中。"
+        "先用 fix_read 把要改的文件读懂，再用 fix_edit 小步修改，用 fix_diff 看一遍，改好必须用 submit_fix 交出修复摘要。"
+        "只改和这个问题有关的地方；没有跑过测试，摘要里要如实写；不知道改哪个文件就用 ask_owner 问主人，不要猜。"
     ),
     "talk": (
         "你在自己的聊天里和主人说话。可以查日志、查数仓、读代码来回答；不确定就说不确定，不要编。"
@@ -70,7 +79,7 @@ RULES: dict[str, str] = {
 }
 
 # The tool that hands a part's work in; a part that owes nothing has none.
-HAND_IN: dict[str, str] = {"locator": "submit_report", "judge": "submit_verdict"}
+HAND_IN: dict[str, str] = {"locator": "submit_report", "judge": "submit_verdict", "fixer": "submit_fix"}
 # What the bot is told about its budget, and what it is told when that budget is nearly gone.
 BUDGET_NOTE = (
     "这一轮有时间预算：大约 {seconds} 秒、{steps} 步以内。查得到就查清楚，查不到就用 {tool} 写明查不到，"
@@ -110,7 +119,10 @@ def _history(db: Any, chat_id: str) -> list[dict[str, Any]]:
 
 def _item_block(item: Mapping[str, Any]) -> str:
     context = item.get("context") or {}
-    lines = [f"## 事项 #{item['number']}：{item['title']}", f"状态：{item['status']}"]
+    lines = [f"## 事项 #{item['number']}：{item['title']}", f"状态：{item['status']}", f"类型：{botview.TASK_LABEL.get(str(item.get('task_type') or ''), '排障')}"]
+    work = context.get("work") if isinstance(context.get("work"), Mapping) else None
+    if isinstance(work, Mapping) and work.get("repo"):
+        lines.append(f"工作副本：work = {json.dumps({key: work.get(key) for key in ('repo', 'branch', 'commit')}, ensure_ascii=False)}；文件都在这个副本里，路径从仓库根目录写起")
     if context.get("asker"):
         lines.append(f"提问的同事：{context['asker']}")
     if item.get("description"):
@@ -120,13 +132,25 @@ def _item_block(item: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _reports_block(db: Any, number: int, team: Mapping[str, Mapping[str, Any]]) -> str:
+def _upstream(item: Mapping[str, Any], bot_id: str, role: str) -> list[str]:
+    """Who handed work down to this bot on this item, as the item's flow says.
+
+    An item made before flows were drawn goes the shipped way: every report goes to the judge.
+    """
+    flow = (item.get("context") or {}).get("flow")
+    if isinstance(flow, dict) and isinstance(flow.get("up"), dict) and bot_id in flow["up"]:
+        return [str(above) for above in flow["up"][bot_id] if isinstance(above, str)]
+    return list(catalog.LOCATORS) if role == "judge" else []
+
+
+def _reports_block(db: Any, number: int, team: Mapping[str, Mapping[str, Any]], upstream: list[str]) -> str:
+    """What the bots above handed in, for whoever stands below them: a locator's report or a judge's ruling."""
     parts = []
     for row in botstore.links(db, number=number):
-        if row["role"] != "locator":
+        if row["bot_id"] not in upstream:
             continue
         name = str((team.get(row["bot_id"]) or {}).get("name") or row["bot_id"])
-        parts.append(f"### {name} 的报告\n" + json.dumps(row.get("report") or {}, ensure_ascii=False, indent=2))
+        parts.append(f"### {name} 的{ {'judge': '裁定', 'fixer': '修复'}.get(str(row['role']), '报告')}\n" + json.dumps(row.get("report") or {}, ensure_ascii=False, indent=2))
     return "\n\n".join(parts)
 
 
@@ -177,8 +201,10 @@ def build_messages(config: Mapping[str, Any], bot: Mapping[str, Any], role: str,
     system = f"{bot.get('soul') or ''}\n\n## 这一轮你做什么\n{RULES.get(role, RULES['talk'])}\n\n{_budget_note(config, role)}"
     if item:
         system += "\n\n" + _item_block(item)
-        if role == "judge":
-            system += "\n\n## 三份定位报告\n" + _reports_block(config["bots_db"], int(item["number"]), team)
+        upstream = _upstream(item, str(bot.get("id") or ""), role)
+        if upstream:
+            # Whoever has bots above it on this item reads what they handed in: a locator after locators, a judge after either.
+            system += "\n\n## 上游交来的\n" + _reports_block(config["bots_db"], int(item["number"]), team, upstream)
     messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
     messages.extend(_history(config["bots_db"], chat_id))
     if role == "locator" and item and _images_wanted(config):
@@ -239,14 +265,14 @@ def _after(config: Mapping[str, Any], turn: Mapping[str, Any], handed_in: bool, 
     """The item is moved on, or told why it cannot move. A bot that asked a question is waiting, not failed."""
     db = config["bots_db"]
     number, role = turn.get("item_number"), str(turn.get("role") or "")
-    if number is None or role not in ("locator", "judge"):
+    if number is None or role not in ("locator", "judge", "fixer"):
         return
     if not handed_in:
         row = next((r for r in botstore.links(db, number=number, bot_id=turn["bot_id"]) if r["role"] == role), None)
         if row is not None and row["state"] not in botstore.FINISHED_LINKS:
             botstore.set_link(
                 db, number, turn["bot_id"], role, turn["chat_id"], "failed",
-                error_code=code or ("BOT_NO_REPORT" if role == "locator" else "BOT_NO_VERDICT"),
+                error_code=code or {"locator": "BOT_NO_REPORT", "judge": "BOT_NO_VERDICT"}.get(role, "BOT_NO_FIX"),
             )
     botflow.converge(config, number)
 
@@ -312,7 +338,8 @@ def _wrap_up(config: Mapping[str, Any], bot: Mapping[str, Any], messages: list[d
 def run_turn(config: Mapping[str, Any], turn: Mapping[str, Any]) -> None:
     """One turn from its first model call to its last word."""
     db = config["bots_db"]
-    team = {bot["id"]: bot for bot in bothost.bots(config)}
+    # Every bot there is, not only those on the flow now: an item on its way may wait for one that was since taken off.
+    team = catalog.by_id(catalog.definitions(config))
     bot = team.get(turn["bot_id"])
     if bot is None:
         raise botmodel.ModelError("BOT_UNKNOWN", "没有这个 bot。")
@@ -373,7 +400,7 @@ def fail(config: Mapping[str, Any], turn: Mapping[str, Any], code: str, message:
     try:
         botstore.finish_turn(db, turn["id"], "failed", error_code=code, error_message=str(message)[:300])
         number, role = turn.get("item_number"), str(turn.get("role") or "")
-        if number is not None and role in ("locator", "judge"):
+        if number is not None and role in ("locator", "judge", "fixer"):
             botstore.set_link(db, number, turn["bot_id"], role, turn["chat_id"], "failed", error_code=code)
             botflow.converge(config, number)
     except Exception:

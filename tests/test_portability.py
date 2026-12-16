@@ -844,10 +844,20 @@ class AdoptHomeTest(unittest.TestCase):
             root = Path(tmp).resolve()
             home, repo = root / "home", root / "repo"
             (repo / "repos").mkdir(parents=True)
-            values = self.module.detect(repo, home, {"HLJ_ZCODE_BIN": "", "HLJ_CODEX_BIN": "", "HOME": str(root / "userhome")}, True)
-            self.assertEqual(values["HLJ_REPO_ROOT"], str(home / "repos"))
-            values = self.module.detect(repo, home, {"HLJ_REPO_ROOT": str(root / "elsewhere"), "HLJ_ZCODE_BIN": "", "HLJ_CODEX_BIN": ""}, True)
-            self.assertEqual(values["HLJ_REPO_ROOT"], str(home / "repos"))
+            # Snapshots a machine already had are looked for under the user's home, not under env["HOME"]:
+            # a machine that has some must not change the answer.
+            previous_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(root / "userhome")
+            try:
+                values = self.module.detect(repo, home, {"HLJ_ZCODE_BIN": "", "HLJ_CODEX_BIN": ""}, True)
+                self.assertEqual(values["HLJ_REPO_ROOT"], str(home / "repos"))
+                values = self.module.detect(repo, home, {"HLJ_REPO_ROOT": str(root / "elsewhere"), "HLJ_ZCODE_BIN": "", "HLJ_CODEX_BIN": ""}, True)
+                self.assertEqual(values["HLJ_REPO_ROOT"], str(home / "repos"))
+            finally:
+                if previous_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = previous_home
 
 
 class InstallScriptTest(unittest.TestCase):
