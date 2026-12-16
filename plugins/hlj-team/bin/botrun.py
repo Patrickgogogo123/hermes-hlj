@@ -290,7 +290,10 @@ def _wrap_up(config: Mapping[str, Any], bot: Mapping[str, Any], messages: list[d
     messages.append({"role": "user", "content": WRAP_NOTE.format(tool=tool)})
     remaining = max(deadline - time.monotonic(), 10)
     try:
-        answer = botmodel.complete(config, bot, messages, [bottools.TOOL_SPECS[tool]], timeout=int(min(remaining, 180)))
+        # The tool is named, not offered: a model that has run out of budget otherwise answers
+        # with prose, and prose is not a report.
+        answer = botmodel.complete(config, bot, messages, [bottools.TOOL_SPECS[tool]],
+                                   timeout=int(min(remaining, 300)), force=tool)
     except botmodel.ModelError:
         answer = {}
     if answer:
@@ -323,7 +326,7 @@ def run_turn(config: Mapping[str, Any], turn: Mapping[str, Any]) -> None:
     hard_steps = int(config.get("bot_max_steps") or 120)
     soft_steps = min(int(config.get("bot_soft_steps") or 40), hard_steps)
     # The last stretch of the clock belongs to writing the work down, not to one more query.
-    wrap_at = deadline - max(10.0, min(float(config.get("bot_wrap_seconds") or 60), timeout))
+    wrap_at = deadline - max(10.0, min(float(config.get("bot_wrap_seconds") or 120), timeout))
     steps, warned = 0, False
     while True:
         if botstore.stop_requested(db, turn["id"]):

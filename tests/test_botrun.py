@@ -84,12 +84,14 @@ class FakeModel:
         self.answers = list(answers)
         self.calls: list[dict[str, Any]] = []
 
-    def __call__(self, config: Any, bot: Any, messages: Any, tools: Any = None, timeout: int = 120) -> dict[str, Any]:
+    def __call__(self, config: Any, bot: Any, messages: Any, tools: Any = None, timeout: int = 120,
+                 force: str | None = None) -> dict[str, Any]:
         self.calls.append({
             "bot": bot["id"],
             "tools": [spec["function"]["name"] for spec in (tools or [])],
             "system": str(messages[0].get("content") or ""),
             "messages": list(messages),
+            "force": force,
         })
         if not self.answers:
             return {"role": "assistant", "content": "没有更多要做的了。"}
@@ -167,6 +169,38 @@ class ModelTests(Case):
                 botmodel.complete(self.config, {"id": "m4", "provider": "minimax", "model": "MiniMax-M4", "params": {}}, [])
         self.assertEqual(caught.exception.code, "MODEL_NO_QUOTA")
         self.assertNotIn("sk-secret", caught.exception.message)
+
+    def test_a_tool_can_be_asked_for_by_name(self):
+        self.config["values"] = {"ZHIPU_API_KEY": "sk-secret-value-1234567890"}
+        sent: list[dict[str, Any]] = []
+
+        def post(url: str, key: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+            sent.append(payload)
+            return {"choices": [{"message": {"content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "submit_report", "arguments": "{}"}}]}}]}
+
+        with mock.patch.object(triage, "_post", post):
+            botmodel.complete(self.config, {"id": "glm", "provider": "zhipu", "model": "glm-5.3-flash", "params": {}},
+                              [{"role": "user", "content": "交报告"}], [{"function": {"name": "submit_report"}}],
+                              force="submit_report")
+        self.assertEqual(sent[0]["tool_choice"], {"type": "function", "function": {"name": "submit_report"}})
+
+    def test_a_gateway_that_refuses_a_named_tool_is_asked_again_without_it(self):
+        self.config["values"] = {"ZHIPU_API_KEY": "sk-secret-value-1234567890"}
+        sent: list[dict[str, Any]] = []
+
+        def post(url: str, key: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+            sent.append(payload)
+            if len(sent) == 1:
+                raise triage.TriageError("HTTP_400")
+            return {"choices": [{"message": {"content": "好"}}]}
+
+        with mock.patch.object(triage, "_post", post):
+            botmodel.complete(self.config, {"id": "glm", "provider": "zhipu", "model": "glm-5.3-flash", "params": {}},
+                              [{"role": "user", "content": "交报告"}], [{"function": {"name": "submit_report"}}],
+                              force="submit_report")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[1]["tool_choice"], "auto")
 
     def test_arguments_survive_whatever_the_gateway_sent(self):
         self.assertEqual(botmodel.arguments({"function": {"arguments": "not json"}}), {})
@@ -572,8 +606,9 @@ class BudgetTests(Case):
         )
         with mock.patch.object(botmodel, "complete", model):
             botrun.run_turn(self.config, self.claimed(number))
-        # The third call is the wrap-up: nothing but the tool that hands the work in.
+        # The third call is the wrap-up: nothing but the tool that hands the work in, and it is named.
         self.assertEqual(model.calls[2]["tools"], ["submit_report"])
+        self.assertEqual(model.calls[2]["force"], "submit_report")
         link = botstore.links(self.db, number=number, bot_id="qwen")[0]
         self.assertEqual((link["state"], link["report"]["root_cause"]), ("done", "超时未重试"))
 
@@ -587,6 +622,7 @@ class BudgetTests(Case):
         with mock.patch.object(botmodel, "complete", model):
             botrun.run_turn(self.config, self.claimed(number))
         self.assertEqual(model.calls[0]["tools"], ["submit_report"])
+        self.assertEqual(model.calls[0]["force"], "submit_report")
         link = botstore.links(self.db, number=number, bot_id="qwen")[0]
         self.assertEqual(link["state"], "done")
 
@@ -619,6 +655,7 @@ class BudgetTests(Case):
         with mock.patch.object(botmodel, "complete", model):
             botrun.run_turn(self.config, claimed)
         self.assertEqual(model.calls[0]["tools"], ["submit_verdict"])
+        self.assertEqual(model.calls[0]["force"], "submit_verdict")
         self.assertEqual(botstore.events(self.db, number, kinds=["verdict"])[0]["data"]["decision"], "采信 Qwen")
 
 

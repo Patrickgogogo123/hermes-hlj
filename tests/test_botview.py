@@ -90,7 +90,7 @@ class SidebarTests(TeamCase):
         qwen = next(row for row in rows if row["id"] == "qwen")
         self.assertEqual((qwen["status"], qwen["line"], qwen["place"]), ("working", "正在回复", "#1"))
         self.assertEqual(qwen["chat_id"], "home-qwen")
-        self.assertEqual(qwen["model"], "qwen3.8-flash")
+        self.assertEqual(qwen["model"], "MiniMax-M3.1-Flash")
 
     def test_a_bot_talking_in_its_home_chat_has_no_place(self):
         self.running("m4", "talk")

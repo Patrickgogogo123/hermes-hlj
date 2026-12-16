@@ -53,18 +53,21 @@ def _post(url: str, key: str, payload: dict[str, Any], timeout: int) -> dict[str
 
 
 def _payload(model: str, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None,
-             params: Mapping[str, Any] | None) -> dict[str, Any]:
+             params: Mapping[str, Any] | None, force: str | None = None) -> dict[str, Any]:
     payload: dict[str, Any] = {"model": model, "messages": list(messages), "max_tokens": ANSWER_TOKENS}
     if tools:
         payload["tools"] = list(tools)
-        payload["tool_choice"] = "auto"
+        # A turn that has run out of budget must hand its work in: the tool is named, so the
+        # answer is a call to it and not another page of prose.
+        payload["tool_choice"] = {"type": "function", "function": {"name": force}} if force else "auto"
     if params:
         payload.update(params)
     return payload
 
 
 def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequence[Mapping[str, Any]],
-             tools: Sequence[Mapping[str, Any]] | None = None, timeout: int = 120) -> dict[str, Any]:
+             tools: Sequence[Mapping[str, Any]] | None = None, timeout: int = 120,
+             force: str | None = None) -> dict[str, Any]:
     """One completion, as the assistant message the gateway sent.
 
     What a gateway adds for its own use (a reasoning trace, a refusal) is left
@@ -80,14 +83,27 @@ def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequen
         raise ModelError("MODEL_NOT_CONFIGURED", "这个 bot 没有指定模型。")
     params = bot.get("params") or {}
     try:
-        value = _post(url, key, _payload(model, messages, tools, params), timeout)
+        value = _post(url, key, _payload(model, messages, tools, params, force), timeout)
     except ModelError as exc:
-        if not params or exc.code != "HTTP_400":
+        if exc.code != "HTTP_400":
             raise
-        # A gateway that does not know a thinking parameter answers 400. The
-        # model's answer matters more than the parameter, so it is tried once
-        # without it rather than losing the bot for the whole turn.
-        value = _post(url, key, _payload(model, messages, tools, None), timeout)
+        # A gateway that does not know a thinking parameter, or a named tool, answers 400. What
+        # the model says matters more than either, so each is dropped in turn rather than losing
+        # the bot for the whole turn.
+        tries = [(None, force)] if params else []
+        tries += [(params, None)] if force else []
+        tries += [(None, None)] if params and force else []
+        if not tries:
+            raise
+        for kept_params, kept_force in tries:
+            try:
+                value = _post(url, key, _payload(model, messages, tools, kept_params, kept_force), timeout)
+                break
+            except ModelError as retry_exc:
+                if retry_exc.code != "HTTP_400":
+                    raise
+        else:
+            raise exc
     choices = value.get("choices")
     message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
     if not isinstance(message, dict):

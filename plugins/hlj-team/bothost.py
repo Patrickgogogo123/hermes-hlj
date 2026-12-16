@@ -56,12 +56,15 @@ def bot_config(home: Path | str | None = None, environ: Mapping[str, str] | None
         "scrape_dir": Path(pick("HLJ_SCRAPE_DIR", str(data_dir / "scrape"))).expanduser(),
         # off never sends; ask leaves the message for the owner to confirm; auto sends what passes the checks.
         "bot_push": launcher._choice_or(pick("HLJ_BOT_PUSH"), ("off", "ask", "auto"), "ask"),
-        "bot_timeout": max(30, min(launcher._int_or(pick("HLJ_BOT_TIMEOUT"), 180), 600)),
-        # The clock decides when a turn wraps up; the step count is only a safety valve against a
-        # bot that never stops, and the soft limit is where it is first told to wrap up.
-        "bot_max_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_MAX_STEPS"), 120), 200)),
-        "bot_soft_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_SOFT_STEPS"), 40), 200)),
-        "bot_wrap_seconds": max(10, min(launcher._int_or(pick("HLJ_BOT_WRAP_SECONDS"), 60), 600)),
+        # What a turn really needs, measured without a step limit: a locator hands its report in
+        # after 24 to 104 steps and 1.5 to 8.5 minutes, so the budget is set by the clock and the
+        # step count only keeps a bot that never stops from running forever.
+        "bot_timeout": max(30, min(launcher._int_or(pick("HLJ_BOT_TIMEOUT"), 600), 600)),
+        "bot_max_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_MAX_STEPS"), 150), 200)),
+        "bot_soft_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_SOFT_STEPS"), 60), 200)),
+        # The last stretch belongs to writing the report down. A slow model with a long chat needs
+        # minutes for that, and a wrap-up that times out hands in nothing at all.
+        "bot_wrap_seconds": max(10, min(launcher._int_or(pick("HLJ_BOT_WRAP_SECONDS"), 120), 600)),
         # Test hook: a stub runner, the way the Worker has a stub Worker.
         "bot_runner_script": Path(str(process.get("HLJ_BOT_RUNNER_SCRIPT") or PLUGIN_DIR / "bin" / "botrun.py")).expanduser(),
         "feedback_webhook_env": "HLJ_FEEDBACK_WEBHOOK_URL",
