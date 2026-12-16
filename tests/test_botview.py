@@ -75,7 +75,7 @@ class TeamCase(unittest.TestCase):
 
     def side(self) -> dict[str, Any]:
         rows = self.all_rows()
-        return {key: rows[key] for key in ("chat_rows", "turn_rows", "ask_rows")}
+        return {key: rows[key] for key in ("chat_rows", "turn_rows", "ask_rows", "link_rows", "item_rows")}
 
     def listing(self) -> dict[str, Any]:
         rows = self.all_rows()
@@ -90,20 +90,46 @@ class SidebarTests(TeamCase):
         qwen = next(row for row in rows if row["id"] == "qwen")
         self.assertEqual((qwen["status"], qwen["line"], qwen["place"]), ("working", "正在回复", "#1"))
         self.assertEqual(qwen["chat_id"], "home-qwen")
-        self.assertEqual(qwen["model"], "qwen3.8-flash")
+        self.assertEqual(qwen["model"], next(bot["model"] for bot in BOTS if bot["id"] == "qwen"))
 
     def test_a_bot_talking_in_its_home_chat_has_no_place(self):
         self.running("m4", "talk")
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "m4")
         self.assertEqual((row["status"], row["line"], row["place"]), ("working", "正在回复", None))
 
-    def test_an_open_question_needs_the_owner(self):
+    def test_an_open_question_is_counted_but_never_a_status(self):
         item = self.item("图片打不开")
         botstore.create_ask(self.db, item["number"], "glm54", "home-glm54", "这两段稿子推吗？", ["推送", "不推送"], 0, kind="push_confirm")
         rows = botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)
         judge = next(row for row in rows if row["id"] == "glm54")
-        self.assertEqual((judge["status"], judge["line"], judge["needs_you"]), ("active", "等待你的回答", 1))
+        self.assertEqual((judge["status"], judge["line"], judge["needs_you"]), ("idle", judge["purpose"], 1))
         self.assertEqual(sum(row["needs_you"] for row in rows), 1)
+
+    def test_a_locator_that_handed_in_its_report_waits_for_the_ruling(self):
+        item = self.item("订单列表为空")
+        for bot_id in catalog.LOCATORS:
+            botstore.set_link(self.db, item["number"], bot_id, "locator", f"item-{item['number']}-{bot_id}", "done", {"summary": "查到了"})
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual([(rows[bot_id]["status"], rows[bot_id]["line"]) for bot_id in catalog.LOCATORS], [("waiting", "等裁定")] * len(catalog.LOCATORS))
+        # The judge rules: the locators are done waiting, and the judge says so.
+        botstore.set_link(self.db, item["number"], "glm54", "judge", f"item-{item['number']}-glm54", "done", {"summary": "采信 Qwen"})
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual([rows[bot_id]["status"] for bot_id in catalog.LOCATORS], ["idle"] * len(catalog.LOCATORS))
+        self.assertEqual((rows["glm54"]["status"], rows["glm54"]["line"]), ("ruled", "已裁定"))
+
+    def test_a_judge_whose_link_waits_for_the_push_has_ruled(self):
+        item = self.item("稿子待确认")
+        botstore.set_link(self.db, item["number"], "glm54", "judge", f"item-{item['number']}-glm54", "running")
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual((rows["glm54"]["status"], rows["glm54"]["line"]), ("ruled", "已裁定"))
+
+    def test_a_closed_item_leaves_its_bots_idle(self):
+        item = self.item("已经结掉的")
+        botstore.set_link(self.db, item["number"], "qwen", "locator", f"item-{item['number']}-qwen", "done", {"summary": "查到了"})
+        botstore.set_link(self.db, item["number"], "glm54", "judge", f"item-{item['number']}-glm54", "done", {"summary": "采信 Qwen"})
+        botstore.set_status(self.db, item["number"], "done", {"kind": "flow"}, "已推送")
+        rows = {row["id"]: row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)}
+        self.assertEqual((rows["qwen"]["status"], rows["glm54"]["status"]), ("idle", "idle"))
 
     def test_a_turn_whose_process_is_gone_is_not_at_work(self):
         self.running("ds", "talk")
@@ -121,10 +147,10 @@ class SidebarTests(TeamCase):
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "ds")
         self.assertEqual(row["status"], "idle")
 
-    def test_unread_words_show_as_active(self):
+    def test_unread_words_are_counted_but_never_a_status(self):
         botstore.append(self.db, "home-glm", "message", "bot", {"text": "报告写好了。"})
         row = next(row for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE) if row["id"] == "glm")
-        self.assertEqual((row["status"], row["unread"]), ("active", 1))
+        self.assertEqual((row["status"], row["unread"]), ("idle", 1))
         self.assertEqual([row["id"] for row in botview.sidebar(BOTS, **self.side(), now=NOW, alive=ALIVE)], ["m4", "qwen", "ds", "glm", "glm54"])
 
 
@@ -362,6 +388,82 @@ class WordingTests(unittest.TestCase):
 
     def test_a_reason_without_words_is_its_code(self):
         self.assertEqual((botview.reason("MODEL_NO_QUOTA"), botview.reason("SOMETHING_ELSE"), botview.reason(None)), ("额度不足", "SOMETHING_ELSE", "未知原因"))
+
+
+class DialogueTests(TeamCase):
+    """What a bot said to the other bots: one thread per item, and no words from a person."""
+
+    def rows(self) -> dict[str, Any]:
+        links = botstore.links(self.db)
+        return {
+            "item_list": botstore.items(self.db, statuses=botstore.OPEN_STATUSES + botstore.CLOSED_STATUSES),
+            "link_rows": links,
+            "turn_rows": botstore.turns(self.db, statuses=botstore.TURN_STATES),
+            "ask_rows": botstore.asks(self.db, status=None),
+            "journals": {str(link["chat_id"]): botstore.journal(self.db, str(link["chat_id"])) for link in links if link.get("chat_id")},
+        }
+
+    def dispatch(self, title: str = "订单列表为空") -> tuple[int, dict[str, str]]:
+        number = self.item(title)["number"]
+        chats = {}
+        for bot_id in catalog.LOCATORS:
+            chat = botstore.item_chat(self.db, bot_id, number, f"#{number} · {title}")
+            botstore.append(self.db, chat["id"], "message", "request", {"text": "M4 派来一件事。", "from": "m4", "item": number})
+            botstore.set_link(self.db, number, bot_id, "locator", chat["id"], "running")
+            turn = botstore.create_turn(self.db, chat["id"], bot_id, "locator", origin="flow", item_number=number)
+            botstore.claim_turn(self.db, turn["id"], 4242)
+            chats[bot_id] = chat["id"]
+        return number, chats
+
+    def talk(self, bot_id: str) -> list[dict[str, Any]]:
+        rows = self.rows()
+        return botview.dialogue(bot_id, BOTS, rows["item_list"], rows["link_rows"], rows["journals"], rows["turn_rows"], rows["ask_rows"], now=NOW, alive=ALIVE)
+
+    def test_a_locator_reads_the_request_and_its_own_report(self):
+        number, chats = self.dispatch()
+        botstore.append(self.db, chats["qwen"], "message", "bot", {"text": "查到了：订单没落库。"})
+        threads = self.talk("qwen")
+        self.assertEqual([thread["item"] for thread in threads], [number])
+        self.assertEqual(threads[0]["state"], "running")
+        said = [(block["type"], block.get("who")) for block in threads[0]["blocks"]]
+        self.assertIn(("message", "m4"), said)
+        self.assertIn(("message", "qwen"), said)
+        self.assertIn(("turn", "qwen"), said)
+
+    def test_what_a_person_wrote_is_left_out(self):
+        _, chats = self.dispatch()
+        botstore.append(self.db, chats["qwen"], "message", "owner", {"text": "再扫一遍门店群"})
+        threads = self.talk("qwen")
+        texts = [block.get("text") for block in threads[0]["blocks"] if block["type"] == "message"]
+        self.assertNotIn("再扫一遍门店群", texts)
+        self.assertEqual(len(texts), 1)
+
+    def test_the_intake_bot_reads_the_chats_it_handed_work_to(self):
+        _, chats = self.dispatch()
+        for bot_id, chat in chats.items():
+            botstore.append(self.db, chat, "message", "bot", {"text": f"{bot_id} 的报告"})
+        threads = self.talk("m4")
+        self.assertEqual(len(threads), 1)
+        who = [block.get("who") for block in threads[0]["blocks"] if block["type"] == "message"]
+        self.assertEqual(who.count("m4"), len(catalog.LOCATORS))
+        for bot_id in catalog.LOCATORS:
+            self.assertIn(bot_id, who)
+
+    def test_a_question_to_the_owner_is_a_notice(self):
+        number, chats = self.dispatch()
+        ask = botstore.create_ask(self.db, number, "ds", chats["ds"], "是哪个账号下的单？", ["这个账号", "另一个账号"], 0)
+        botstore.append(self.db, chats["ds"], "card", None, {"card": "ask", "ask": ask["id"]})
+        notices = [block for block in self.talk("ds")[0]["blocks"] if block["type"] == "ask"]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual((notices[0]["question"], notices[0]["ask_state"], notices[0]["who"]), ("是哪个账号下的单？", "open", "ds"))
+
+    def test_threads_are_newest_first(self):
+        first, _ = self.dispatch("旧的一件事")
+        second, _ = self.dispatch("新的一件事")
+        for number, stamp in ((first, "2026-12-14T08:00:00+00:00"), (second, "2026-12-14T09:00:00+00:00")):
+            self.sql("UPDATE items SET updated_at = ? WHERE number = ?", stamp, number)
+            self.sql("UPDATE journal SET at = ? WHERE chat_id IN (SELECT chat_id FROM item_links WHERE item_number = ?)", stamp, number)
+        self.assertEqual([thread["item"] for thread in self.talk("qwen")], [second, first])
 
 
 if __name__ == "__main__":

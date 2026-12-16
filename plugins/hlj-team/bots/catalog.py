@@ -29,7 +29,7 @@ BOTS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "qwen", "name": "Qwen", "role": "locator", "model": "qwen3.8-flash", "provider": "dashscope",
-        "params": {"enable_thinking": True}, "color": "#b3dbf4", "purpose": "独立定位：查日志、查数仓、读代码",
+        "params": {"enable_thinking": True, "reasoning_effort": "low"}, "color": "#b3dbf4", "purpose": "独立定位：查日志、查数仓、读代码",
     },
     {
         "id": "ds", "name": "DS", "role": "locator", "model": "deepseek-v4.1-flash-1017", "provider": "dashscope",
@@ -41,7 +41,10 @@ BOTS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "glm54", "name": "GLM 5.4", "role": "judge", "model": "glm-5.4", "provider": "zhipu",
-        "params": {"enable_thinking": True, "reasoning_effort": "high"}, "color": "#f4c4cf", "purpose": "对照三份报告裁定，写稿并推送",
+        # It thinks at high effort before it writes, and what it writes is a verdict and two drafts:
+        # with the common budget it spent the whole of it thinking and handed in nothing.
+        "params": {"enable_thinking": True, "reasoning_effort": "high", "max_tokens": 16000},
+        "color": "#f4c4cf", "purpose": "对照三份报告裁定，写稿并推送",
     },
 )
 

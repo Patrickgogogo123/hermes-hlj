@@ -56,8 +56,15 @@ def bot_config(home: Path | str | None = None, environ: Mapping[str, str] | None
         "scrape_dir": Path(pick("HLJ_SCRAPE_DIR", str(data_dir / "scrape"))).expanduser(),
         # off never sends; ask leaves the message for the owner to confirm; auto sends what passes the checks.
         "bot_push": launcher._choice_or(pick("HLJ_BOT_PUSH"), ("off", "ask", "auto"), "ask"),
-        "bot_timeout": max(30, min(launcher._int_or(pick("HLJ_BOT_TIMEOUT"), 180), 600)),
-        "bot_max_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_MAX_STEPS"), 40), 200)),
+        # What a turn really needs, measured without a step limit: a locator hands its report in
+        # after 24 to 104 steps and 1.5 to 8.5 minutes, so the budget is set by the clock and the
+        # step count only keeps a bot that never stops from running forever.
+        "bot_timeout": max(30, min(launcher._int_or(pick("HLJ_BOT_TIMEOUT"), 600), 600)),
+        "bot_max_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_MAX_STEPS"), 150), 200)),
+        "bot_soft_steps": max(4, min(launcher._int_or(pick("HLJ_BOT_SOFT_STEPS"), 60), 200)),
+        # The last stretch belongs to writing the report down. A slow model with a long chat needs
+        # minutes for that, and a wrap-up that times out hands in nothing at all.
+        "bot_wrap_seconds": max(10, min(launcher._int_or(pick("HLJ_BOT_WRAP_SECONDS"), 120), 600)),
         # Test hook: a stub runner, the way the Worker has a stub Worker.
         "bot_runner_script": Path(str(process.get("HLJ_BOT_RUNNER_SCRIPT") or PLUGIN_DIR / "bin" / "botrun.py")).expanduser(),
         "feedback_webhook_env": "HLJ_FEEDBACK_WEBHOOK_URL",
@@ -199,7 +206,9 @@ def answer(config: dict[str, Any], ask_id: str, choice: int | None = None, text:
     if row is None or row["status"] != "open":
         return {"ok": False, "error": "这个问题已经答过了，或者已被新的问题替代。"}
     if row["kind"] != "question":
-        return {"ok": False, "error": "这类确认不在这里处理。"}
+        # A push confirmation is answered by the flow that made it: it sends both drafts, or drops both.
+        import botflow  # imported here, because botflow starts its turns through this module
+        return botflow.answer_push(config, ask_id, choice, text)
     words = str(text or "").strip()
     picked = None
     if choice is not None:
@@ -239,13 +248,11 @@ def stop(config: dict[str, Any], turn_id: str) -> dict[str, Any]:
             if not launcher.alive(pid):
                 break
             time.sleep(0.1)
-        for signum in (signal.SIGTERM, signal.SIGKILL):
+        # Windows has no SIGKILL; there the tree is ended by taskkill whatever the sign.
+        for signum in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
             if not launcher.alive(pid):
                 break
-            try:
-                os.killpg(int(pid), signum)
-            except OSError:
-                break
+            _signal_group(pid, signum)
             for _ in range(30):
                 if not launcher.alive(pid):
                     break
@@ -253,7 +260,22 @@ def stop(config: dict[str, Any], turn_id: str) -> dict[str, Any]:
         row = botstore.turn(config["bots_db"], turn_id) or row
         if row["status"] in ("queued", "running"):
             row = botstore.finish_turn(config["bots_db"], turn_id, "interrupted", error_code="BOT_STOPPED", error_message="被你停止") or row
+            _leave_item(config, row, "BOT_STOPPED")
     return {"ok": True, "turn_id": turn_id, "status": (row or {}).get("status")}
+
+
+def _signal_group(pid: Any, signum: int) -> None:
+    """Signal a turn's process group. Windows has no groups to signal: the tree is ended from its root."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            return
+        os.killpg(int(pid), signum)
+    except (OSError, ValueError):
+        return
 
 
 def _age(stamp: Any) -> float:
@@ -262,6 +284,26 @@ def _age(stamp: Any) -> float:
         return max(0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(str(stamp))).total_seconds())
     except (TypeError, ValueError):
         return 0.0
+
+
+def _leave_item(config: Mapping[str, Any], turn: Mapping[str, Any], code: str) -> None:
+    """A turn that ended without its report leaves the item: its link fails, and the flow moves on.
+
+    Only the runner closes a link when it ends its own turn. A turn that was
+    stopped, or whose process is gone, used to leave the item waiting for a
+    bot that would never come back.
+    """
+    number, role = turn.get("item_number"), str(turn.get("role") or "")
+    if number is None or role not in ("locator", "judge"):
+        return
+    db = config["bots_db"]
+    row = next((link for link in botstore.links(db, number=number, bot_id=turn["bot_id"]) if link["role"] == role), None)
+    if row is None or row["state"] in botstore.FINISHED_LINKS:
+        return
+    botstore.set_link(db, number, turn["bot_id"], role, turn["chat_id"], "failed", error_code=code)
+    import botflow  # imported here, because botflow starts its turns through this module
+
+    botflow.converge(config, int(number))
 
 
 def reap(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -285,10 +327,31 @@ def reap(config: dict[str, Any]) -> list[dict[str, Any]]:
         elif _age(row.get("created_at")) < QUEUED_GRACE_SECONDS:
             continue
         never_started = row["status"] == "queued"
-        ended.append(botstore.finish_turn(
+        closed = botstore.finish_turn(
             db, row["id"], "interrupted", error_code="BOT_CRASHED", error_message="回合没有启动" if never_started else "进程中途退出",
-        ) or row)
+        ) or row
+        _leave_item(config, closed, "BOT_CRASHED")
+        ended.append(closed)
+    _close_links_without_turn(config, db)
     return ended
+
+
+def _close_links_without_turn(config: Mapping[str, Any], db: Path) -> None:
+    """Fail the links that are still at work with no turn behind them.
+
+    A link is opened when the turn is made, so one that is left at work long
+    after its turn ended belongs to a bot that will never hand anything in.
+    """
+    at_work = {(turn.get("item_number"), turn["bot_id"], str(turn.get("role") or "")) for turn in botstore.turns(db)}
+    for link in botstore.links(db, states=("queued", "running")):
+        if (link["item_number"], link["bot_id"], link["role"]) in at_work:
+            continue
+        if _age(link.get("dispatch_at")) < QUEUED_GRACE_SECONDS:
+            continue
+        botstore.set_link(db, link["item_number"], link["bot_id"], link["role"], link["chat_id"], "failed", error_code="BOT_CRASHED")
+        import botflow  # imported here, because botflow starts its turns through this module
+
+        botflow.converge(config, int(link["item_number"]))
 
 
 def readiness(config: dict[str, Any]) -> dict[str, Any]:

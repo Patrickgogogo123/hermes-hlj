@@ -12,3 +12,8 @@ repos/*
 *.sqlite3-*
 *.db
 *.db-*
+
+# 生成物与运行时状态（不是源码）
+graphify-out/
+.dws-freshness.json
+.dws-usage.json
