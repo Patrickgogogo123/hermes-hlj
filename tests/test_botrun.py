@@ -217,6 +217,61 @@ class ToolTests(Case):
         self.assertEqual((link["state"], link["report"]["root_cause"], link["report"]["confidence"]), ("done", "超时后没有重试", 0.8))
         self.assertEqual(botstore.events(self.db, number, kinds=["report"])[0]["actor"]["bot"], "qwen")
 
+    def test_a_report_says_what_it_could_not_close_and_how_to_close_it(self):
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "qwen", number)
+        result = self.box("qwen", "locator", item, chat["id"]).call("submit_report", {
+            "category": "证据不足", "root_cause": "查不到", "summary": "没查到这条客资",
+            "gaps": ["截图里的用户 ID 读不准"],
+            "missing": [{"kind": "标识符对不上", "what": "截图里的用户 ID", "how": "请提问人给客资 ID"}],
+        })
+        self.assertTrue(result["ok"])
+        report = botstore.links(self.db, number=number, bot_id="qwen")[0]["report"]
+        self.assertEqual(report["missing"], [{"kind": "标识符对不上", "what": "截图里的用户 ID", "how": "请提问人给客资 ID"}])
+        self.assertEqual(report["gaps"], ["截图里的用户 ID 读不准"])
+
+    def test_calling_the_evidence_short_without_saying_what_is_missing_is_refused(self):
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "qwen", number)
+        box = self.box("qwen", "locator", item, chat["id"])
+        result = box.call("submit_report", {"category": "证据不足", "root_cause": "查不到", "summary": "没查到"})
+        self.assertFalse(result["ok"])
+        self.assertFalse(box.finished)
+
+    def test_a_gap_without_a_thing_to_get_is_not_a_gap(self):
+        report = bottools.normalize_report({"missing": ["字符串", {"kind": "其他"}, {"what": "缺时间", "how": "问提问人"}]})
+        self.assertEqual(report["missing"], [{"kind": "其他", "what": "缺时间", "how": "问提问人"}])
+
+    def test_a_verdict_of_insufficient_carries_what_is_missing(self):
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "glm54", number)
+        result = self.box("glm54", "judge", item, chat["id"]).call("submit_verdict", {
+            "decision": "证据不足，判不了", "summary": "三份都卡在同一个标识符上",
+            "reasoning": "三份都按 70664291 查不到", "confidence": 0.3,
+            "feedback": "还缺一个信息：请确认点进去的是哪个客资。", "report": "查实到：推荐本身成功；卡在客资 ID 无法确认。",
+            "insufficient": True,
+            "missing": [{"kind": "标识符对不上", "what": "客资 ID", "how": "请提问人提供"}],
+        })
+        self.assertTrue(result["ok"])
+        verdict = botstore.events(self.db, number, kinds=["verdict"])[0]["data"]
+        self.assertTrue(verdict["insufficient"])
+        self.assertEqual(verdict["missing"][0]["what"], "客资 ID")
+
+    def test_a_verdict_of_insufficient_without_a_gap_is_refused(self):
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "glm54", number)
+        box = self.box("glm54", "judge", item, chat["id"])
+        result = box.call("submit_verdict", {
+            "decision": "证据不足，判不了", "summary": "判不了", "feedback": "缺信息", "report": "缺信息",
+            "insufficient": True,
+        })
+        self.assertFalse(result["ok"])
+        self.assertFalse(box.finished)
+
     def test_a_question_hands_the_item_to_its_owner(self):
         number = start_item(self.config)
         item = botstore.item(self.db, number)

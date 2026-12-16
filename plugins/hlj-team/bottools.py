@@ -324,6 +324,34 @@ def _inside(root: Path, relative: Any) -> Path | None:
     return resolved
 
 
+# Why a report could not close a question. A judge reads these across the three reports: the
+# same kind from three locators is the question's real blocker, not one model's bad luck.
+MISSING_KINDS = ("标识符对不上", "对象定不了", "日志查不到", "配额用完", "快照没这段代码", "其他")
+
+
+def _yes(value: Any) -> bool:
+    """A flag a model may send as a boolean or as the word for one."""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "yes", "1"}
+
+
+def _missing(items: Any) -> list[dict[str, str]]:
+    """What could not be closed, in one shape: what is missing, and how to get it."""
+    result: list[dict[str, str]] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        what = _short(item.get("what"), 300)
+        if not what:
+            continue
+        kind = _short(item.get("kind"), 40)
+        result.append({"kind": kind if kind in MISSING_KINDS else "其他", "what": what, "how": _short(item.get("how"), 300)})
+        if len(result) >= 8:
+            break
+    return result
+
+
 def normalize_report(args: Mapping[str, Any]) -> dict[str, Any]:
     """A locator's report in the one shape the item stores."""
     evidence, gaps, confidence = args.get("evidence"), args.get("gaps"), args.get("confidence")
@@ -334,6 +362,7 @@ def normalize_report(args: Mapping[str, Any]) -> dict[str, Any]:
         "evidence": [_short(item, 600) for item in evidence][:12] if isinstance(evidence, list) else [],
         "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
         "gaps": [_short(item, 300) for item in gaps][:8] if isinstance(gaps, list) else [],
+        "missing": _missing(args.get("missing")),
         "summary": _short(args.get("summary"), 800),
     }
 
@@ -431,6 +460,19 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "evidence": {"type": "array", "items": {"type": "string"}, "description": "证据：日志原文、库里的记录、代码片段，每条写清出处"},
         "confidence": {"type": "number", "description": "0 到 1"},
         "gaps": {"type": "array", "items": {"type": "string"}, "description": "没查到的、没法确认的"},
+        "missing": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": list(MISSING_KINDS), "description": "卡在哪一类"},
+                    "what": {"type": "string", "description": "缺的是什么：哪个标识符、哪段日志、哪张表"},
+                    "how": {"type": "string", "description": "怎么才能补上：问谁、查哪里、需要什么权限"},
+                },
+                "required": ["what"],
+            },
+            "description": "查不下去的缺口。类别写「证据不足」时至少一条；查得到就别写",
+        },
         "summary": {"type": "string", "description": "两三句话说完"},
     }, ("root_cause", "summary")),
     "ask_owner": _function("ask_owner", "问主人一个你查不下去的问题。问了就把事项交给主人，这一轮结束。", {
@@ -446,6 +488,20 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "confidence": {"type": "number", "description": "0 到 1"},
         "feedback": {"type": "string", "description": "给提问同事看的摘要：不写内部标识，不写操作步骤"},
         "report": {"type": "string", "description": "给研发看的报告：结论、位置、证据"},
+        "insufficient": {"type": "boolean", "description": "三份报告都判不了：缺的是同一样东西。判资料不足时为 true"},
+        "missing": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": list(MISSING_KINDS), "description": "卡在哪一类"},
+                    "what": {"type": "string", "description": "缺的是什么"},
+                    "how": {"type": "string", "description": "怎么才能补上：问谁、查哪里"},
+                },
+                "required": ["what"],
+            },
+            "description": "汇总三份报告的缺口。判资料不足时至少一条",
+        },
     }, ("decision", "summary", "feedback", "report")),
     "make_item": _function("make_item", "把同事反馈的一件事建成一个事项，并派给三个定位员。同一件事只建一次。", {
         "title": {"type": "string", "description": "一句话说清是什么事"},
@@ -664,6 +720,8 @@ class Toolbox:
         report = normalize_report(args)
         if not report["root_cause"] and not report["summary"]:
             return {"ok": False, "error": "报告里至少要写根因或结论。"}
+        if "证据不足" in report["category"] and not report["missing"]:
+            return {"ok": False, "error": "写「证据不足」就要说清缺什么、怎么补：至少一条 missing。"}
         botstore.set_link(self.db, self.number, self.bot["id"], "locator", self.chat_id, "done", report)
         botstore.add_event(
             self.db, self.number, "report", {"kind": "bot", "bot": self.bot["id"]},
@@ -677,6 +735,7 @@ class Toolbox:
         if self.number is None:
             return {"ok": False, "error": "这一轮没有关联事项。"}
         chosen, confidence = args.get("chosen"), args.get("confidence")
+        insufficient, missing = _yes(args.get("insufficient")), _missing(args.get("missing"))
         drafts = {
             "feedback": str(args.get("feedback") or "").strip()[:4000],
             "report": str(args.get("report") or "").strip()[:6000],
@@ -688,10 +747,14 @@ class Toolbox:
             "summary": _short(args.get("summary"), 800),
             "reasoning": _short(args.get("reasoning"), 1500),
             "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
+            "insufficient": insufficient,
+            "missing": missing,
             "drafts": drafts,
         }
         if not verdict["decision"] or not verdict["summary"]:
             return {"ok": False, "error": "裁定至少要写结论和一句话说明。"}
+        if insufficient and not missing:
+            return {"ok": False, "error": "判「资料不足」就要说清缺什么、怎么补：至少一条 missing。"}
         botstore.add_event(self.db, self.number, "verdict", {"kind": "bot", "bot": self.bot["id"]}, verdict)
         botstore.set_item(self.db, self.number, context={"drafts": drafts, "verdict": verdict})
         botstore.set_link(self.db, self.number, self.bot["id"], "judge", self.chat_id, "done", verdict)
