@@ -64,7 +64,7 @@ def card_logic() -> str:
         return script[a:b]
 
     return "\n".join([
-        between("function nameOf(id){", "function words(b){"),
+        between("function nameOf(id){", "function avatar(bot,cls){"),
         between("function nodeState(b){", "// Where every card goes"),
         between("function flowText(){", "function selTools(){"),
         between("function outletSecretHtml(", "// A way out's settings"),
@@ -290,6 +290,16 @@ class OutletCardTests(unittest.TestCase):
         flow["nodes"] = [*flow["nodes"], {"id": "webhook", "role": "outlet", "outlet": "webhook"}]
         out = self.run_page(flow, "({plain:nextOutletId('gitlab'),numbered:nextOutletId('webhook'),third:nextOutletId('spec')})", [])
         self.assertEqual((out["plain"], out["numbered"], out["third"]), ("gitlab", "webhook-2", "spec"))
+
+    def test_a_model_that_dumps_its_markup_as_text_is_shown_as_a_word_not_the_dump(self) -> None:
+        flow = shipped()
+        bots = [{"id": "m4", "name": "M4", "role": "intake"}, {"id": "ds", "name": "DS", "role": "locator"}]
+        dump = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="ask_owner">'
+        extra = "({dump:words({who:'ds',role:'bot',text:" + json.dumps(dump) + "}),ok:words({who:'ds',role:'bot',text:'报告已交'}),ask:words({who:'m4',role:'request',text:'M4：派给你一件事'})})"
+        out = self.run_page(flow, extra, [], bots)
+        self.assertEqual(out["dump"], "（这条输出没有按约定的格式来，原始内容已略去。）")
+        self.assertEqual(out["ok"], "报告已交")
+        self.assertEqual(out["ask"], "派给你一件事")
 
     def test_a_way_out_that_asks_for_a_secret_asks_for_it_like_a_bot_does(self) -> None:
         flow = shipped()

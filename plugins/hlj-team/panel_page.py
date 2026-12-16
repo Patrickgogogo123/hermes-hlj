@@ -489,7 +489,10 @@ const S={bots:[],pick:null,items:[],counts:{},ready:null,source:null,serverNow:n
 function botById(id){return S.bots.find(b=>b.id===id)||null;}
 function nameOf(id){const b=botById(id);if(b)return b.name;const o=outletOf(id);return o?'出口「'+(OUTLET[o.outlet]||{name:id}).name+'」':(id==='flow'?'流程':String(id||''));}
 // A request written before the page showed who was speaking began with the sender's own name.
-function words(b){const name=nameOf(b.who),text=String(b.text||'');return b.role==='request'&&name&&text.startsWith(name)?text.slice(name.length).replace(/^[\s，,：:]+/,''):text;}
+// A model that misses the tool format may dump its raw markup as text (deepseek 的 DSML 就是这么漏出来的)。The page shows
+// a word instead of the dump, on the card and in the chat alike.
+function sane(text){const s=String(text||'');return /^<｜/.test(s.trim()) ? '（这条输出没有按约定的格式来，原始内容已略去。）' : s;}
+function words(b){const name=nameOf(b.who),text=sane(String(b.text||''));return b.role==='request'&&name&&text.startsWith(name)?text.slice(name.length).replace(/^[\s，,：:]+/,''):text;}
 function avatar(bot,cls){return '<span class="avatar'+(cls?' '+cls:'')+(bot?'':' none')+'">'+(bot?'<img src="'+esc(bot.avatar_src||'')+'" alt="" title="'+esc(bot.name)+'">':'')+'</span>';}
 
 // ---- text the bots write
