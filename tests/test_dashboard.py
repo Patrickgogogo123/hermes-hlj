@@ -895,6 +895,17 @@ class BotSettingsTest(PanelCase):
             self.assertEqual(answer["ok"], False, payload)
         self.assertEqual(self.bot_json("ds"), {"role": "fixer"})
 
+    def test_settings_of_tells_the_part_the_parameters_and_the_part_defaults(self) -> None:
+        cfg = self.panel.get("/api/bots/glm54/settings")[1]
+        self.assertEqual(cfg["role"], "judge")
+        self.assertEqual(cfg["params"], {"enable_thinking": True, "reasoning_effort": "high", "max_tokens": 16000})
+        self.assertEqual(cfg["defaults"], {"enable_thinking": True, "reasoning_effort": "high", "max_tokens": 16000})
+        # The parameters set on the page come back round, and what the model is sent is what was set.
+        saved = self.panel.post("/api/bots/glm54/settings", {"params": {"reasoning_effort": "medium", "max_tokens": 8000, "seed": 7}})[1]
+        self.assertEqual(saved["ok"], True)
+        self.assertEqual(self.panel.get("/api/bots/glm54/settings")[1]["params"], {"reasoning_effort": "medium", "max_tokens": 8000, "seed": 7})
+        self.panel.post("/api/bots/glm54/settings", {"params": {"enable_thinking": True, "reasoning_effort": "high", "max_tokens": 16000}})
+
     def test_the_page_is_told_what_a_model_would_be_called(self) -> None:
         code, answer = self.panel.get("/api/model-name?model=deepseek-v4.1-flash-1017")
         self.assertEqual((code, answer), (200, {"ok": True, "valid": True, "name": "DeepSeek V4.1 Flash", "vendor": "deepseek", "logo": "/api/logos/deepseek"}))

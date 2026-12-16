@@ -648,14 +648,18 @@ def model_name(model: str, bot_id: str = "") -> tuple[dict[str, Any], int]:
 
 
 def settings_of(bot_id: str) -> tuple[dict[str, Any], int]:
-    """What the settings dialog opens on: the bot's model, its provider, and the name its owner gave it, if any."""
+    """What the settings dialog opens on: the bot's model, its provider, its part, the name its owner gave it, and its parameters."""
     config = _config()
     bot = _bot(config, bot_id)
     if bot is None:
         return {"ok": False, "error": "没有这个 bot。"}, 404
     saved = catalog.saved_of(config, bot_id)
+    role = str(bot.get("role") or "")
     return {
         "ok": True, "model": str(bot.get("model") or ""), "provider": str(bot.get("provider") or ""), "name": str(saved.get("name") or "").strip()[:80],
+        "role": role, "params": dict(bot.get("params") or {}),
+        # What this part's parameters are when nobody has said: the 高级 pane's 恢复默认 fills its controls from here.
+        "defaults": dict(catalog.DEFAULTS.get(role, {}).get("params") or {}),
         # Who made the model, so that the dialog opens on that vendor's models.
         "vendor": botmodels.vendor_of(bot.get("model")),
     }, 200

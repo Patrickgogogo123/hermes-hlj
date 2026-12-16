@@ -69,6 +69,7 @@ def card_logic() -> str:
         between("function flowText(){", "function selTools(){"),
         between("function outletSecretHtml(", "// A way out's settings"),
         between("// ---- the ways out", "async function showOutlet(id){"),
+        between("function showSettingsTab(", "async function saveSoul(reset){"),
     ])
 
 
@@ -300,6 +301,23 @@ class OutletCardTests(unittest.TestCase):
         self.assertEqual(out["dump"], "（这条输出没有按约定的格式来，原始内容已略去。）")
         self.assertEqual(out["ok"], "报告已交")
         self.assertEqual(out["ask"], "派给你一件事")
+
+    def test_the_advanced_pane_shows_the_known_keys_and_keeps_the_rest_as_json(self) -> None:
+        flow = shipped()
+        cfg = {"params": {"enable_thinking": True, "reasoning_effort": "high", "max_tokens": 16000, "top_p": 0.9}, "defaults": {"reasoning_effort": "low"}}
+        out = self.run_page(flow, "({fields:paramsFields(" + json.dumps(cfg) + ",'')})", [])
+        fields = out["fields"]
+        # The known keys have controls of their own, pre-set from the bot's parameters.
+        self.assertIn('value="high"', fields)
+        self.assertIn('<option value="on" selected>', fields)
+        self.assertIn('value="16000"', fields)
+        # Anything else is kept in the JSON box, whole (the box's content is HTML-escaped on the way out).
+        self.assertIn('&quot;top_p&quot;: 0.9', fields)
+        self.assertNotIn('reasoning_effort', fields.split("其它参数")[1].split("</textarea>")[0])
+        # With no parameters of its own, the pane shows the model's defaults and an empty JSON box.
+        low = self.run_page(flow, "({fields:paramsFields({params:{},defaults:" + json.dumps(cfg["defaults"]) + "},'')})", [])
+        self.assertIn('value="" checked', low["fields"])
+        self.assertIn('>{}</textarea>', low["fields"])
 
     def test_a_way_out_that_asks_for_a_secret_asks_for_it_like_a_bot_does(self) -> None:
         flow = shipped()

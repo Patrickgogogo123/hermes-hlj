@@ -170,6 +170,10 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .libshelf .icon{margin-right:5px;vertical-align:-3px}
 .mbody fieldset{margin:12px 0 0;padding:0;border:0}
 .mbody legend{padding:0;margin-bottom:6px;font-size:12.5px;color:var(--muted)}
+/* The settings dialog's two panes: 基本 for who the bot is, 高级 for what is sent to the model. */
+.tabbar{display:flex;gap:6px;margin:0 0 14px}
+.tabbar .button{height:30px;padding:0 16px}
+.tabbar .button.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
 .mbody .typechip{display:inline-flex;align-items:center;gap:6px;margin:0 6px 6px 0;padding:6px 12px;border:1px solid var(--line);border-radius:999px;background:var(--bg);cursor:pointer;font-size:13px;color:var(--ink)}
 .mbody .typechip.on{border-color:var(--accent);background:var(--accent-soft)}
 .mbody .typechip input{margin:0;accent-color:var(--accent)}
@@ -866,6 +870,15 @@ async function doAct(name){
   if(name==='key-save'){await keySave();return;}
   if(name==='key-open'){if(S.settings)showKey(S.settings.id);return;}
   if(name==='settings-save'){await saveSettings();return;}
+  if(name==='params-reset'){
+    const d=(S.settings&&S.settings.defaults)||{},box=$('#set-extra');
+    document.querySelectorAll('input[name="set-effort"]').forEach(r2=>{r2.checked=r2.value===String(d.reasoning_effort||'');if(r2.closest('.typechip'))r2.closest('.typechip').classList.toggle('on',r2.checked);});
+    const think=$('#set-think');if(think)think.value=d.enable_thinking===true?'on':d.enable_thinking===false?'off':'';
+    const mt=$('#set-maxtok');if(mt)mt.value=d.max_tokens!=null?String(d.max_tokens):'';
+    const rest={};Object.keys(d).sort().forEach(k=>{if(k!=='reasoning_effort'&&k!=='enable_thinking'&&k!=='max_tokens')rest[k]=d[k];});
+    if(box)box.value=JSON.stringify(rest,null,2);
+    status('已按它这个角色的出厂参数填好，点保存才生效。');return;
+  }
   if(name==='add-save'){await addBot();return;}
   if(name==='outlet-save'){await saveOutlet();return;}
   if(name==='outlet-check'){await outletKey(false);return;}
@@ -1038,8 +1051,10 @@ async function showSettings(id){
   const [info,cfg,list,choice,words]=await Promise.all([api('/api/bots/'+encodeURIComponent(botId)+'/key'),api('/api/bots/'+encodeURIComponent(botId)+'/settings'),providers(),api('/api/models'),api('/api/bots/'+encodeURIComponent(botId)+'/soul')]);
   const soul=words&&words.ok?words:{soul:bot.soul||'',overridden:false};
   const key=info&&info.ok?info:{},editable=!!(cfg&&cfg.ok&&list.length>0&&!isDemo()),locked=editable?'':' disabled';
-  S.settings={id:botId,name:bot.name,role:bot.role,node:JSON.stringify(flowNode(botId)||null)};S.pick=pickOpen('set',choice,cfg&&cfg.ok?cfg.model:'',editable,cfg&&cfg.vendor);
+  S.settings={id:botId,name:bot.name,role:bot.role,defaults:(cfg&&cfg.ok&&cfg.defaults)||{},node:JSON.stringify(flowNode(botId)||null)};S.pick=pickOpen('set',choice,cfg&&cfg.ok?cfg.model:'',editable,cfg&&cfg.vendor);
   $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header>'+avatar(bot,'')+'<h2 id="settings-title">'+esc(bot.name)+' 的设置</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+    '<div class="tabbar" role="tablist"><button type="button" class="button on" data-tab="basic" role="tab" aria-selected="true">基本</button><button type="button" class="button" data-tab="adv" role="tab" aria-selected="false">高级</button></div>'+
+    '<div data-pane="basic">'+
     '<dl><dt>角色</dt><dd id="set-role-now">'+esc(ROLE[bot.role]||bot.role)+'</dd><dt>密钥</dt><dd>'+(key.key_name?(key.has_key?'已配置 ':'还没有配置 ')+'<span class="mono">'+esc(key.key_name)+'</span>':'')+(key.key_name&&!isDemo()?' <button type="button" class="link" data-act="key-open">'+(key.has_key?'换一把':'配置密钥')+'</button>':'')+'</dd></dl>'+
     // The bands are fixed; the bot is not. Moving it to another part is picking the part here, and its card moves with it.
     (editable&&bot.role!=='intake'?'<fieldset><legend>演哪个角色（改了就挪到那条带上）</legend><div class="roles">'+['locator','judge','fixer'].map(r=>'<label class="role'+(r===bot.role?' on':'')+'"><input type="radio" name="set-role" value="'+r+'"'+(r===bot.role?' checked':'')+'><b>'+ROLE[r]+'</b><span>'+ROLE_HINT[r]+'</span></label>').join('')+'</div></fieldset>':'')+
@@ -1049,15 +1064,36 @@ async function showSettings(id){
     '<p class="kresult" id="set-preview"></p>'+
     '<label class="field">名字（留空就跟模型走）<input class="text" id="set-name" value="'+esc(cfg.name)+'" maxlength="80" placeholder="自动"'+locked+'></label>'+
     typeChecks('set-type',takesOf(bot),locked,'接哪几类事项（不勾就是都接）')+
-    '<div class="macts">'+(editable?'<button type="button" class="button primary" data-act="settings-save">保存</button>':'')+'<button type="button" class="button" data-act="close">关闭</button></div>'+
-    (editable?'':'<p class="note">'+(isDemo()?'演示模式只用来查看。':'没能读到服务商列表。')+'</p>')+
     '<details class="note" id="soul-box"><summary class="link">它的人格（SOUL）'+(soul.overridden?'：你改过':'：仓库自带')+'</summary>'+
       '<p style="margin-top:8px">它怎么干活、从不做什么，都写在这里。第一行是它的名字，跟着上面设置的名字走。保存后，它的下一轮就用新的。</p>'+
       '<textarea class="soul" id="set-soul" rows="12" spellcheck="false" aria-label="人格"'+locked+'>'+esc(soul.soul||'')+'</textarea>'+
       (editable?'<div class="macts"><button type="button" class="button" data-act="soul-reset">恢复自带的</button><button type="button" class="button primary" data-act="soul-save">保存人格</button></div>':'')+
     '</details>'+
+    '</div>'+
+    '<div data-pane="adv" hidden>'+paramsFields(cfg&&cfg.ok?cfg:null,locked)+'</div>'+
+    '<div class="macts">'+(editable?'<button type="button" class="button primary" data-act="settings-save">保存</button>':'')+'<button type="button" class="button" data-act="close">关闭</button></div>'+
+    (editable?'':'<p class="note">'+(isDemo()?'演示模式只用来查看。':'没能读到服务商列表。')+'</p>')+
     '</div></div>';
   $('#overlay').hidden=false;previewName('set');
+}
+// ---- the settings dialog's two panes
+function showSettingsTab(name){
+  document.querySelectorAll('.tabbar [data-tab]').forEach(b=>{const on=b.dataset.tab===name;b.classList.toggle('on',on);b.setAttribute('aria-selected',on?'true':'false');});
+  document.querySelectorAll('#overlay [data-pane]').forEach(p=>{p.hidden=p.dataset.pane!==name;});
+}
+// The 高级 pane: what is actually sent to the model on every call. The three known keys have controls of their own;
+// anything else a bot needs goes in the JSON box, and 恢复默认 puts the part's own parameters back.
+function paramsFields(cfg,locked){
+  const params=(cfg&&cfg.params)||{},defaults=(cfg&&cfg.defaults)||{};
+  const effort=String(params.reasoning_effort||''),think=params.enable_thinking===true?'on':params.enable_thinking===false?'off':'';
+  const maxtok=params.max_tokens!=null?String(params.max_tokens):'';
+  const rest={};Object.keys(params).sort().forEach(k=>{if(k!=='reasoning_effort'&&k!=='enable_thinking'&&k!=='max_tokens')rest[k]=params[k];});
+  return '<fieldset><legend>推理力度（reasoning_effort）</legend><div class="libshelf">'+[['','跟随模型默认'],['low','low · 快'],['medium','medium'],['high','high · 慢而深']].map(pair=>'<label class="typechip'+(effort===pair[0]?' on':'')+'"><input type="radio" name="set-effort" value="'+pair[0]+'"'+(effort===pair[0]?' checked':'')+locked+'>'+pair[1]+'</label>').join('')+'</div></fieldset>'+
+    '<label class="field">思考模式（enable_thinking）<select class="text" id="set-think"'+locked+'><option value=""'+(think===''?' selected':'')+'>跟随模型默认</option><option value="on"'+(think==='on'?' selected':'')+'>开启</option><option value="off"'+(think==='off'?' selected':'')+'>关闭</option></select></label>'+
+    '<label class="field">最大输出 tokens（max_tokens）<input class="text" type="number" id="set-maxtok" min="256" step="256" value="'+esc(maxtok)+'" placeholder="模型默认"'+locked+'></label>'+
+    '<details class="note"><summary class="link">其它参数（JSON）</summary><textarea class="soul" id="set-extra" rows="5" spellcheck="false" aria-label="其它参数"'+locked+'>'+esc(JSON.stringify(rest,null,2))+'</textarea><p style="margin-top:6px">和上面的设置合并后，随每次请求原样发给模型。必须是一个 JSON 对象。</p></details>'+
+    (locked?'':'<div class="macts"><button type="button" class="button" data-act="params-reset">恢复该角色的默认参数</button></div>')+
+    '<dl><dt>单步预算</dt><dd>每个 bot 一步最长 <span class="mono">HLJ_BOT_TIMEOUT</span> 秒、最多 <span class="mono">HLJ_BOT_MAX_STEPS</span> 步，收尾写报告另有 <span class="mono">HLJ_BOT_WRAP_SECONDS</span> 秒；这是全局设置，在 .env 里调，不按 bot 单独设。</dd></dl>';
 }
 // The words a bot lives by are kept in its own folder in the home; an empty text takes them away, and the shipped ones return.
 async function saveSoul(reset){
@@ -1087,10 +1123,27 @@ async function saveSettings(){
       if(kinds.length===Object.keys(TYPE_LABEL).length)delete node.types;else if(kinds.length)node.types=kinds;
       if(JSON.stringify(node)!==JSON.stringify(S.settings.node)){if(!(await saveFlow()))return;}
     }
-    // The parameters go along only when a preset was picked: a model typed by hand leaves the bot's own alone.
-    const picked=S.pick&&S.pick.params?{params:S.pick.params}:{};
+    // The 高级 pane's parameters always go along; a preset picked above wins over the same name, and the rest stays.
+    let params=null;
+    if($('#set-effort')){
+      const effort=String((document.querySelector('input[name="set-effort"]:checked')||{value:''}).value||'');
+      const think=String(($('#set-think')||{}).value||'');
+      const maxtok=String(($('#set-maxtok')||{}).value||'').trim();
+      let extra={};
+      const raw=String(($('#set-extra')||{}).value||'').trim();
+      const out=$('#set-preview');
+      if(raw&&raw!=='{}'){
+        try{extra=JSON.parse(raw);}catch(e){if(out){out.className='kresult bad';out.textContent='其它参数不是合法的 JSON：'+(e.message||'');}return;}
+        if(!extra||typeof extra!=='object'||Array.isArray(extra)){if(out){out.className='kresult bad';out.textContent='其它参数必须是一个 JSON 对象。';}return;}
+      }
+      params={...extra};
+      if(effort)params.reasoning_effort=effort;
+      if(think==='on')params.enable_thinking=true;else if(think==='off')params.enable_thinking=false;
+      if(maxtok)params.max_tokens=Math.max(256,parseInt(maxtok,10)||0);
+      if(S.pick&&S.pick.params)params={...params,...S.pick.params};
+    }
     const roleBox=document.querySelector('input[name="set-role"]:checked'),role=roleBox?roleBox.value:'';
-    const r=await api('/api/bots/'+encodeURIComponent(id)+'/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,provider,name,...(role?{role}:{}),...picked})});
+    const r=await api('/api/bots/'+encodeURIComponent(id)+'/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,provider,name,...(role?{role}:{}),...(params?{params}:{})})});
     if(!r||!r.ok)throw new Error((r&&r.error)||'没有保存成功');
     const shown=r.bot&&r.bot.name,moved=role&&role!==S.settings.role;
     closeOverlay();status('已保存。'+(moved?'它改演'+ROLE[role]+'，卡片挪到了那条带上。':'')+(r.dropped&&r.dropped.length?'连不上的线拆掉了：'+r.dropped.join('、')+'。':'')+(shown&&shown!==was?'它现在叫 '+shown+'。':''));
@@ -1446,6 +1499,8 @@ document.addEventListener('click',async e=>{
     if(e.target.id==='canvas'&&S.sel){S.sel=null;S.flowSig='';renderFlow();return;}
   }
   const b=e.target.closest('button');if(!b||b.disabled)return;
+  // The settings dialog's two panes: 基本 for who it is, 高级 for what is sent to the model.
+  if(b.dataset.tab){showSettingsTab(b.dataset.tab);return;}
   // The models to choose from: a vendor's name shows its models, and a model fills the form in.
   if(S.pick&&b.dataset.vendor!==undefined){S.pick.vendor=b.dataset.vendor;renderPick();return;}
   if(S.pick&&b.dataset.model!==undefined){pickPreset(b.dataset.model);return;}
