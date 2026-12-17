@@ -70,6 +70,7 @@ def card_logic() -> str:
         between("function outletSecretHtml(", "// A way out's settings"),
         between("// ---- the ways out", "async function showOutlet(id){"),
         between("function showSettingsTab(", "async function saveSoul(reset){"),
+        between("// ---- 新手指引", "// ---- wiring"),
     ])
 
 
@@ -318,6 +319,18 @@ class OutletCardTests(unittest.TestCase):
         low = self.run_page(flow, "({fields:paramsFields({params:{},defaults:" + json.dumps(cfg["defaults"]) + "},'')})", [])
         self.assertIn('value="" checked', low["fields"])
         self.assertIn('>{}</textarea>', low["fields"])
+
+    def test_the_tour_steps_are_well_formed_and_the_card_has_the_buttons(self) -> None:
+        flow = shipped()
+        out = self.run_page(flow, "({n:TOUR.length,formed:TOUR.every(s=>typeof s.title==='string'&&!!s.title&&typeof s.text==='string'&&!!s.text&&('sel' in s)),card0:tourCardHtml(TOUR[0],0),last:tourCardHtml(TOUR[TOUR.length-1],TOUR.length-1)})", [])
+        self.assertGreaterEqual(out["n"], 6)
+        self.assertTrue(out["formed"])
+        self.assertIn("跳过", out["card0"])
+        self.assertIn("下一步", out["card0"])
+        self.assertNotIn("上一步", out["card0"])
+        self.assertIn("完成", out["last"])
+        self.assertNotIn("下一步", out["last"])
+        self.assertIn("上一步", out["last"])
 
     def test_a_way_out_that_asks_for_a_secret_asks_for_it_like_a_bot_does(self) -> None:
         flow = shipped()

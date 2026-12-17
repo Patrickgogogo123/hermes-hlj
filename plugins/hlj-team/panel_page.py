@@ -384,6 +384,14 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .lightbox img{display:block;max-width:100%;max-height:calc(100vh - 96px);border-radius:10px;background:#000}
 .lightbox span{color:#fff;font-size:13px}
 .toast{position:fixed;left:50%;bottom:22px;z-index:45;transform:translateX(-50%);max-width:min(560px,92vw);padding:9px 14px;border-radius:999px;background:var(--ink);color:var(--bg);font-size:13px;box-shadow:var(--shadow-lg)}
+/* 新手指引：遮罩挡住整页，聚光灯圈住正在讲的那一块，卡片在旁边说话。 */
+.tour-scrim{position:fixed;inset:0;z-index:50}
+.tour-spot{position:fixed;z-index:50;pointer-events:none;border-radius:14px;box-shadow:0 0 0 200vmax rgba(10,12,16,.62);border:1px solid var(--accent);transition:all .22s ease-out}
+.tour-card{position:fixed;z-index:51;width:min(380px,86vw);padding:14px 16px;border:1px solid var(--line-strong);border-radius:14px;background:var(--card);box-shadow:var(--shadow-lg);font-size:13px;line-height:1.6}
+.tour-card h3{margin:0 0 6px;font-size:14px;font-weight:650}
+.tour-card .tstep{font:600 11px var(--mono);color:var(--accent)}
+.tour-card p{margin:0 0 10px;color:var(--muted)}
+.tour-card .macts{margin:0;justify-content:flex-end}
 .toast.error{background:var(--fail);color:#fff}
 
 #side-toggle{display:none}
@@ -418,6 +426,7 @@ button:disabled{cursor:not-allowed;opacity:.45}
   <span id="ready" class="pill" hidden></span>
   <span id="notes" class="pill warn" role="status" hidden></span>
   <span class="spacer"></span>
+  <button id="tour" type="button" class="ghost" data-act="tour" title="新手引导：遮罩带你把每一块都认一遍">初次使用</button>
   <button id="theme" type="button" class="icon-button" aria-label="切换配色"></button>
 </header>
 <div id="banner" class="banner" role="alert" hidden></div>
@@ -870,6 +879,10 @@ async function doAct(name){
   if(name==='key-save'){await keySave();return;}
   if(name==='key-open'){if(S.settings)showKey(S.settings.id);return;}
   if(name==='settings-save'){await saveSettings();return;}
+  if(name==='tour'){tourStart();return;}
+  if(name==='tour-skip'){tourEnd('跳过了。随时点右上角「初次使用」再看。');return;}
+  if(name==='tour-prev'){tourShow(tour.i-1);return;}
+  if(name==='tour-next'){if(tour.i+1<TOUR.length)tourShow(tour.i+1);else tourEnd('完成了。开始接第一件事吧。');return;}
   if(name==='params-reset'){
     const d=(S.settings&&S.settings.defaults)||{},box=$('#set-extra');
     document.querySelectorAll('input[name="set-effort"]').forEach(r2=>{r2.checked=r2.value===String(d.reasoning_effort||'');if(r2.closest('.typechip'))r2.closest('.typechip').classList.toggle('on',r2.checked);});
@@ -1476,6 +1489,8 @@ async function tick(){
     if(!S.flowSaving&&data.workflow)takeFlow(data.workflow);
     if(S.failures){S.failures=0;$('#banner').hidden=true;}
     renderTop();renderSide(false);renderMain();
+    // First visit: the guided tour starts by itself once; the 初次使用 button brings it back any time.
+    if(!localStorage.getItem('hlj-tour'))tourStart();
     for(const b of S.bots)refreshDialogue(b.id,false);
     if(S.view==='item')await refreshItem();
   }catch(e){
@@ -1484,6 +1499,53 @@ async function tick(){
     const reason=e&&e.name==='TypeError'?'连不上面板服务':(e&&e.message)||'网络错误';
     b.innerHTML='面板服务没有响应：'+esc(reason)+'。'+(S.failures<=3?'第 '+S.failures+' 次失败，稍后自动重试。':'已连续失败 '+S.failures+' 次。确认面板还在跑：./start.sh')+'<button type="button" class="button" data-act="retry">重试</button>';
   }
+}
+
+// ---- 新手指引：一块遮光板，聚光灯圈住正在讲的控件，一步一步把页面认完
+const TOUR=[
+  {sel:'.topbar',title:'这一排是仪表',text:'面板跑在你这台电脑上。绿色「队伍就绪」是体检：缺密钥、缺配置，它都会提醒。'},
+  {sel:'#sidebar',title:'事项都在左边',text:'同事的反馈进来会变成一件件事项。谁在查、哪里需要你拍板，按状态排好；最要紧的会标成「需要你」。'},
+  {sel:'.node[data-bot="m4"]',title:'M4 是入口',text:'读到反馈就切成事项派给下游。点任何一张卡片，能看它和别的 bot 说了什么、给它配置密钥和人格。'},
+  {sel:'.node[data-bot="glm54"]',title:'GLM 5.4 负责裁定',text:'三个定位员各交一份报告，它对照证据定结论，按事项的类型把事情交给出口。'},
+  {sel:'.node.outlet',title:'出口按类型送出去',text:'排障建 GitLab MR，使用咨询推微信群，需求写 spec.md。点出口的卡片能改接哪几类、贴密钥、换群地址。'},
+  {sel:'[data-act="edit-start"]',title:'流程图可以自己画',text:'编辑流程里能拖卡片、连线、加节点、换角色。五条带是固定的，带上的 bot 随便换、随便加。'},
+  {sel:null,title:'就绪',text:'配好密钥就能接第一件事了。哪里不确定，随时点右上角「初次使用」再看一遍。'}
+];
+const tour={on:false,i:0};
+function tourCardHtml(step,i){
+  return '<div class="tour-card" id="tour-card"><span class="tstep">'+(i+1)+' / '+TOUR.length+'</span><h3>'+esc(step.title)+'</h3><p>'+esc(step.text)+'</p><div class="macts"><button type="button" class="button" data-act="tour-skip">跳过</button>'+(i>0?'<button type="button" class="button" data-act="tour-prev">上一步</button>':'')+'<button type="button" class="button primary" data-act="tour-next">'+(i+1<TOUR.length?'下一步':'完成')+'</button></div></div>';
+}
+function tourPlace(){
+  const step=TOUR[tour.i],spot=document.getElementById('tour-spot'),card=document.getElementById('tour-card');if(!spot||!card)return;
+  const el=step.sel&&document.querySelector(step.sel),pad=8;
+  let r=el?el.getBoundingClientRect():{left:innerWidth/2-190,top:innerHeight/2-90,width:380,height:200};
+  r={left:Math.max(6,r.left-pad),top:Math.max(6,r.top-pad),width:r.width+pad*2,height:r.height+pad*2};
+  spot.style.left=r.left+'px';spot.style.top=r.top+'px';spot.style.width=r.width+'px';spot.style.height=r.height+'px';
+  const cw=Math.min(380,innerWidth*.86);let cx=r.left,cy=r.bottom+12;
+  if(cx+cw>innerWidth-10)cx=innerWidth-10-cw;
+  if(cy+card.offsetHeight>innerHeight-10)cy=Math.max(10,r.top-card.offsetHeight-12);
+  card.style.left=Math.max(10,cx)+'px';card.style.top=cy+'px';
+}
+function tourShow(i){
+  tour.i=Math.max(0,Math.min(i,TOUR.length-1));
+  if(!document.getElementById('tour-scrim')){
+    const scrim=document.createElement('div');scrim.id='tour-scrim';scrim.className='tour-scrim';document.body.appendChild(scrim);
+    const spot=document.createElement('div');spot.id='tour-spot';spot.className='tour-spot';document.body.appendChild(spot);
+  }
+  let card=document.getElementById('tour-card');
+  if(!card){card=document.createElement('div');card.id='tour-card';card.className='tour-card';document.body.appendChild(card);}
+  card.outerHTML=tourCardHtml(TOUR[tour.i],tour.i);
+  tourPlace();
+}
+function tourStart(){
+  tour.on=true;localStorage.setItem('hlj-tour','seen');tourShow(0);
+  window.addEventListener('resize',tourPlace);document.addEventListener('scroll',tourPlace,true);
+}
+function tourEnd(note){
+  tour.on=false;
+  ['tour-scrim','tour-spot','tour-card'].forEach(id=>{const e=document.getElementById(id);if(e)e.remove();});
+  window.removeEventListener('resize',tourPlace);document.removeEventListener('scroll',tourPlace,true);
+  if(note)status(note);
 }
 
 // ---- wiring
@@ -1546,7 +1608,7 @@ document.addEventListener('scroll',e=>{if(e.target.id==='sheet-body')S.sheetScro
 $('#overlay').addEventListener('keydown',e=>{if(e.key==='Escape'){closeOverlay();}});
 // An Enter that confirms a candidate in a Chinese input method is not the Enter that sends.
 document.addEventListener('keydown',e=>{if(e.key!=='Enter'||e.shiftKey||e.isComposing)return;if(e.target.id==='say-text'){e.preventDefault();sendSay();}else if(e.target.id==='key-value'){e.preventDefault();keySave();}else if(e.target.id==='outlet-secret'){e.preventDefault();outletKey(true);}});
-document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(!$('#overlay').hidden){closeOverlay();}else if(S.sheet){closeSheet();}else if(S.editing&&S.sel){S.sel=null;S.flowSig='';renderFlow();}else closePanes();});
+document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(tour.on){tourEnd('跳过了。随时点右上角「初次使用」再看。');}else if(!$('#overlay').hidden){closeOverlay();}else if(S.sheet){closeSheet();}else if(S.editing&&S.sel){S.sel=null;S.flowSig='';renderFlow();}else closePanes();});
 // The delete key takes away whatever is selected while the flow is edited: a line at once, a card after it is asked.
 document.addEventListener('keydown',e=>{
   if(!S.editing||S.gesture||!S.sel||(e.key!=='Delete'&&e.key!=='Backspace'))return;
