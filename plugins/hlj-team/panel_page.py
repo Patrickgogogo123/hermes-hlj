@@ -426,6 +426,7 @@ button:disabled{cursor:not-allowed;opacity:.45}
   <span id="ready" class="pill" hidden></span>
   <span id="notes" class="pill warn" role="status" hidden></span>
   <span class="spacer"></span>
+  <button id="home" type="button" class="icon-button" data-act="home" aria-label="回到流程首页" title="回到流程首页（Home 键）"><svg class="icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.8L8 2.5l5.5 5.3"/><path d="M4 7v6.2h8V7"/><path d="M6.6 13.2V9.6h2.8v3.6"/></svg></button>
   <button id="tour" type="button" class="ghost" data-act="tour" title="新手引导：遮罩带你把每一块都认一遍">初次使用</button>
   <button id="theme" type="button" class="icon-button" aria-label="切换配色"></button>
 </header>
@@ -454,7 +455,8 @@ const ICONS={
   down:'<path d="M4 6l4 4 4-4"/>',right:'<path d="M6 3.5l4.5 4.5L6 12.5"/>',plus:'<path d="M8 3.5v9M3.5 8h9"/>',
   gear:'<circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2"/>',
   retry:'<path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v3h-3"/>',
-  menu:'<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>'
+  menu:'<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>',
+  home:'<path d="M2.5 7.8L8 2.5l5.5 5.3"/><path d="M4 7v6.2h8V7"/><path d="M6.6 13.2V9.6h2.8v3.6"/>'
 };
 const icon=(name,cls)=>'<svg class="icon'+(cls?' '+cls:'')+'" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(ICONS[name]||'')+'</svg>';
 const SIC={
@@ -879,6 +881,7 @@ async function doAct(name){
   if(name==='key-save'){await keySave();return;}
   if(name==='key-open'){if(S.settings)showKey(S.settings.id);return;}
   if(name==='settings-save'){await saveSettings();return;}
+  if(name==='home'){goHome();return;}
   if(name==='tour'){tourStart();return;}
   if(name==='tour-skip'){tourEnd('跳过了。随时点右上角「初次使用」再看。');return;}
   if(name==='tour-prev'){tourShow(tour.i-1);return;}
@@ -1548,6 +1551,14 @@ function tourEnd(note){
   if(note)status(note);
 }
 
+// Home 键：不管在事项详情、弹窗还是抽屉里，一下就回到流程总览。
+function goHome(){
+  if(tour.on)tourEnd('跳过了。随时点右上角「初次使用」再看。');
+  closeOverlay();closePanes();if(S.sheet)closeSheet();
+  S.editing=false;S.sel=null;S.view='flow';S.item=null;S.itemData=null;S.flowSig='';
+  renderSide(true);renderMain();window.scrollTo(0,0);
+  const f=document.getElementById('flow');if(f)f.scrollTop=0;
+}
 // ---- wiring
 document.addEventListener('click',async e=>{
   const zoom=e.target.closest('[data-zoom]');if(zoom){lightbox(zoom.src);return;}
@@ -1608,7 +1619,9 @@ document.addEventListener('scroll',e=>{if(e.target.id==='sheet-body')S.sheetScro
 $('#overlay').addEventListener('keydown',e=>{if(e.key==='Escape'){closeOverlay();}});
 // An Enter that confirms a candidate in a Chinese input method is not the Enter that sends.
 document.addEventListener('keydown',e=>{if(e.key!=='Enter'||e.shiftKey||e.isComposing)return;if(e.target.id==='say-text'){e.preventDefault();sendSay();}else if(e.target.id==='key-value'){e.preventDefault();keySave();}else if(e.target.id==='outlet-secret'){e.preventDefault();outletKey(true);}});
-document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(tour.on){tourEnd('跳过了。随时点右上角「初次使用」再看。');}else if(!$('#overlay').hidden){closeOverlay();}else if(S.sheet){closeSheet();}else if(S.editing&&S.sel){S.sel=null;S.flowSig='';renderFlow();}else closePanes();});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Home'&&!e.shiftKey&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&!/INPUT|TEXTAREA|SELECT/.test((e.target.tagName||''))){e.preventDefault();goHome();return;}
+  if(e.key!=='Escape')return;if(tour.on){tourEnd('跳过了。随时点右上角「初次使用」再看。');}else if(!$('#overlay').hidden){closeOverlay();}else if(S.sheet){closeSheet();}else if(S.editing&&S.sel){S.sel=null;S.flowSig='';renderFlow();}else closePanes();});
 // The delete key takes away whatever is selected while the flow is edited: a line at once, a card after it is asked.
 document.addEventListener('keydown',e=>{
   if(!S.editing||S.gesture||!S.sel||(e.key!=='Delete'&&e.key!=='Backspace'))return;
