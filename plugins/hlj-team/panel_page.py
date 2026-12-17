@@ -712,7 +712,7 @@ function renderFlow(force){
     :'<div class="flow-head"><div><h2>流程</h2><p>'+flowText()+'</p></div><div class="flow-tools">'+(isDemo()?'':'<button type="button" class="ghost" data-act="edit-start">编辑流程</button>')+'<button type="button" class="ghost" data-act="add-bot">'+icon('plus')+'加一个 bot</button></div></div>';
   const canvas=cards.length
     ?'<div class="canvas'+(S.editing?' editing':'')+'" id="canvas" style="width:'+plan.w+'px;height:'+plan.h+'px"><svg class="pipes" id="pipes" aria-hidden="true"></svg>'+
-      plan.bands.map(b=>'<div class="lane-band" style="top:'+b.top+'px;height:'+b.height+'px"></div><div class="lane-tag" style="top:'+(b.top-11)+'px"><span class="no">'+b.no+'</span>'+b.label+'</div>').join('')+
+      plan.bands.map(b=>'<div class="lane-band" data-lane="'+b.label+'" style="top:'+b.top+'px;height:'+b.height+'px"></div><div class="lane-tag" data-lane="'+b.label+'" style="top:'+(b.top-11)+'px"><span class="no">'+b.no+'</span>'+b.label+'</div>').join('')+
       cards.map(n=>nodeHtml(cardOf(n.id),plan.pos[n.id])).join('')+'</div>'
     :'';
   flow.innerHTML=head+(canvas||'<div class="flow-empty">'+(S.loading?'正在读取…':'流程图上还没有 bot。点「加一个 bot」放一个上去。')+'</div>');
@@ -1505,15 +1505,31 @@ async function tick(){
 }
 
 // ---- 新手指引：一块遮光板，聚光灯圈住正在讲的控件，一步一步把页面认完
-const TOUR=[
-  {sel:'.topbar',title:'这一排是仪表',text:'面板跑在你这台电脑上。绿色「队伍就绪」是体检：缺密钥、缺配置，它都会提醒。'},
-  {sel:'#sidebar',title:'事项都在左边',text:'同事的反馈进来会变成一件件事项。谁在查、哪里需要你拍板，按状态排好；最要紧的会标成「需要你」。'},
-  {sel:'.node[data-bot="m4"]',title:'M4 是入口',text:'读到反馈就切成事项派给下游。点任何一张卡片，能看它和别的 bot 说了什么、给它配置密钥和人格。'},
-  {sel:'.node[data-bot="glm54"]',title:'GLM 5.4 负责裁定',text:'三个定位员各交一份报告，它对照证据定结论，按事项的类型把事情交给出口。'},
-  {sel:'.node.outlet',title:'出口按类型送出去',text:'排障建 GitLab MR，使用咨询推微信群，需求写 spec.md。点出口的卡片能改接哪几类、贴密钥、换群地址。'},
-  {sel:'[data-act="edit-start"]',title:'流程图可以自己画',text:'编辑流程里能拖卡片、连线、加节点、换角色。五条带是固定的，带上的 bot 随便换、随便加。'},
-  {sel:null,title:'就绪',text:'配好密钥就能接第一件事了。哪里不确定，随时点右上角「初次使用」再看一遍。'}
-];
+// 新手指引按「职责带」讲，不点名任何 bot：每条带上实际站着谁，聚光灯就圈住谁。
+// 引导开始时先回到流程总览（goHome），再按流程上真实存在的带生成步骤。
+const LANE_TEXT={
+  intake:'这一带是入口：把同事反馈里的问题切成事项，派给下游。反馈直接在入口 bot 的聊天里贴给它就行。',
+  locator:'这一带是定位员：各自独立查日志、查数仓、读代码，互不通气地交自己的报告。',
+  judge:'这一带是裁定：对照上面的报告定结论，按事项的类型把事情交给出口，并写好给同事和研发的稿子。',
+  fixer:'这一带是修复：在为事项开好的工作副本里改代码，交出修复；建 MR 时会带上这些改动。',
+  outlet:'这一带是出口：排障建 GitLab MR、使用咨询推企业微信群、需求写 spec.md。点出口的卡片能改接哪几类、贴 GitLab 令牌和群机器人地址。'
+};
+let TOUR=[];
+function tourSteps(){
+  const present={};S.flow.nodes.forEach(n=>{const c=cardOf(n.id);if(c)present[c.role]=true;});
+  const steps=[
+    {sel:'.topbar',title:'这一排是仪表',text:'面板跑在你这台电脑上。绿色「队伍就绪」是体检：缺密钥、缺配置，它都会提醒；右边的房子是 home 键，任何时候点它（或按键盘 Home 键）就回到这张流程总览。'},
+    {sel:'#sidebar',title:'事项从这里进来',text:'把群里同事的反馈贴给入口 bot，它就切成一件件事项派出去。谁在查、哪里需要你拍板，都按状态排在左边；最要紧的会标成「需要你」。'}
+  ];
+  LANES.forEach(l=>{if(present[l[0]])steps.push({sel:'.lane-band[data-lane="'+l[1]+'"]',title:l[1],text:LANE_TEXT[l[0]]});});
+  steps.push(
+    {sel:'[data-act="add-bot"]',title:'怎么创建新的 bot',text:'点「加一个 bot」：先选它演的角色（采集/定位/裁定/修复），再从厂商预设里挑型号，或直接填模型 ID——bot 的名字默认跟着模型走，改模型名字就变，随时能在设置里改。'},
+    {sel:'#sidebar',title:'输出都在事项详情里',text:'点开左边任何一件事项：每位定位员的报告、裁定结论和采信理由、出口送出去的结果、GitLab MR 的链接，全都在详情页里——这就是整个流程的输出。看完点顶栏的小房子回总览。'},
+    {sel:'[data-act="edit-start"]',title:'流程图可以自己画',text:'编辑流程里能拖卡片、连线、加节点、换角色。五条带是固定的，带上的 bot 随便换、随便加。'},
+    {sel:null,title:'就绪',text:'配好密钥就能接第一件事了。哪里不确定，随时点右上角「初次使用」再看一遍。'}
+  );
+  return steps;
+}
 const tour={on:false,i:0};
 function tourCardHtml(step,i){
   return '<div class="tour-card" id="tour-card"><span class="tstep">'+(i+1)+' / '+TOUR.length+'</span><h3>'+esc(step.title)+'</h3><p>'+esc(step.text)+'</p><div class="macts"><button type="button" class="button" data-act="tour-skip">跳过</button>'+(i>0?'<button type="button" class="button" data-act="tour-prev">上一步</button>':'')+'<button type="button" class="button primary" data-act="tour-next">'+(i+1<TOUR.length?'下一步':'完成')+'</button></div></div>';
@@ -1541,6 +1557,9 @@ function tourShow(i){
   tourPlace();
 }
 function tourStart(){
+  // 先回到流程总览：引导的每一步都指向流程页上真实存在的带和卡片。
+  goHome();
+  TOUR=tourSteps();
   tour.on=true;localStorage.setItem('hlj-tour','seen');tourShow(0);
   window.addEventListener('resize',tourPlace);document.addEventListener('scroll',tourPlace,true);
 }

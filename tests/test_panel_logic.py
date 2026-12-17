@@ -322,9 +322,14 @@ class OutletCardTests(unittest.TestCase):
 
     def test_the_tour_steps_are_well_formed_and_the_card_has_the_buttons(self) -> None:
         flow = shipped()
-        out = self.run_page(flow, "({n:TOUR.length,formed:TOUR.every(s=>typeof s.title==='string'&&!!s.title&&typeof s.text==='string'&&!!s.text&&('sel' in s)),card0:tourCardHtml(TOUR[0],0),last:tourCardHtml(TOUR[TOUR.length-1],TOUR.length-1)})", [])
-        self.assertGreaterEqual(out["n"], 6)
+        roles = {"m4": "intake", "qwen": "locator", "ds": "locator", "glm": "locator", "glm54": "judge", "fixer": "fixer", "outwebhook": "outlet", "outgitlab": "outlet", "outspec": "outlet"}
+        flow["nodes"] = [{**n, "role": roles[n["id"]]} for n in flow["nodes"]]
+        bots = [{"id": b, "name": b, "role": roles.get(b, "locator")} for b in ["m4", "qwen", "ds", "glm", "glm54", "fixer"]]
+        out = self.run_page(flow, "(()=>{TOUR=tourSteps();return {n:TOUR.length,formed:TOUR.every(s=>typeof s.title==='string'&&!!s.title&&typeof s.text==='string'&&!!s.text&&('sel' in s)),laneSteps:TOUR.filter(s=>s.sel&&s.sel.indexOf('lane-band')>=0).length,card0:tourCardHtml(TOUR[0],0),last:tourCardHtml(TOUR[TOUR.length-1],TOUR.length-1),noNames:TOUR.every(s=>!/(M4|GLM ?5\\.4|千问|Qwen)/.test(s.title+s.text))};})()", [], bots)
+        self.assertGreaterEqual(out["n"], 11)
         self.assertTrue(out["formed"])
+        self.assertEqual(out["laneSteps"], 5)
+        self.assertTrue(out["noNames"])
         self.assertIn("跳过", out["card0"])
         self.assertIn("下一步", out["card0"])
         self.assertNotIn("上一步", out["card0"])
