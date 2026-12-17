@@ -151,10 +151,13 @@ class TeamTests(unittest.TestCase):
         self.assertIn("## How I work", made["soul"])
         # A bot whose words cannot be read is no bot.
         (home / "patcher" / "bot.json").write_text(json.dumps({"role": "fixer", "model": "kimi-k3.1-pro", "provider": "moonshot"}), encoding="utf-8")
-        # What its owner writes over them is what it goes by, under the name it goes by.
+        # What its owner writes for it alone sits under the level's words, on top of them.
         (home / "patcher" / "SOUL.md").write_text("# 修补匠\n\n## How I work\n只改测试。\n\n## Never\n- 不碰线上配置。\n", encoding="utf-8")
-        self.assertEqual(catalog.soul_of({"bots_root": home}, "patcher"), ("# 修补匠\n\n## How I work\n只改测试。\n\n## Never\n- 不碰线上配置。", True))
-        self.assertEqual(catalog.definitions({"bots_root": home})[-1]["soul"], "# Kimi K3.1 Pro\n\n## How I work\n只改测试。\n\n## Never\n- 不碰线上配置。")
+        level = catalog.level_soul({"bots_root": home}, "patcher")
+        self.assertTrue(level.startswith("# Kimi K3.1 Pro\n"))  # the level's words, under the name it goes by
+        expected = level + "\n\n" + catalog.OWN_HEADING + "\n\n# 修补匠\n\n## How I work\n只改测试。\n\n## Never\n- 不碰线上配置。"
+        self.assertEqual(catalog.soul_of({"bots_root": home}, "patcher"), (expected, True))
+        self.assertEqual(catalog.definitions({"bots_root": home})[-1]["soul"], expected)
         (home / "patcher" / "SOUL.md").unlink()
         self.assertEqual(catalog.definitions({"bots_root": home})[-1]["id"], "patcher")
         self.assertTrue(catalog.soul_of({"bots_root": home}, "patcher")[0].startswith("# Kimi K3.1 Pro\n"))
@@ -170,12 +173,12 @@ class TeamTests(unittest.TestCase):
         self.assertEqual((overridden, text), (False, catalog.soul("glm54")))
         (home / "glm54" / "SOUL.md").write_text("# 裁判长\n\n## How I work\n只管排障。\n\n## Never\n不推送。\n", encoding="utf-8")
         text, overridden = catalog.soul_of({"bots_root": home}, "glm54")
-        self.assertEqual((overridden, text), (True, "# 裁判长\n\n## How I work\n只管排障。\n\n## Never\n不推送。"))
+        self.assertEqual((overridden, text), (True, catalog.soul("glm54") + "\n\n" + catalog.OWN_HEADING + "\n\n# 裁判长\n\n## How I work\n只管排障。\n\n## Never\n不推送。"))
         # Its first line is the only one that says who it is, so it follows the name the bot goes by.
         judge = {bot["id"]: bot for bot in catalog.definitions({"bots_root": home})}["glm54"]
-        self.assertEqual(judge["soul"], "# GLM 5.4\n\n## How I work\n只管排障。\n\n## Never\n不推送。")
+        self.assertEqual(judge["soul"], text)  # 名字没改过，标题仍是 GLM 5.4
         (home / "glm54" / "bot.json").write_text(json.dumps({"name": "裁判长"}), encoding="utf-8")
-        self.assertEqual({bot["id"]: bot for bot in catalog.definitions({"bots_root": home})}["glm54"]["soul"], text)
+        self.assertEqual({bot["id"]: bot for bot in catalog.definitions({"bots_root": home})}["glm54"]["soul"], "# 裁判长\n\n" + text.split("\n\n", 1)[1])
         # Words that are only spaces are no words: the shipped ones stand again.
         (home / "glm54" / "SOUL.md").write_text("   \n", encoding="utf-8")
         self.assertEqual(catalog.soul_of({"bots_root": home}, "glm54"), (catalog.soul("glm54"), False))

@@ -332,7 +332,7 @@ class DetailTests(TeamCase):
         detail = botview.item_detail(item, botstore.events(self.db, item["number"]), [], botstore.asks(self.db, status=None), [], BOTS, now=NOW)
         lines = [event["line"] for event in detail["timeline"]]
         self.assertEqual(lines, [
-            "M4 建了这件事", "M4 把它交给了 Qwen", "Qwen 交了报告",
+            "采集建了这件事", "采集把它交给了 Qwen", "Qwen 交了报告",
             "GLM 5.4 裁定：采信 Qwen 和 GLM", "流程没有推送反馈群摘要",
         ])
         self.assertEqual((detail["comments"][0]["who"], detail["comments"][0]["text"]), ("你", "这个客户昨天才建的号"))
@@ -345,7 +345,7 @@ class DetailTests(TeamCase):
         botstore.add_event(self.db, item["number"], "push", {"kind": "bot", "bot": "glm54"}, {"target": "deep", "status": "sent"})
         botstore.set_status(self.db, item["number"], "working", {"kind": "flow"})
         detail = botview.item_detail(botstore.item(self.db, item["number"]), botstore.events(self.db, item["number"]), [], [], [], BOTS, now=NOW)
-        self.assertEqual([event["line"] for event in detail["timeline"]], ["M4 建了这件事", "GLM 5.4 推送了研发群报告", "流程：已计划 → 进行中"])
+        self.assertEqual([event["line"] for event in detail["timeline"]], ["采集建了这件事", "GLM 5.4 推送了研发群报告", "流程：已计划 → 进行中"])
         self.assertEqual((detail["verdict"], detail["drafts"]["errors"], detail["judge"]), (None, [], None))
 
 

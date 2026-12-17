@@ -283,7 +283,7 @@ def _locators() -> tuple[str, ...]:
 
 
 def _scan(db: Path, labels: tuple[str, ...], *, live: bool = False) -> dict[str, Any]:
-    """M4 at work in a group: a screenshot, a scroll, another screenshot."""
+    """The intake at work in a group: the patrol feeding it, an item made."""
     chat = botstore.home_chat_id("m4")
     turn = botstore.create_turn(db, chat, "m4", "intake", origin="automation")
     botstore.claim_turn(db, turn["id"], next(_fake_pids))

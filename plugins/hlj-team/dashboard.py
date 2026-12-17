@@ -37,6 +37,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import botgraph  # noqa: E402
+import botassist  # noqa: E402
 import botgitlab  # noqa: E402
 import botkeys  # noqa: E402
 import botmodel  # noqa: E402
@@ -381,31 +382,35 @@ SOUL_CHARS = 20000
 
 
 def soul_of(bot_id: str) -> tuple[dict[str, Any], int]:
-    """A bot's words, and whether they are its owner's or the ones it ships with."""
+    """A bot's words in both layers: the level's, and its own on top of them when there are any."""
     if _bot(_config(), bot_id) is None:
         return {"ok": False, "error": "没有这个 bot。"}, 404
-    text, mine = catalog.soul_of(_config(), bot_id)
-    return {"ok": True, "soul": text, "overridden": mine}, 200
+    config = _config()
+    text, mine = catalog.soul_of(config, bot_id)
+    return {
+        "ok": True, "soul": text, "overridden": mine,
+        "level": catalog.level_soul(config, bot_id), "own": catalog.own_soul(config, bot_id),
+    }, 200
 
 
 def save_soul(bot_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Write over a bot's words from the page. They are kept in the bot's own folder in the home, so the repository is never touched.
+    """Write the bot's own layer of words from the page, kept in its folder in the home; the repository is never touched.
 
-    An empty text takes the owner's words away: the bot goes back to the ones it ships with. So does a text that is
-    exactly those words: nothing is kept over them, and the page says the bot goes by the shipped ones.
-    A turn already running goes on with the words it started with; the next one starts with these.
+    The level's words stay underneath whatever is written here. An empty text takes the own layer
+    away: the bot goes back to its level's words alone. A turn already running goes on with the
+    words it started with; the next one starts with these.
     """
     config = _config()
     if _bot(config, bot_id) is None:
         return {"ok": False, "error": "没有这个 bot。"}, 404
     text = str(payload.get("soul") or "").strip()
     if len(text) > SOUL_CHARS:
-        return {"ok": False, "error": f"人格太长了，最多 {SOUL_CHARS} 个字符。"}, 200
+        return {"ok": False, "error": f"提示词太长了，最多 {SOUL_CHARS} 个字符。"}, 200
     if text and not text.lstrip().startswith("#"):
-        return {"ok": False, "error": "人格要用 Markdown 写，第一行是它的名字，例如「# GLM 5.4」。"}, 200
-    if text:
-        with suppress(OSError):
-            text = "" if catalog.soul(bot_id).strip() == text else text
+        return {"ok": False, "error": "要用 Markdown 写，第一行起个标题，例如「# 只看支付域的日志」。"}, 200
+    if text and text.strip() == catalog.level_soul(config, bot_id).strip():
+        # 抄一遍层级的话没有意义：当作没写，回到只用层级提示词。
+        text = ""
     path = Path(config["bots_root"]) / bot_id / "SOUL.md"
     try:
         if text:
@@ -415,7 +420,8 @@ def save_soul(bot_id: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int
                 path.unlink()
     except OSError:
         return {"ok": False, "error": "没能写进 bot 的文件夹。"}, 500
-    return {"ok": True, "overridden": bool(text), "soul": catalog.soul_of(_config(), bot_id)[0]}, 200
+    after = catalog.soul_of(_config(), bot_id)
+    return {"ok": True, "overridden": bool(text), "soul": after[0], "own": catalog.own_soul(_config(), bot_id), "level": catalog.level_soul(_config(), bot_id)}, 200
 
 
 def save_uploads(body: bytes, content_type: str) -> tuple[list[str], str | None]:
@@ -590,6 +596,127 @@ def check_outlet_key(way: str, payload: dict[str, Any]) -> tuple[dict[str, Any],
     except botgitlab.GitlabError as exc:
         return {"ok": False, "error": exc.message}, 200
     return {"ok": True, "message": answer["message"]}, 200
+
+
+# ---------------------------------------------------------------- the assistant, and the doors it may use
+
+def save_secret(name: Any, value: str) -> tuple[dict[str, Any], int]:
+    """Keep a secret under a variable the panel itself reads: a provider's key, a group robot's address, a GitLab token.
+
+    The name is judged against the variables this home actually names — nothing
+    else may be written, so the assistant cannot use this door to leave itself
+    a note in the environment. The answer says the name, never the value.
+    """
+    config = _config()
+    wanted = str(name or "").strip()
+    known = {str(spec.get("auth_env") or "") for spec in (config.get("triage_providers") or {}).values()}
+    known |= set(botgraph.WEBHOOK_ENVS) | {botgitlab.TOKEN_ENV}
+    known.discard("")
+    if wanted not in known:
+        return {"ok": False, "error": "这个变量名不属于面板要用的密钥或地址。"}, 200
+    try:
+        clean = botkeys.value_of(value)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 200
+    if wanted in botgraph.WEBHOOK_ENVS:
+        why = _webhook_url(clean)
+        if why:
+            return {"ok": False, "error": why}, 200
+    try:
+        botkeys.save(HOME, wanted, clean)
+    except OSError:
+        return {"ok": False, "error": "没能写进 .env。"}, 500
+    os.environ[wanted] = clean
+    return {"ok": True, "name": wanted, "from_shell": wanted in launcher.SHELL_ENV}, 200
+
+
+def try_provider_key(provider: str, value: str) -> tuple[dict[str, Any], int]:
+    """Whether a pasted key would open one of the provider's models, tried without writing anything anywhere."""
+    config = _config()
+    spec = (config.get("triage_providers") or {}).get(str(provider or "").strip())
+    if not isinstance(spec, dict):
+        return {"ok": False, "error": "没有这个服务商。"}, 200
+    try:
+        clean = botkeys.value_of(value)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 200
+    vendor = botmodels.vendor_named(str(provider or "").strip())
+    model = str(((vendor or {}).get("models") or [{}])[0].get("model") or "")
+    probe = {**config, "values": {**(config.get("values") or {}), str(spec.get("auth_env") or ""): clean}}
+    try:
+        botmodel.complete(probe, {"id": "probe", "name": "probe", "provider": provider, "model": model, "params": {"max_tokens": 1}}, [{"role": "user", "content": "ping"}], timeout=20)
+    except botmodel.ModelError as exc:
+        return {"ok": False, "code": exc.code, "label": _CHECK_LABELS.get(exc.code) or botview.reason(exc.code)}, 200
+    except Exception:  # noqa: BLE001 - whatever the gateway did, the owner gets a word and not a traceback
+        return {"ok": False, "code": "CHECK_FAILED", "label": _CHECK_LABELS["CHECK_FAILED"]}, 200
+    return {"ok": True, "message": "这把密钥能通。"}, 200
+
+
+def _assist_overview() -> dict[str, Any]:
+    """The panel as the assistant should see it: the team, the flow, the doors out, and the newest items."""
+    config = _config()
+    db = _db()
+    listed = []
+    for bot in catalog.definitions(config):
+        shown = bothost.public(bot, None if DEMO else config)
+        listed.append({key: shown.get(key) for key in ("id", "name", "role", "model", "provider", "has_key", "key_name")})
+    items = []
+    if db.exists():
+        rows = botstore.items(db, statuses=botstore.OPEN_STATUSES, limit=20)
+        items = [{"number": row.get("number"), "title": str(row.get("title") or "")[:60], "status": row.get("status"), "type": row.get("task_type")} for row in rows]
+    providers_answer, _status = providers()
+    return {
+        "bots": listed,
+        "edges": botgraph.load(config)["edges"],
+        "outlets": _outlets(config),
+        "waykinds": _way_kinds(config),
+        "providers": providers_answer.get("providers") or [],
+        "items": items,
+    }
+
+
+def _assist_items(status: str) -> dict[str, Any]:
+    """The items, light: enough to talk about progress, not enough to act on here."""
+    db = _db()
+    if not db.exists():
+        return {"ok": True, "items": []}
+    statuses = botstore.OPEN_STATUSES + botstore.CLOSED_STATUSES if status == "all" else botstore.OPEN_STATUSES
+    rows = botstore.items(db, statuses=statuses, limit=50)
+    return {"ok": True, "items": [{"number": row.get("number"), "title": str(row.get("title") or "")[:60], "status": row.get("status"), "type": row.get("task_type")} for row in rows]}
+
+
+def assist_view() -> tuple[dict[str, Any], int]:
+    """What the page opens the assistant with: the model it answers with, and whether its key is there."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    config = _config()
+    chosen = botassist.settings(config)
+    spec = (config.get("triage_providers") or {}).get(chosen["provider"]) or {}
+    status = botkeys.status(config.get("values") or {}, spec.get("auth_env"))
+    return {"ok": True, **chosen, "key_name": str(status.get("key_name") or ""), "has_key": bool(status.get("has_key")), "from_shell": bool(status.get("from_shell"))}, 200
+
+
+def assist_run(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """One exchange with the assistant: the owner's words in, its answer and its deeds out."""
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "想让我做什么，说一句。"}, 200
+    history = payload.get("history")
+    history = history if isinstance(history, list) else []
+    answer, status = botassist.run(_config(), text[:8000], history, {
+        "overview": _assist_overview,
+        "make_bot": make_bot,
+        "save_settings": save_settings,
+        "save_soul": save_soul,
+        "save_secret": save_secret,
+        "try_key": try_provider_key,
+        "list_items": _assist_items,
+    })
+    return answer, status
+
+
+def assist_settings(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    return botassist.save_settings_file(_config(), payload)
 
 
 # ---------------------------------------------------------------- a bot's model and name, and a bot made on the page
@@ -983,6 +1110,9 @@ class Handler(BaseHTTPRequestHandler):
                     bothost.reap(_config())
                 _json(self, state())
                 return
+            if path == "/api/assist":
+                _json(self, *assist_view())
+                return
             if path == "/api/health":
                 _json(self, {"ok": True, "source": "demo" if DEMO else "live", "home": None if DEMO else str(HOME), "port": PORT})
                 return
@@ -1097,6 +1227,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/chats":
                 answer, status = post_chat(payload)
                 _json(self, answer, status)
+                return
+            if path == "/api/assist":
+                _json(self, *assist_run(payload))
+                return
+            if path == "/api/assist/settings":
+                _json(self, *assist_settings(payload))
                 return
             if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "key":
                 _json(self, *save_key(parts[2], payload))

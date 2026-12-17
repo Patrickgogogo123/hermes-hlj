@@ -230,6 +230,27 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .sheet-head .sub{font-size:12px;line-height:16px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tag{display:inline-block;margin-left:8px;padding:1px 7px;border:1px solid var(--line-strong);border-radius:999px;font:600 11px/16px var(--mono);color:var(--muted);vertical-align:1px}
 .sheet-body{flex:1;min-height:0;overflow:hidden auto;padding:14px 16px 28px}
+/* ---- the assistant: a floating window in the corner, called by a labelled pill */
+.assist-fab{position:fixed;right:20px;bottom:20px;z-index:33;display:inline-flex;align-items:center;gap:8px;height:46px;padding:0 18px;border:0;border-radius:999px;background:var(--accent);color:var(--accent-fg);font:650 14px var(--font);cursor:pointer;box-shadow:0 6px 20px rgba(23,60,52,.28)}
+.assist-fab .icon{width:16px;height:16px}
+.assist-fab:hover{filter:brightness(1.05)}
+.assist{position:fixed;right:20px;bottom:78px;z-index:34;width:min(400px,calc(100vw - 40px));height:min(600px,calc(100vh - 130px));display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line-strong);border-radius:16px;box-shadow:var(--shadow-lg);overflow:hidden;opacity:0;visibility:hidden;transform:translateY(14px) scale(.98);transform-origin:bottom right;transition:opacity .18s ease-out,transform .18s ease-out,visibility 0s linear .18s}
+.assist.open{opacity:1;visibility:visible;transform:none;transition:opacity .18s ease-out,transform .18s ease-out}
+.assist-head{flex:none;display:flex;align-items:center;gap:10px;padding:12px 12px 12px 16px;border-bottom:1px solid var(--line);background:var(--raised)}
+.assist-head .name{flex:1;min-width:0;font-size:15px;font-weight:650}
+.assist-log{flex:1;min-height:0;overflow:hidden auto;padding:14px 16px 10px;display:flex;flex-direction:column;gap:10px}
+.assist-line{max-width:92%;padding:9px 12px;border-radius:14px;font-size:13.5px;line-height:1.55;overflow-wrap:anywhere}
+.assist-line.me{align-self:flex-end;background:var(--accent-soft);color:var(--ink);border-bottom-right-radius:5px}
+.assist-line.bot{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-bottom-left-radius:5px}
+.assist-line.bot.err{border-color:color-mix(in srgb,var(--fail) 55%,transparent);color:var(--fail)}
+.assist-line .assist-acts{margin-top:7px;padding-top:7px;border-top:1px dashed var(--line);display:flex;flex-direction:column;gap:3px}
+.assist-line .assist-acts span{font-size:12px;color:var(--success)}
+.assist-line .assist-acts span::before{content:'· ';font-weight:700}
+.assist-hint{align-self:center;font-size:12px;color:var(--muted)}
+.assist-input{flex:none;display:flex;gap:8px;align-items:flex-end;padding:10px 14px 14px;border-top:1px solid var(--line);background:var(--bg)}
+.assist-input textarea{flex:1;min-height:44px;max-height:120px;resize:none;padding:8px 10px;border:1px solid var(--input);border-radius:12px;background:var(--bg);color:var(--ink);font:13.5px/1.5 inherit}
+.assist-input .button{height:38px;padding:0 14px}
+.assist-input .button[disabled]{opacity:.55;cursor:default}
 .auto{margin:0 0 14px;padding:11px 12px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
 .auto .aline{font-size:13px;font-weight:650}
 .auto .ameta{margin-top:2px;font-size:12px;line-height:1.5;color:var(--muted)}
@@ -439,6 +460,12 @@ button:disabled{cursor:not-allowed;opacity:.45}
   <section id="main" class="main" aria-label="内容"></section>
 </main>
 <aside id="sheet" class="sheet" aria-label="bot 之间的对话"></aside>
+<button id="assist-fab" type="button" class="assist-fab" data-act="assist" aria-expanded="false" aria-controls="assist" title="AI 助手：说要做什么，它替你在面板上动手"><svg class="icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8v2.4M8 11.8v2.4M1.8 8h2.4M11.8 8h2.4M3.6 3.6l1.7 1.7M10.7 10.7l1.7 1.7M12.4 3.6l-1.7 1.7M5.3 10.7l-1.7 1.7"/><circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none"/></svg>AI 助手</button>
+<aside id="assist" class="assist" aria-label="AI 助手">
+  <header class="assist-head"><div class="name">AI 助手<span id="assist-model" class="tag" hidden></span></div><button type="button" class="icon-button" data-act="assist-close" aria-label="关闭助手"><svg class="icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></header>
+  <div id="assist-log" class="assist-log"></div>
+  <div class="assist-input"><textarea id="assist-text" rows="2" placeholder="想做什么？比如：建一个定位 bot，用智谱的 glm-5.3-flash；或者：再配一个群消息出口"></textarea><button id="assist-send" type="button" class="button" data-act="assist-send">发送</button></div>
+</aside>
 <div id="scrim"></div>
 <div id="overlay" class="overlay" hidden></div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
@@ -882,6 +909,9 @@ async function doAct(name){
   if(name==='key-open'){if(S.settings)showKey(S.settings.id);return;}
   if(name==='settings-save'){await saveSettings();return;}
   if(name==='home'){goHome();return;}
+  if(name==='assist'){assistToggle();return;}
+  if(name==='assist-close'){assistToggle(false);return;}
+  if(name==='assist-send'){await assistSend();return;}
   if(name==='tour'){tourStart();return;}
   if(name==='tour-skip'){tourEnd('跳过了。随时点右上角「初次使用」再看。');return;}
   if(name==='tour-prev'){tourShow(tour.i-1);return;}
@@ -911,6 +941,64 @@ async function doAct(name){
   if(name==='cancel'){askCancel();return;}
   if(name==='cancel-yes'){closeOverlay();await closeItem('cancel');return;}
   if(name==='retry-item'){await act(async()=>{const out=await api('/api/items/'+S.item+'/retry',POST);if(out&&out.ok){S.itemSig='';status('已经重新派出去了。');}return out;});return;}
+}
+// ---- the assistant: it answers in words and, through the same doors the page uses, it acts
+const ASSIST_STORE='hlj-assist';
+const assist={open:false,busy:false,hist:[]};
+function assistLoad(){let kept=[];try{const raw=JSON.parse(localStorage.getItem(ASSIST_STORE)||'[]');if(Array.isArray(raw))kept=raw;}catch(_){ }
+  assist.hist=kept.filter(e=>e&&typeof e.text==='string'&&String(e.text).trim()&&(e.role==='user'||e.role==='assistant')).slice(-40);}
+function assistSave(){try{localStorage.setItem(ASSIST_STORE,JSON.stringify(assist.hist.slice(-40)));}catch(_){ }}
+function assistToggle(open){
+  const next=open===undefined?!assist.open:!!open;
+  const pane=$('#assist'),btn=$('#assist-fab');
+  if(next===false){if(!assist.open)return;assist.open=false;pane.classList.remove('open');if(btn)btn.setAttribute('aria-expanded','false');return;}
+  if(assist.open)return;
+  assist.open=true;pane.classList.add('open');if(btn)btn.setAttribute('aria-expanded','true');assistGreet();assistRender();const box=$('#assist-text');if(box)box.focus();
+}
+// The first time it opens, it says who it is; afterwards the talk itself is the greeting.
+async function assistGreet(){
+  if(assist.hist.length)return;
+  const d=await api('/api/assist');
+  const tag=$('#assist-model');
+  if(d&&d.ok&&d.model){if(tag){tag.hidden=false;tag.textContent=d.model;}}
+  else if(d&&!d.ok&&d.error){if(tag){tag.hidden=false;tag.textContent='未配置';}}
+  assist.hist.push({role:'assistant',text:'我是面板的助手。说要做什么就行——建 bot、换模型、加群消息出口、配密钥、连线都行；缺什么我会问你。'});
+  assistSave();
+}
+function assistLine(entry){
+  if(entry.role==='user')return '<div class="assist-line me">'+esc(entry.text)+'</div>';
+  const cls='assist-line bot'+(entry.err?' err':'');
+  const body=entry.err?esc(entry.text):md(entry.text);
+  const acts=Array.isArray(entry.actions)&&entry.actions.length?'<div class="assist-acts">'+entry.actions.map(a=>'<span>'+esc(a)+'</span>').join('')+'</div>':'';
+  return '<div class="'+cls+'">'+body+acts+'</div>';
+}
+function assistRender(){
+  const log=$('#assist-log');if(!log)return;
+  log.innerHTML=assist.hist.length?assist.hist.map(assistLine).join(''):'<div class="assist-hint">说要做什么就行，我来动手。</div>';
+  log.scrollTop=log.scrollHeight;
+  const send=$('#assist-send');if(send)send.disabled=assist.busy;
+}
+async function assistSend(){
+  const box=$('#assist-text'),text=String((box&&box.value)||'').trim();
+  if(!text||assist.busy)return;
+  if(isDemo()){status('演示模式只用来查看，助手动不了手。',true);return;}
+  status('');box.value='';
+  assist.hist.push({role:'user',text});
+  assist.busy=true;assistRender();
+  const history=assist.hist.slice(0,-1).slice(-16).map(e=>({role:e.role,text:e.text}));
+  try{
+    const out=await api('/api/assist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,history})});
+    if(out&&out.ok){
+      const reply=String(out.reply||'').trim();
+      assist.hist.push({role:'assistant',text:reply||'(它没说话，但可能动了手。)',actions:out.actions||[]});
+    }else{
+      assist.hist.push({role:'assistant',text:String((out&&out.error)||'助手没能答上来。'),err:true});
+    }
+  }catch(e){
+    assist.hist.push({role:'assistant',text:e.message||'连不上面板。',err:true});
+  }finally{
+    assist.busy=false;assistSave();assistRender();
+  }
 }
 // Closing a dialog takes with it every word typed into it: a key above all.
 function closeOverlay(){$('#overlay').hidden=true;$('#overlay').innerHTML='';S.keyBot=null;S.settings=null;S.add=null;S.pick=null;S.outlet=null;}
@@ -1065,7 +1153,7 @@ async function showSettings(id){
   if(!bot&&outletOf(botId)){showOutlet(botId);return;}
   if(!bot)return;
   const [info,cfg,list,choice,words]=await Promise.all([api('/api/bots/'+encodeURIComponent(botId)+'/key'),api('/api/bots/'+encodeURIComponent(botId)+'/settings'),providers(),api('/api/models'),api('/api/bots/'+encodeURIComponent(botId)+'/soul')]);
-  const soul=words&&words.ok?words:{soul:bot.soul||'',overridden:false};
+  const soul=words&&words.ok?words:{level:bot.soul||'',own:'',overridden:false};
   const key=info&&info.ok?info:{},editable=!!(cfg&&cfg.ok&&list.length>0&&!isDemo()),locked=editable?'':' disabled';
   S.settings={id:botId,name:bot.name,role:bot.role,defaults:(cfg&&cfg.ok&&cfg.defaults)||{},node:JSON.stringify(flowNode(botId)||null)};S.pick=pickOpen('set',choice,cfg&&cfg.ok?cfg.model:'',editable,cfg&&cfg.vendor);
   $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header>'+avatar(bot,'')+'<h2 id="settings-title">'+esc(bot.name)+' 的设置</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
@@ -1080,10 +1168,11 @@ async function showSettings(id){
     '<p class="kresult" id="set-preview"></p>'+
     '<label class="field">名字（留空就跟模型走）<input class="text" id="set-name" value="'+esc(cfg.name)+'" maxlength="80" placeholder="自动"'+locked+'></label>'+
     typeChecks('set-type',takesOf(bot),locked,'接哪几类事项（不勾就是都接）')+
-    '<details class="note" id="soul-box"><summary class="link">它的人格（SOUL）'+(soul.overridden?'：你改过':'：仓库自带')+'</summary>'+
-      '<p style="margin-top:8px">它怎么干活、从不做什么，都写在这里。第一行是它的名字，跟着上面设置的名字走。保存后，它的下一轮就用新的。</p>'+
-      '<textarea class="soul" id="set-soul" rows="12" spellcheck="false" aria-label="人格"'+locked+'>'+esc(soul.soul||'')+'</textarea>'+
-      (editable?'<div class="macts"><button type="button" class="button" data-act="soul-reset">恢复自带的</button><button type="button" class="button primary" data-act="soul-save">保存人格</button></div>':'')+
+    '<details class="note" id="soul-box"><summary class="link">它的提示词（两级）'+(soul.overridden?'：层级 + 自己的守则':'：只用层级定位词')+'</summary>'+
+      '<p style="margin-top:8px">它听到的话是两层叠加：第一层是<b>这一级的定位词</b>（同层的 bot 共用，由角色决定，写在这里仅供阅读）；第二层是<b>它自己的守则</b>（只管它一个，叠在层级之上，留空就只用层级提示词）。保存后，它的下一轮就用新的。</p>'+
+      '<details class="note"><summary class="link">第一层 · 这一级的定位词（只读）</summary><pre class="soul" style="white-space:pre-wrap;color:var(--muted)" aria-label="层级提示词">'+esc(soul.level||'')+'</pre></details>'+
+      '<textarea class="soul" id="set-soul" rows="10" spellcheck="false" aria-label="自己的提示词" placeholder="第二层 · 它自己的守则（Markdown，留空 = 只用层级提示词）"'+locked+'>'+esc(soul.own||'')+'</textarea>'+
+      (editable?'<div class="macts"><button type="button" class="button" data-act="soul-reset">清掉自己的守则</button><button type="button" class="button primary" data-act="soul-save">保存提示词</button></div>':'')+
     '</details>'+
     '</div>'+
     '<div data-pane="adv" hidden>'+paramsFields(cfg&&cfg.ok?cfg:null,locked)+'</div>'+
@@ -1111,7 +1200,8 @@ function paramsFields(cfg,locked){
     (locked?'':'<div class="macts"><button type="button" class="button" data-act="params-reset">恢复该角色的默认参数</button></div>')+
     '<dl><dt>单步预算</dt><dd>每个 bot 一步最长 <span class="mono">HLJ_BOT_TIMEOUT</span> 秒、最多 <span class="mono">HLJ_BOT_MAX_STEPS</span> 步，收尾写报告另有 <span class="mono">HLJ_BOT_WRAP_SECONDS</span> 秒；这是全局设置，在 .env 里调，不按 bot 单独设。</dd></dl>';
 }
-// The words a bot lives by are kept in its own folder in the home; an empty text takes them away, and the shipped ones return.
+// The words a bot lives by are two layers: the level's read-only above, its own kept in its home folder below.
+// An empty own layer takes it away, and the level's words alone speak.
 async function saveSoul(reset){
   if(S.busy||!S.settings)return;
   const id=S.settings.id,box=$('#set-soul'),text=reset?'':String((box||{}).value||'');
@@ -1119,9 +1209,9 @@ async function saveSoul(reset){
   try{
     const r=await api('/api/bots/'+encodeURIComponent(id)+'/soul',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({soul:text})});
     if(!r||!r.ok)throw new Error((r&&r.error)||'没有保存成功');
-    if(box)box.value=r.soul||'';
-    const summary=$('#soul-box summary');if(summary)summary.textContent='它的人格（SOUL）：'+(r.overridden?'你改过':'仓库自带');
-    status(r.overridden?'人格已保存，它的下一轮就用新的。':'已恢复仓库自带的人格。');
+    if(box)box.value=r.own||'';
+    const summary=$('#soul-box summary');if(summary)summary.textContent='它的提示词（两级）：'+(r.overridden?'层级 + 自己的守则':'只用层级定位词');
+    status(r.overridden?'提示词已保存，它的下一轮就用新的。':'已清掉自己的守则，只用层级定位词。');
     S.flowSig='';if(S.sheet===id){S.sheetSig='';refreshAuto(id);}
   }catch(e){status((e.message||'没有保存成功')+'。',true);}
   finally{S.busy=false;}
@@ -1167,7 +1257,7 @@ async function saveSettings(){
   }catch(e){const out=$('#set-preview');if(out){out.className='kresult bad';out.textContent=(e.message||'没有保存成功')+'。';}else status(e.message||'没有保存成功',true);}
   finally{S.busy=false;tick();}
 }
-const ROLE_HINT={intake:'读到反馈，把一件事建成事项，派给下游',locator:'查日志、查数仓、读代码，交一份自己的报告',judge:'对照上游交来的报告裁定，按事项的类型交出结论和两段稿子',fixer:'在工作副本里改代码，交出修复；出厂只接排障'};
+const ROLE_HINT={intake:'收下巡检贴来的群消息（你也可以直接贴），建成事项派给下游',locator:'查日志、查数仓、读代码，交一份自己的报告',judge:'对照上游交来的报告裁定，按事项的类型交出结论和两段稿子',fixer:'在工作副本里改代码，交出修复；出厂只接排障'};
 const ROLE_ORDER=['intake','locator','judge','fixer'];
 // The kinds of item a node may be said to take, as checkboxes: a dialog reads them back under one name.
 function typeChecks(name,taken,locked,legend){
@@ -1508,7 +1598,7 @@ async function tick(){
 // 新手指引按「职责带」讲，不点名任何 bot：每条带上实际站着谁，聚光灯就圈住谁。
 // 引导开始时先回到流程总览（goHome），再按流程上真实存在的带生成步骤。
 const LANE_TEXT={
-  intake:'这一带是入口：把同事反馈里的问题切成事项，派给下游。反馈直接在入口 bot 的聊天里贴给它就行。',
+  intake:'这一带是入口：把同事反馈里的问题切成事项，派给下游。群里的消息由面板外的巡检用 computer use 读回来、贴进入口 bot 的聊天；你自己也可以直接在它的聊天里贴。',
   locator:'这一带是定位员：各自独立查日志、查数仓、读代码，互不通气地交自己的报告。',
   judge:'这一带是裁定：对照上面的报告定结论，按事项的类型把事情交给出口，并写好给同事和研发的稿子。',
   fixer:'这一带是修复：在为事项开好的工作副本里改代码，交出修复；建 MR 时会带上这些改动。',
@@ -1537,8 +1627,15 @@ function tourCardHtml(step,i){
 function tourPlace(){
   const step=TOUR[tour.i],spot=document.getElementById('tour-spot'),card=document.getElementById('tour-card');if(!spot||!card)return;
   const el=step.sel&&document.querySelector(step.sel),pad=8;
+  if(el&&el.scrollIntoView){
+    // 目标没在画面里就先滚到正中：引导的框必须框住看得见的东西。
+    try{el.scrollIntoView({block:'center',inline:'center'});}catch(_){el.scrollIntoView();}
+  }
   let r=el?el.getBoundingClientRect():{left:innerWidth/2-190,top:innerHeight/2-90,width:380,height:200};
   r={left:Math.max(6,r.left-pad),top:Math.max(6,r.top-pad),width:r.width+pad*2,height:r.height+pad*2};
+  // 比画面还高的目标（比如整条侧栏）框不全：把框收进画面里。
+  if(r.top+r.height>innerHeight-6)r.height=Math.max(40,innerHeight-6-r.top);
+  if(r.left+r.width>innerWidth-6)r.width=Math.max(40,innerWidth-6-r.left);
   spot.style.left=r.left+'px';spot.style.top=r.top+'px';spot.style.width=r.width+'px';spot.style.height=r.height+'px';
   const cw=Math.min(380,innerWidth*.86);let cx=r.left,cy=r.bottom+12;
   if(cx+cw>innerWidth-10)cx=innerWidth-10-cw;
@@ -1554,13 +1651,21 @@ function tourShow(i){
   let card=document.getElementById('tour-card');
   if(!card){card=document.createElement('div');card.id='tour-card';card.className='tour-card';document.body.appendChild(card);}
   card.outerHTML=tourCardHtml(TOUR[tour.i],tour.i);
+  // 滚动对齐后再量一次：scrollIntoView 触发的滚动事件本身就是异步的。
   tourPlace();
+  requestAnimationFrame(()=>{if(tour.on)tourPlace();});
 }
 function tourStart(){
-  // 先回到流程总览：引导的每一步都指向流程页上真实存在的带和卡片。
-  goHome();
+  // 先回到流程总览：引导的每一步都指向流程页上真实存在的带和卡片。不管此刻在看事项详情、
+  // bot 对话还是设置弹窗，都先收掉，等流程真的画出来了再落第一步的框。
+  closeOverlay();closePanes();if(S.sheet)closeSheet();
+  S.editing=false;S.sel=null;S.view='flow';S.item=null;S.itemData=null;S.flowSig='';S.mainKey='';
+  renderSide(true);renderMain();window.scrollTo(0,0);
+  const f=document.getElementById('flow');if(f)f.scrollTop=0;
   TOUR=tourSteps();
   tour.on=true;localStorage.setItem('hlj-tour','seen');tourShow(0);
+  // 流程是当帧画出来的，但浏览器要再走一帧才把卡片摆到位：第二帧再校一次位置。
+  requestAnimationFrame(()=>{requestAnimationFrame(()=>{if(tour.on)tourPlace();});});
   window.addEventListener('resize',tourPlace);document.addEventListener('scroll',tourPlace,true);
 }
 function tourEnd(note){
@@ -1637,10 +1742,10 @@ document.addEventListener('toggle',e=>{if(e.target.classList&&e.target.classList
 document.addEventListener('scroll',e=>{if(e.target.id==='sheet-body')S.sheetScroll=e.target.scrollTop;},true);
 $('#overlay').addEventListener('keydown',e=>{if(e.key==='Escape'){closeOverlay();}});
 // An Enter that confirms a candidate in a Chinese input method is not the Enter that sends.
-document.addEventListener('keydown',e=>{if(e.key!=='Enter'||e.shiftKey||e.isComposing)return;if(e.target.id==='say-text'){e.preventDefault();sendSay();}else if(e.target.id==='key-value'){e.preventDefault();keySave();}else if(e.target.id==='outlet-secret'){e.preventDefault();outletKey(true);}});
+document.addEventListener('keydown',e=>{if(e.key!=='Enter'||e.shiftKey||e.isComposing)return;if(e.target.id==='say-text'){e.preventDefault();sendSay();}else if(e.target.id==='key-value'){e.preventDefault();keySave();}else if(e.target.id==='outlet-secret'){e.preventDefault();outletKey(true);}else if(e.target.id==='assist-text'){e.preventDefault();assistSend();}});
 document.addEventListener('keydown',e=>{
   if(e.key==='Home'&&!e.shiftKey&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&!/INPUT|TEXTAREA|SELECT/.test((e.target.tagName||''))){e.preventDefault();goHome();return;}
-  if(e.key!=='Escape')return;if(tour.on){tourEnd('跳过了。随时点右上角「初次使用」再看。');}else if(!$('#overlay').hidden){closeOverlay();}else if(S.sheet){closeSheet();}else if(S.editing&&S.sel){S.sel=null;S.flowSig='';renderFlow();}else closePanes();});
+  if(e.key!=='Escape')return;if(tour.on){tourEnd('跳过了。随时点右上角「初次使用」再看。');}else if(!$('#overlay').hidden){closeOverlay();}else if(assist.open){assistToggle(false);}else if(S.sheet){closeSheet();}else if(S.editing&&S.sel){S.sel=null;S.flowSig='';renderFlow();}else closePanes();});
 // The delete key takes away whatever is selected while the flow is edited: a line at once, a card after it is asked.
 document.addEventListener('keydown',e=>{
   if(!S.editing||S.gesture||!S.sel||(e.key!=='Delete'&&e.key!=='Backspace'))return;
@@ -1657,6 +1762,7 @@ function paintTheme(){const dark=document.documentElement.dataset.theme==='dark'
 function init(){
   try{const saved=localStorage.getItem('hlj-theme');if(saved)document.documentElement.dataset.theme=saved;}catch(_){ }
   paintTheme();$('#side-toggle').innerHTML=icon('menu');
+  assistLoad();
   renderTop();renderSide(true);renderMain();tick();setInterval(tick,1000);setInterval(updateElapsed,1000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick();});
   const main=$('#main');

@@ -29,8 +29,9 @@ TASK_TYPES = ("debug", "consultation", "requirement")
 # A bot that says "types" takes only those kinds of item; one that says nothing takes them all.
 BOTS: tuple[dict[str, Any], ...] = (
     {
-        "id": "m4", "name": "M4", "role": "intake", "model": "MiniMax-M4", "provider": "minimax", "params": {},
-        "color": "#f8cfa8", "purpose": "在无影云里扫两个反馈群，切成事项并派出去",
+        # 名字跟角色走，不跟模型走：采集分发和 MiniMax M4 没有关系，换了模型它还是采集。
+        "id": "m4", "name": "采集", "role": "intake", "model": "MiniMax-M4", "provider": "minimax", "params": {},
+        "color": "#f8cfa8", "purpose": "收下巡检贴进来的反馈群消息，切成事项派下去",
     },
     {
         "id": "qwen", "name": "Qwen", "role": "locator", "model": "MiniMax-M3.1-Flash", "provider": "minimax",
@@ -128,23 +129,39 @@ def soul(bot_id: str) -> str:
     return (HERE / bot_id / "SOUL.md").read_text(encoding="utf-8").strip()
 
 
-def soul_of(config: Mapping[str, Any] | None, bot_id: str) -> tuple[str, bool]:
-    """The bot's words, and whether they are its owner's: what was written over the shipped ones in its home, else the shipped ones.
+# The words a bot's owner writes for it alone sit under this heading, on top of the level's own words.
+OWN_HEADING = "## 你自己的守则"
 
-    A bot made on the page ships with the words of the part it plays, under its own name.
+
+def own_soul(config: Mapping[str, Any] | None, bot_id: str) -> str:
+    """The words this one bot was given in its home folder: "" when its owner wrote none.
+
+    This layer is additive by design: the level's words always speak first.
     """
     try:
-        text = (Path(config["bots_root"]) / bot_id / "SOUL.md").read_text(encoding="utf-8").strip() if config else ""
+        return (Path(config["bots_root"]) / bot_id / "SOUL.md").read_text(encoding="utf-8").strip()
     except (OSError, KeyError, TypeError):
-        text = ""
-    if text:
-        return text, True
+        return ""
+
+
+def level_soul(config: Mapping[str, Any] | None, bot_id: str) -> str:
+    """The level's words: what ships for this bot, or — for one made on the page — for the part it plays."""
     try:
-        return soul(bot_id), False
+        return soul(bot_id)
     except OSError:
-        pass  # not one of the bots that ship: what it goes by is read from its own folder
+        pass  # not one of the bots that ship: its part's words are read from its own folder
     made = _made(saved_of(config, bot_id), bot_id, dict((config or {}).get("values") or {}))
-    return (str(made["soul"]), False) if made else ("", False)
+    return (str(made["soul"]) if made else "")
+
+
+def soul_of(config: Mapping[str, Any] | None, bot_id: str) -> tuple[str, bool]:
+    """The words the bot runs on: the level's, and — when its owner wrote some — its own underneath them.
+
+    Two layers on purpose: every bot of a level shares the level's 定位词, and each bot may add
+    rules of its own on top. The second value says whether an own layer exists.
+    """
+    base, own = level_soul(config, bot_id), own_soul(config, bot_id)
+    return (base + "\n\n" + OWN_HEADING + "\n\n" + own, True) if own else (base, False)
 
 
 def _titled(text: str, name: str) -> str:

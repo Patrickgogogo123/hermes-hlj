@@ -698,7 +698,7 @@ class DrawnFlowTests(Case):
         self.assertEqual(self.dispatch(number), [])
         item = botstore.item(self.db, number)
         self.assertEqual((item["status"], botstore.links(self.db, number=number)), ("needs_you", []))
-        self.assertIn("M4 的下面没有接别的 bot，这件事派不出去", item["wait_event"])
+        self.assertIn("的下面没有接别的 bot，这件事派不出去", item["wait_event"])
 
     def test_a_bot_that_is_gone_stops_the_item_with_its_owner(self):
         botkeys.write_json(

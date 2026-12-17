@@ -357,7 +357,7 @@ class SideTest(PanelCase):
         # A bot's chat opens empty before anything was ever said in it.
         code, chat = self.panel.get("/api/chats/home-m4")
         self.assertEqual((code, chat["blocks"], chat["live_turn"]), (200, [], None))
-        self.assertEqual((chat["chat"]["id"], chat["chat"]["unread"], chat["bot"]["name"], chat["avatar_src"]), ("home-m4", 0, "M4", "/api/avatars/m4"))
+        self.assertEqual((chat["chat"]["id"], chat["chat"]["unread"], chat["bot"]["name"], chat["avatar_src"]), ("home-m4", 0, "采集", "/api/avatars/m4"))
         code, health = self.panel.get("/api/health")
         self.assertEqual((code, health["ok"], health["source"], health["home"]), (200, True, "live", str(self.home.home)))
 
@@ -380,7 +380,7 @@ class SideTest(PanelCase):
         self.home.item("付款页提示开户行不存在")
         botstore.put_automation(self.home.bots_db, "scan", "m4", "扫群", 120, "09:00", "21:00", "扫一下两个群", enabled=False)
         code, view = self.panel.get("/api/bots/m4")
-        self.assertEqual((code, view["bot"]["name"], view["bot"]["role"], view["bot"]["model"]), (200, "M4", "intake", "MiniMax-M4"))
+        self.assertEqual((code, view["bot"]["name"], view["bot"]["role"], view["bot"]["model"]), (200, "采集", "intake", "MiniMax-M4"))
         # The key is named, and whether it is there; its value never leaves the process.
         self.assertEqual(set(view["bot"]), {"id", "name", "role", "model", "provider", "color", "avatar", "purpose", "soul", "home", "key_name", "has_key", "types"})
         # Which kinds of item it takes is said too: nothing for a bot that takes them all, the kinds for one that takes some.
@@ -616,7 +616,7 @@ class ItemTest(PanelCase):
         self.assertEqual((botstore.ask(self.home.bots_db, ask["id"])["status"], botstore.item(self.home.bots_db, item["number"])["status"]), ("superseded", "done"))
         view = self.panel.get(f"/api/items/{item['number']}")[1]
         self.assertEqual((view["status_label"], view["close_note"], view["asks"]), ("已完成", "你标记为已完成", []))
-        self.assertEqual([line["line"] for line in view["timeline"]], ["M4 建了这件事", "DS：已计划 → 需要你", "你：需要你 → 已完成（你标记为已完成）"])
+        self.assertEqual([line["line"] for line in view["timeline"]], ["采集建了这件事", "DS：已计划 → 需要你", "你：需要你 → 已完成（你标记为已完成）"])
         # Nothing runs for a turn that was cancelled before it started.
         self.assertEqual(list((self.home.home / "hlj-team" / "logs").glob("bot-*.log")), [])
         other = self.home.item("重复的反馈")
@@ -629,9 +629,9 @@ class ItemTest(PanelCase):
         item = self.home.item("订单 tab 显示为空", "楼高：订单 tab 是空的", group="门店新系统-反馈群", reporter="楼高", happened_at="11:20 左右")
         view = self.panel.get(f"/api/items/{item['number']}")[1]
         self.assertEqual((view["number"], view["title"], view["description"], view["status_label"]), (1, "订单 tab 显示为空", "楼高：订单 tab 是空的", "已计划"))
-        self.assertEqual((view["reporter"], view["group_name"], view["happened_at"], view["owner_name"]), ("楼高", "门店新系统-反馈群", "11:20 左右", "M4"))
+        self.assertEqual((view["reporter"], view["group_name"], view["happened_at"], view["owner_name"]), ("楼高", "门店新系统-反馈群", "11:20 左右", "采集"))
         self.assertEqual((view["reports"], view["judge"], view["verdict"], view["asks"]), ([], None, None, []))
-        self.assertEqual([(line["who"], line["line"]) for line in view["timeline"]], [("M4", "M4 建了这件事")])
+        self.assertEqual([(line["who"], line["line"]) for line in view["timeline"]], [("采集", "采集建了这件事")])
         listing = self.panel.get("/api/state")[1]["items"]
         self.assertEqual([(row["number"], row["stage"], row["group"]) for row in listing], [(1, "等采集派发", "planned")])
 
@@ -729,7 +729,7 @@ class SecretTest(PanelCase):
         # The bot whose key is missing is named; whether this machine can query logs is not this test's to say.
         self.assertEqual((ready["ready"], ready["problems"], ready["push"]), (True, [], "auto"))
         # The ways out on the flow each say what they still need, by the name of the variable, never its value.
-        self.assertEqual([warning for warning in ready["warnings"] if "日志查询密钥" not in warning], ["没有密钥、暂时不能干活的有：M4、Qwen、DS", "没有代码快照，定位 bot 只能依据日志", "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
+        self.assertEqual([warning for warning in ready["warnings"] if "日志查询密钥" not in warning], ["没有密钥、暂时不能干活的有：采集、Qwen、DS", "没有代码快照，定位 bot 只能依据日志", "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
         logs = list((self.home.home / "hlj-team" / "logs").glob("bot-*.log"))
         self.assertEqual(len(logs), 1)
         self.assertNotIn(secret, logs[0].read_text(encoding="utf-8"))
@@ -1227,7 +1227,7 @@ class KindTest(PanelCase):
         self.assertEqual((code, answer), (200, {"ok": True, "item": number, "task_type": "consultation", "state": {}}))
         view = self.panel.get(f"/api/items/{number}")[1]
         self.assertEqual((view["task_type"], view["task_label"]), ("consultation", "使用咨询"))
-        self.assertEqual([line["line"] for line in view["timeline"]], ["M4 建了这件事", "你：排障 → 使用咨询（改了类型）"])
+        self.assertEqual([line["line"] for line in view["timeline"]], ["采集建了这件事", "你：排障 → 使用咨询（改了类型）"])
         # Saying the kind it already is changes nothing; what is not a kind is refused.
         self.assertEqual(self.panel.post(f"/api/items/{number}/type", {"task_type": "consultation"})[1]["state"], {})
         self.assertEqual(len(self.panel.get(f"/api/items/{number}")[1]["timeline"]), 2)
@@ -1285,51 +1285,62 @@ class KindTest(PanelCase):
 
 
 class SoulTest(PanelCase):
-    """A bot's words: read on the page, and written over there without the repository being touched."""
+    """A bot's words are two layers: the level's shared 定位词, and its own rules on top, written from the page."""
 
     def setUp(self) -> None:
         super().setUp()
         self.panel = self.use_panel()
         self.shipped = dashboard.catalog.soul("glm54")
+        self.heading = dashboard.catalog.OWN_HEADING
 
     def test_a_bot_s_words_are_read_and_may_be_written_over_from_the_page(self) -> None:
         code, answer = self.panel.get("/api/bots/glm54/soul")
-        self.assertEqual((code, answer), (200, {"ok": True, "soul": self.shipped, "overridden": False}))
-        words = "# 裁判长\n\n## How I work\n只管排障类事项，写清根因和位置。\n\n## Never\n- 不推送任何消息到群里。"
-        code, answer = self.panel.post("/api/bots/glm54/soul", {"soul": words})
-        self.assertEqual((code, answer), (200, {"ok": True, "overridden": True, "soul": words}))
+        self.assertEqual((code, answer["ok"], answer["overridden"]), (200, True, False))
+        self.assertEqual((answer["soul"], answer["level"], answer["own"]), (self.shipped, self.shipped, ""))
+        own = "# 只看支付域\n\n## How I work\n只管排障类事项，写清根因和位置。\n\n## Never\n- 不推送任何消息到群里。"
+        code, answer = self.panel.post("/api/bots/glm54/soul", {"soul": own})
+        self.assertEqual((code, answer["ok"], answer["overridden"], answer["own"]), (200, True, True, own))
+        # What runs is the level's words with the own ones underneath, under the level's own heading.
+        combined = self.shipped + "\n\n" + self.heading + "\n\n" + own
+        self.assertEqual(answer["soul"], combined)
         path = Path(self.home.bot_config()["bots_root"]) / "glm54" / "SOUL.md"
-        self.assertEqual((path.read_text(encoding="utf-8"), path.stat().st_mode & 0o777), (words + "\n", 0o600))
-        # From now on it goes by them, under the name it goes by; the page reads the same words back.
+        self.assertEqual((path.read_text(encoding="utf-8"), path.stat().st_mode & 0o777), (own + "\n", 0o600))
+        # The page reads both layers back, and the definitions the engine runs on carry the same combination.
+        read_back = self.panel.get("/api/bots/glm54/soul")[1]
+        self.assertEqual((read_back["own"], read_back["soul"]), (own, combined))
         bots = {bot["id"]: bot for bot in dashboard.catalog.definitions(self.home.bot_config())}
-        self.assertEqual(bots["glm54"]["soul"], "# GLM 5.4\n\n## How I work\n只管排障类事项，写清根因和位置。\n\n## Never\n- 不推送任何消息到群里。")
-        self.assertEqual(self.panel.get("/api/bots/glm54/soul")[1], {"ok": True, "soul": words, "overridden": True})
-        # An empty text takes the owner's words away, and the shipped ones stand again.
+        self.assertEqual(bots["glm54"]["soul"], combined)
+        # An empty text takes the own layer away, and the level's words speak alone again.
         code, answer = self.panel.post("/api/bots/glm54/soul", {"soul": "  "})
-        self.assertEqual((code, answer), (200, {"ok": True, "overridden": False, "soul": self.shipped}))
+        self.assertEqual((answer["ok"], answer["overridden"], answer["own"], answer["soul"]), (True, False, "", self.shipped))
         self.assertFalse(path.exists())
-        # The page's "back to the shipped ones" only refills the box: saved as it is, that is the shipped ones, kept nowhere.
+        # Copying the level's words verbatim writes nothing: it is the same as no own layer at all.
         code, answer = self.panel.post("/api/bots/glm54/soul", {"soul": self.shipped})
-        self.assertEqual((code, answer), (200, {"ok": True, "overridden": False, "soul": self.shipped}))
+        self.assertEqual((answer["ok"], answer["overridden"], answer["soul"]), (True, False, self.shipped))
         self.assertFalse(path.exists())
-        # What is refused: words with no name at the top, a book, a bot that is not there, a call without the marker.
-        self.assertEqual(self.panel.post("/api/bots/glm54/soul", {"soul": "没有标题的人格"})[1], {"ok": False, "error": "人格要用 Markdown 写，第一行是它的名字，例如「# GLM 5.4」。"})
+        # What is refused: words with no heading at the top, a book, a bot that is not there, a call without the marker.
+        self.assertEqual(self.panel.post("/api/bots/glm54/soul", {"soul": "没有标题的守则"})[1], {"ok": False, "error": "要用 Markdown 写，第一行起个标题，例如「# 只看支付域的日志」。"})
         self.assertIn("太长了", self.panel.post("/api/bots/glm54/soul", {"soul": "# 太长\n" + "长" * dashboard.SOUL_CHARS})[1]["error"])
         self.assertEqual(self.panel.get("/api/bots/nobody/soul")[0], 404)
-        self.assertEqual(self.panel.post("/api/bots/nobody/soul", {"soul": words})[0], 404)
-        self.assertEqual(self.panel.post("/api/bots/glm54/soul", {"soul": words}, marker=False)[0], 403)
-        self.assertEqual(self.use_panel(demo=True).post("/api/bots/glm54/soul", {"soul": words})[0], 409)
+        self.assertEqual(self.panel.post("/api/bots/nobody/soul", {"soul": own})[0], 404)
+        self.assertEqual(self.panel.post("/api/bots/glm54/soul", {"soul": own}, marker=False)[0], 403)
+        self.assertEqual(self.use_panel(demo=True).post("/api/bots/glm54/soul", {"soul": own})[0], 409)
         self.assertFalse(path.exists())
 
     def test_a_bot_made_on_the_page_has_words_of_its_own_once_written(self) -> None:
         self.panel.post("/api/bots", {"role": "judge", "model": "kimi-k2.9", "provider": "moonshot"})
         code, answer = self.panel.get("/api/bots/kimik29/soul")
         self.assertEqual((code, answer["overridden"]), (200, False))
+        # With no own words, what it runs on is its part's words, under the name it goes by.
+        level = dashboard.catalog.level_soul(self.home.bot_config(), "kimik29")
         self.assertTrue(answer["soul"].startswith("# Kimi K2.9\n"))
-        self.assertEqual(self.panel.post("/api/bots/kimik29/soul", {"soul": "# 另一个裁判\n\n## How I work\n只看日志。"})[1]["soul"], "# 另一个裁判\n\n## How I work\n只看日志。")
+        self.assertEqual(answer["level"], level)
+        own = "# 另一个裁判\n\n## How I work\n只看日志。"
+        written = self.panel.post("/api/bots/kimik29/soul", {"soul": own})[1]
+        self.assertEqual(written["soul"], level + "\n\n" + self.heading + "\n\n" + own)
         # Its first line is the only one that says who it is: it follows the name the bot goes by.
         made = {bot["id"]: bot for bot in dashboard.catalog.definitions(self.home.bot_config())}["kimik29"]
-        self.assertEqual(made["soul"], "# Kimi K2.9\n\n## How I work\n只看日志。")
+        self.assertEqual(made["soul"], level + "\n\n" + self.heading + "\n\n" + own)
 
 
 class OldPipelineTest(PanelCase):
@@ -1470,6 +1481,87 @@ class DemoTest(PanelCase):
         self.assertTrue(all(row["avatar_src"].startswith("data:image/svg+xml;base64,") for row in answers["/api/state"]["bots"]))
         for row in answers["/api/state"]["items"]:
             self.assertIn(f"/api/items/{row['number']}", answers)
+
+
+class AssistTest(PanelCase):
+    """The assistant: the page talks to it at /api/assist, and it only ever acts through the panel's own doors."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+
+    def test_the_page_says_what_the_assistant_answers_with(self) -> None:
+        status, answer = self.panel.get("/api/assist")
+        self.assertEqual(status, 200)
+        self.assertTrue(answer["ok"])
+        self.assertEqual(answer["provider"], "zhipu")
+        self.assertEqual(answer["model"], "glm-5.3-flash")
+        self.assertFalse(answer["has_key"])
+
+    def test_the_assistant_changes_its_model_and_the_page_sees_the_change(self) -> None:
+        status, answer = self.panel.post("/api/assist/settings", {"provider": "elsewhere", "model": "m"})
+        self.assertFalse(answer["ok"])
+        status, answer = self.panel.post("/api/assist/settings", {"provider": "dashscope", "model": "qwen3.8-flash"})
+        self.assertTrue(answer["ok"], answer)
+        _status, view = self.panel.get("/api/assist")
+        self.assertEqual(view["model"], "qwen3.8-flash")
+        self.assertEqual(view["provider"], "dashscope")
+
+    def test_only_the_panels_page_may_talk_to_the_assistant(self) -> None:
+        self.assertEqual(self.panel.post("/api/assist", {"text": "hi"}, marker=False)[0], 403)
+        self.assertEqual(self.panel.post("/api/assist", {"text": "hi"}, origin="https://elsewhere.example")[0], 403)
+
+    def test_an_empty_word_is_asked_back(self) -> None:
+        _status, answer = self.panel.post("/api/assist", {"text": "  "})
+        self.assertFalse(answer["ok"])
+
+    def test_the_assistant_answers_and_its_deeds_come_back(self) -> None:
+        scripted = {"role": "assistant", "content": "现在队里有谁，我念给你听。", "tool_calls": []}
+        with mock.patch.object(dashboard.botmodel, "complete", return_value=scripted) as gate:
+            status, answer = self.panel.post("/api/assist", {"text": "现在队里有什么？", "history": [{"role": "user", "text": "在吗"}, {"role": "assistant", "text": "在的"}]})
+        self.assertEqual(status, 200)
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["reply"], "现在队里有谁，我念给你听。")
+        self.assertEqual(answer["actions"], [])
+        # The talk the page sent came in: system, the two past lines, the word.
+        messages = gate.call_args[0][2]
+        self.assertEqual([message["role"] for message in messages], ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[-1]["content"], "现在队里有什么？")
+
+    def test_a_secret_goes_only_under_a_name_the_panel_reads(self) -> None:
+        answer, _status = dashboard.save_secret("HLJ_MY_OWN_NOTE", "x")
+        self.assertFalse(answer["ok"])
+        self.addCleanup(os.environ.pop, "GITLAB_TOKEN", None)
+        answer, _status = dashboard.save_secret("GITLAB_TOKEN", "glpat-unit")
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["name"], "GITLAB_TOKEN")
+        self.assertEqual(os.environ.get("GITLAB_TOKEN"), "glpat-unit")
+        kept = (self.home.home / ".env").read_text(encoding="utf-8")
+        self.assertIn("GITLAB_TOKEN=glpat-unit", kept)
+        self.assertNotIn("HLJ_MY_OWN_NOTE", kept)
+
+    def test_a_webhook_address_is_judged_before_it_is_kept(self) -> None:
+        answer, _status = dashboard.save_secret("HLJ_FEEDBACK_WEBHOOK_URL", "not an address")
+        self.assertFalse(answer["ok"])
+
+    def test_a_key_is_tried_without_being_kept(self) -> None:
+        answer, _status = dashboard.try_provider_key("elsewhere", "x")
+        self.assertFalse(answer["ok"])
+        scripted = {"role": "assistant", "content": "", "tool_calls": []}
+        with mock.patch.object(dashboard.botmodel, "complete", return_value=scripted):
+            answer, _status = dashboard.try_provider_key("zhipu", "k-unit")
+        self.assertTrue(answer["ok"], answer)
+        kept = (self.home.home / ".env").read_text(encoding="utf-8") if (self.home.home / ".env").exists() else ""
+        self.assertNotIn("k-unit", kept)
+
+    def test_the_assistant_sees_the_team_and_the_items_it_may_speak_of(self) -> None:
+        self.home.item("下单接口超时", "三秒就断")
+        overview = dashboard._assist_overview()
+        self.assertTrue(any(bot["id"] == "m4" for bot in overview["bots"]))
+        self.assertTrue(any(node["id"] == "outgitlab" for node in overview["outlets"]))
+        self.assertTrue(any(row["title"] == "下单接口超时" for row in overview["items"]))
+        listed = dashboard._assist_items("all")
+        self.assertTrue(any(row["number"] and row["title"] == "下单接口超时" for row in listed["items"]))
 
 
 class PanelScriptTest(unittest.TestCase):
