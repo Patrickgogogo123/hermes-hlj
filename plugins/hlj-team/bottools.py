@@ -17,12 +17,15 @@ import json
 import mmap
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
+import botcli
 import botfix
 import botflow
 import botstore
@@ -413,6 +416,90 @@ def chat_attachments(db: Any, chat_id: str) -> list[dict[str, str]]:
     return []
 
 
+# Where a capture or a command run works inside the home's data directory, and the
+# pictures a capture may bring back for the page and for the locators to see.
+CAPTURE_DIR = "capture"
+CAPTURE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def _capture_images(work: Path, result: Any) -> list[Path]:
+    """The pictures a capture brought back: those result.json names, and any written in the work folder."""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def keep(candidate: Path) -> None:
+        try:
+            resolved = candidate.expanduser().resolve(strict=True)
+            size = resolved.stat().st_size
+        except OSError:
+            return
+        if not resolved.is_file() or resolved.suffix.lower() not in CAPTURE_SUFFIXES:
+            return
+        if not 0 < size <= launcher.MAX_IMAGE_BYTES:
+            return
+        key = str(resolved)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(resolved)
+
+    if isinstance(result, Mapping):
+        listed = result.get("screenshots")
+        if isinstance(listed, list):
+            for entry in listed:
+                text = str((entry.get("path") if isinstance(entry, Mapping) else entry) or "").strip()
+                if text and "\x00" not in text:
+                    keep(Path(text))
+    try:
+        children = sorted(work.iterdir())
+    except OSError:
+        children = []
+    for path in children:
+        if path.suffix.lower() in CAPTURE_SUFFIXES:
+            keep(path)
+    return found[: launcher.MAX_IMAGES]
+
+
+def keep_uploads(config: Mapping[str, Any], paths: list[Path], limit: int = launcher.MAX_IMAGES) -> list[dict[str, str]]:
+    """Copy captured pictures into this home's upload directory, where the page shows them and locators read them.
+
+    The layout is the one the panel writes uploads in and serves them from
+    (dashboard.save_uploads and dashboard.upload_ref): the file lives at
+    <data_dir>/attachments/<12 hex>/<name> and is shown as /api/files/uploads/<12 hex>/<name>.
+    A file that cannot be copied is left out; the rest are still kept.
+    """
+    root = (Path(str(config["data_dir"])) / "attachments").resolve()
+    folder = root / uuid.uuid4().hex[:12]
+    kept: list[dict[str, str]] = []
+    for source in paths:
+        if len(kept) >= limit:
+            break
+        try:
+            if source.suffix.lower() not in launcher.IMAGE_EXTENSIONS:
+                continue
+            if not 0 < source.stat().st_size <= launcher.MAX_IMAGE_BYTES:
+                continue
+            name = re.sub(r"[^\w.-]+", "_", source.name, flags=re.UNICODE)[:80] or "screenshot"
+            if Path(name).suffix.lower() not in launcher.IMAGE_EXTENSIONS:
+                name += ".png"
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            target, index = folder / name, 1
+            while target.exists():
+                target = folder / f"{Path(name).stem}-{index}{Path(name).suffix}"
+                index += 1
+            shutil.copyfile(source, target)
+            os.chmod(target, 0o600)
+        except OSError:
+            continue
+        kept.append({"path": str(target), "url": f"/api/files/uploads/{folder.name}/{target.name}"})
+    if not kept:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+    return kept
+
+
 def _function(name: str, description: str, properties: Mapping[str, Any], required: tuple[str, ...] = ()) -> dict[str, Any]:
     return {
         "type": "function",
@@ -456,6 +543,27 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "start": {"type": "integer", "description": "从第几行开始，默认 1"},
         "count": {"type": "integer", "description": "读多少行，默认 120，最多 400"},
     }, ("path",)),
+    "capture_screen": _function(
+        "capture_screen",
+        "用电脑操控看屏幕、点窗口：在伪终端里开一轮 mcode TUI（mcode --computer-use），去看无影云、企业微信这类窗口并截图，"
+        "结果从工作目录里的 result.json 读回，带回来的图片会跟着 make_item 建的事项走。"
+        "只在需要看屏幕或点窗口时用它；task 里要写清要看什么、允许做什么、不允许做什么（例如只看不改、不点开会话、不输入、不发消息）。",
+        {
+            "task": {"type": "string", "description": "要 mcode 在界面上做什么：看哪个窗口、找什么、允许点和不允许点的事"},
+            "timeout": {"type": "integer", "description": "最多等多少秒，默认 420，范围 30 到 1800"},
+        },
+        ("task",),
+    ),
+    "run_command": _function(
+        "run_command",
+        "让 mcode 用无界面 CLI（mcode exec）跑一段任务，拿回文字结果；适合查文件、跑脚本、读结果。它看不到屏幕，"
+        "要看屏幕或点窗口用 capture_screen。task 里写清要做什么、结果怎么给。",
+        {
+            "task": {"type": "string", "description": "交给 mcode 的任务：要查什么、跑什么、结果怎么给"},
+            "timeout": {"type": "integer", "description": "最多等多少秒，默认 300，范围 30 到 1800"},
+        },
+        ("task",),
+    ),
     "submit_report": _function("submit_report", "交出你的定位报告。交了就结束这一轮。", {
         "category": {"type": "string", "description": "类别：代码缺陷、配置、数据、上游依赖、用法问题、证据不足"},
         "root_cause": {"type": "string", "description": "你认为的根因；查不到就写查不到"},
@@ -545,7 +653,7 @@ TOOLS_BY_ROLE: dict[str, tuple[str, ...]] = {
     "locator": ("sls_plan", "sls_logs", "dws_tables", "dws_schema", "dws_query", "code_search", "code_read", "submit_report", "ask_owner"),
     "judge": ("submit_verdict", "ask_owner"),
     "fixer": ("fix_read", "fix_edit", "fix_write", "fix_diff", "submit_fix", "ask_owner"),
-    "intake": ("make_item", "ask_owner"),
+    "intake": ("capture_screen", "run_command", "make_item", "ask_owner"),
     "talk": ("sls_plan", "sls_logs", "dws_tables", "dws_schema", "dws_query", "code_search", "code_read", "ask_owner"),
 }
 TOOL_LABEL: dict[str, str] = {
@@ -553,6 +661,7 @@ TOOL_LABEL: dict[str, str] = {
     "dws_query": "查数仓", "code_search": "搜代码", "code_read": "读代码", "submit_report": "交报告",
     "ask_owner": "向主人提问", "submit_verdict": "交裁定", "make_item": "建事项",
     "fix_read": "读工作副本", "fix_edit": "改代码", "fix_write": "写文件", "fix_diff": "看改动", "submit_fix": "交修复",
+    "capture_screen": "看屏幕", "run_command": "跑命令",
 }
 
 
@@ -575,6 +684,9 @@ def step_label(name: str, args: Mapping[str, Any]) -> str:
         return f"{label} · {_short(args.get('query'), 60)}"
     if name == "code_read":
         return f"{label} · {args.get('path') or ''}"
+    if name in ("capture_screen", "run_command"):
+        task = _short(args.get("task"), 40)
+        return f"{label} · {task}" if task else label
     if name == "make_item":
         return f"{label} · {_short(args.get('title'), 40)}"
     if name in ("fix_read", "fix_edit", "fix_write"):
@@ -597,6 +709,8 @@ class Toolbox:
         # A tool that hands in the work ends the turn; the bot's last words follow it.
         self.finished = False
         self.outcome = ""
+        # Pictures capture_screen brought back this turn, kept as {path, url} in the upload directory.
+        self.screenshots: list[dict[str, str]] = []
 
     @property
     def number(self) -> int | None:
@@ -727,6 +841,70 @@ class Toolbox:
             "lines": len(lines),
         }
 
+    # ------------------------------------------------------------ looking with mcode
+
+    def _mcode_bin(self) -> str:
+        """Where mcode is: what the launcher resolved, or what the home names in HLJ_MCODE_BIN."""
+        values = self.config.get("values") or {}
+        return str(self.config.get("mcode_bin") or values.get("HLJ_MCODE_BIN") or "").strip()
+
+    def _capture_dir(self, kind: str) -> Path:
+        """A fresh folder under the home's data directory for one capture or command run.
+
+        Each call gets a folder of its own, so a result.json or a picture from an
+        earlier call is never read back as the answer to this one.
+        """
+        key = re.sub(r"[^\w.-]+", "_", str(self.turn_id or self.chat_id or "turn"), flags=re.UNICODE)[:60] or "turn"
+        folder = Path(str(self.config["data_dir"])) / CAPTURE_DIR / f"{kind}-{key}-{uuid.uuid4().hex[:8]}"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return folder
+
+    def _capture_screen(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        task = str(args.get("task") or "").strip()[:4000]
+        if not task:
+            return {"ok": False, "error": "要 mcode 看什么、允许做什么、不允许做什么，写进 task。"}
+        timeout = _int(args.get("timeout"), botcli.DEFAULT_TUI_TIMEOUT, botcli.MIN_TIMEOUT, botcli.MAX_TIMEOUT)
+        try:
+            work = self._capture_dir("screen")
+        except OSError as exc:
+            return {"ok": False, "error": f"截图工作目录建不了：{type(exc).__name__}。"}
+        result = botcli.run_tui(task, str(work), timeout=timeout, mcode_bin=self._mcode_bin())
+        if not result.get("ok"):
+            return {"ok": False, "error": str(result.get("error") or "看屏幕没有成功。")}
+        data = result.get("result")
+        text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+        kept = keep_uploads(self.config, _capture_images(work, data))
+        have = {entry["path"] for entry in self.screenshots}
+        for entry in kept:
+            if entry["path"] not in have and len(self.screenshots) < launcher.MAX_IMAGES:
+                self.screenshots.append(entry)
+                have.add(entry["path"])
+        try:
+            seconds = int(round(float(result.get("seconds") or 0)))
+        except (TypeError, ValueError):
+            seconds = 0
+        detail = f"看屏幕 · {len(kept)} 张图 · {seconds} 秒"
+        return {"ok": True, "detail": detail, "text": text[:MAX_TOOL_TEXT], "screenshots": [entry["url"] for entry in kept]}
+
+    def _run_command(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        task = str(args.get("task") or "").strip()[:4000]
+        if not task:
+            return {"ok": False, "error": "要 mcode 做什么，写进 task。"}
+        timeout = _int(args.get("timeout"), botcli.DEFAULT_CLI_TIMEOUT, botcli.MIN_TIMEOUT, botcli.MAX_TIMEOUT)
+        try:
+            work = self._capture_dir("command")
+        except OSError as exc:
+            return {"ok": False, "error": f"命令工作目录建不了：{type(exc).__name__}。"}
+        result = botcli.run_cli(task, str(work), timeout=timeout, mcode_bin=self._mcode_bin())
+        if not result.get("ok"):
+            return {"ok": False, "error": str(result.get("error") or "mcode 没有跑出结果。")}
+        output = str(result.get("output") or "")
+        return {
+            "ok": True, "detail": f"跑命令 · {len(output)} 字",
+            "text": output[:MAX_TOOL_TEXT] or "（mcode 没有返回文字结果。）",
+            "status": str(result.get("status") or ""),
+        }
+
     # ------------------------------------------------------------ handing in the work
 
     def _ask(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -816,6 +994,11 @@ class Toolbox:
         # The pictures the owner sent with this matter travel with the item: the page shows them,
         # and the locators are shown them as pictures rather than as file names.
         files = chat_attachments(self.db, self.chat_id)
+        # Pictures the collector looked at with capture_screen ride along on the same channel as the owner's own.
+        for entry in self.screenshots:
+            if isinstance(entry, Mapping) and entry.get("path") and all(entry["path"] != kept.get("path") for kept in files):
+                files.append({"path": str(entry["path"]), "url": str(entry.get("url") or "")})
+        files = files[: launcher.MAX_IMAGES]
         if files:
             context["screenshots"] = [entry["url"] for entry in files if entry["url"]]
             context["screenshot_paths"] = [entry["path"] for entry in files]
@@ -946,6 +1129,8 @@ _HANDLERS: dict[str, Callable[[Toolbox, Mapping[str, Any]], dict[str, Any]]] = {
     "dws_query": Toolbox._dws_query,
     "code_search": Toolbox._code_search,
     "code_read": Toolbox._code_read,
+    "capture_screen": Toolbox._capture_screen,
+    "run_command": Toolbox._run_command,
     "submit_report": Toolbox._submit_report,
     "ask_owner": Toolbox._ask,
     "submit_verdict": Toolbox._submit_verdict,

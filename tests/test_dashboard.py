@@ -1517,16 +1517,22 @@ class AssistTest(PanelCase):
 
     def test_the_assistant_answers_and_its_deeds_come_back(self) -> None:
         scripted = {"role": "assistant", "content": "现在队里有谁，我念给你听。", "tool_calls": []}
+        config = dashboard._config()
+        dashboard.botassist.append(config, "user", "在吗")
+        dashboard.botassist.append(config, "assistant", "在的")
         with mock.patch.object(dashboard.botmodel, "complete", return_value=scripted) as gate:
-            status, answer = self.panel.post("/api/assist", {"text": "现在队里有什么？", "history": [{"role": "user", "text": "在吗"}, {"role": "assistant", "text": "在的"}]})
+            status, answer = self.panel.post("/api/assist", {"text": "现在队里有什么？", "history": [{"role": "user", "text": "页面发来的"}]})
         self.assertEqual(status, 200)
         self.assertTrue(answer["ok"], answer)
         self.assertEqual(answer["reply"], "现在队里有谁，我念给你听。")
         self.assertEqual(answer["actions"], [])
-        # The talk the page sent came in: system, the two past lines, the word.
+        # The talk kept under the home came in, not the history the page sent: system, the two kept lines, the word.
         messages = gate.call_args[0][2]
         self.assertEqual([message["role"] for message in messages], ["system", "user", "assistant", "user"])
+        self.assertEqual([message["content"] for message in messages[1:3]], ["在吗", "在的"])
         self.assertEqual(messages[-1]["content"], "现在队里有什么？")
+        # Both lines of this exchange are now kept under the home.
+        self.assertEqual([entry["role"] for entry in dashboard.botassist.history(config)], ["user", "assistant", "user", "assistant"])
 
     def test_a_secret_goes_only_under_a_name_the_panel_reads(self) -> None:
         answer, _status = dashboard.save_secret("HLJ_MY_OWN_NOTE", "x")
@@ -1562,6 +1568,263 @@ class AssistTest(PanelCase):
         self.assertTrue(any(row["title"] == "下单接口超时" for row in overview["items"]))
         listed = dashboard._assist_items("all")
         self.assertTrue(any(row["number"] and row["title"] == "下单接口超时" for row in listed["items"]))
+
+
+    def test_the_main_chat_keeps_its_talk_under_the_home(self) -> None:
+        self.assertEqual(self.panel.get("/api/assist/history"), (200, {"ok": True, "history": []}))
+        scripted = {"role": "assistant", "content": "好的。", "tool_calls": []}
+        with mock.patch.object(dashboard.botmodel, "complete", return_value=scripted):
+            self.panel.post("/api/assist", {"text": "看看队里"})
+        status, answer = self.panel.get("/api/assist/history")
+        self.assertEqual(status, 200)
+        self.assertEqual([(entry["role"], entry["text"]) for entry in answer["history"]], [("user", "看看队里"), ("assistant", "好的。")])
+        self.assertEqual(self.panel.post("/api/assist/clear", {}), (200, {"ok": True}))
+        self.assertEqual(self.panel.get("/api/assist/history"), (200, {"ok": True, "history": []}))
+
+    def test_only_the_panels_page_may_clear_the_main_chat(self) -> None:
+        self.assertEqual(self.panel.post("/api/assist/clear", {}, marker=False)[0], 403)
+        self.assertEqual(self.panel.post("/api/assist/clear", {}, origin="https://elsewhere.example")[0], 403)
+
+    def test_the_demo_refuses_the_main_chat_and_gitlab_routes(self) -> None:
+        demo = self.use_panel(demo=True)
+        for path in ("/api/assist/history", "/api/gitlab/account", "/api/gitlab/pull"):
+            code, answer = demo.get(path)
+            self.assertEqual((code, answer["ok"]), (409, False), path)
+            self.assertIn("演示模式", answer["error"])
+        for path, payload in (("/api/assist", {"text": "hi"}), ("/api/assist/clear", {}), ("/api/gitlab/account", {"token": "placeholder"}), ("/api/gitlab/pull", {})):
+            code, answer = demo.post(path, payload)
+            self.assertEqual((code, answer["ok"]), (409, False), path)
+            self.assertIn("--demo", answer["error"])
+
+    def test_every_new_tool_is_wired_to_the_panels_own_doors(self) -> None:
+        with mock.patch.object(dashboard.botassist, "run", return_value=({"ok": True, "reply": "", "actions": []}, 200)) as run:
+            status, _answer = self.panel.post("/api/assist", {"text": "看看 #1", "history": [{"role": "user", "text": "旧的"}]})
+        self.assertEqual(status, 200)
+        config, text, history, ops = run.call_args[0]
+        self.assertEqual((text, history), ("看看 #1", None))
+        expected = {
+            "item_progress", "create_item", "comment", "retry_item", "close_item", "set_type", "answer_ask", "stop_turn",
+            "gitlab_account", "gitlab_pull_start", "gitlab_pull_status",
+        }
+        self.assertTrue(expected <= set(ops), expected - set(ops))
+        self.assertTrue({"overview", "make_bot", "save_settings", "save_soul", "save_secret", "try_key", "list_items", "monitor_list", "monitor_change"} <= set(ops))
+        for key, target in (
+            ("item_progress", dashboard._assist_item_progress), ("create_item", dashboard._assist_create_item),
+            ("comment", dashboard.comment), ("retry_item", dashboard.retry_item), ("close_item", dashboard.close_item),
+            ("set_type", dashboard.set_type), ("answer_ask", dashboard._assist_answer_ask),
+        ):
+            self.assertIs(ops[key], target, key)
+
+    def test_the_stop_and_gitlab_tools_reach_bothost_and_botgit(self) -> None:
+        with mock.patch.object(dashboard.botassist, "run", return_value=({"ok": True, "reply": "", "actions": []}, 200)) as run:
+            dashboard.assist_run({"text": "停一下"})
+        ops = run.call_args[0][3]
+        with mock.patch.object(dashboard.bothost, "stop", return_value={"ok": True, "turn_id": "t-1", "status": "interrupted"}) as stop:
+            answer, status = ops["stop_turn"]("t-1")
+        self.assertEqual((status, answer["status"]), (200, "interrupted"))
+        self.assertEqual(stop.call_args[0][1], "t-1")
+        with mock.patch.object(dashboard.botgit, "account", return_value={"ok": True, "host": "git.example"}) as account:
+            answer = ops["gitlab_account"]("verify", "git.example", "placeholder-token")
+        self.assertEqual(answer, {"ok": True, "host": "git.example"})
+        self.assertEqual(account.call_args[0][1:], ("verify", "git.example", "placeholder-token", ""))
+        with mock.patch.object(dashboard.botgit, "start_pull", return_value={"ok": True, "started": True, "job": "job-1"}) as start:
+            self.assertEqual(ops["gitlab_pull_start"](), {"ok": True, "started": True, "job": "job-1"})
+        start.assert_called_once()
+        with mock.patch.object(dashboard.botgit, "pull_status", return_value={"ok": True, "running": False}) as pull:
+            self.assertEqual(ops["gitlab_pull_status"](), {"ok": True, "running": False})
+        pull.assert_called_once()
+
+
+class AssistToolsTest(PanelCase):
+    """The tools behind the main chat: item progress, starting an item, and answering what a bot asked."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+
+    def test_an_item_by_number_comes_back_with_its_progress_in_short(self) -> None:
+        item = self.home.item("下单接口超时", "三秒就断")
+        number = item["number"]
+        botstore.add_event(self.home.bots_db, number, "handoff", {"kind": "flow"}, {"to": "qwen"})
+        for index in range(7):
+            botstore.add_event(self.home.bots_db, number, "commented", {"kind": "owner"}, {"text": f"评论 {index}"})
+        for index in range(9):
+            botstore.add_event(self.home.bots_db, number, "handoff", {"kind": "flow"}, {"to": "qwen"})
+        answer = dashboard._assist_item_progress(str(number))
+        self.assertTrue(answer["ok"])
+        self.assertEqual([row["number"] for row in answer["items"]], [number])
+        self.assertEqual((answer["items"][0]["title"], answer["items"][0]["status"], answer["items"][0]["stage"]), ("下单接口超时", "planned", "等采集派发"))
+        detail = answer["detail"]
+        full = dashboard.item_view(number)
+        self.assertEqual((detail["number"], detail["title"], detail["status"]), (number, "下单接口超时", "planned"))
+        self.assertEqual((detail["task_type"], detail["task_label"], detail["stage"]), ("debug", "排障", "等采集派发"))
+        self.assertEqual(detail["owner"], full["owner_name"])
+        self.assertEqual(detail["reports"], [])
+        self.assertIsNone(detail["verdict"])
+        self.assertEqual(detail["fix"], {})
+        self.assertEqual(detail["outlets"], [])
+        self.assertEqual(detail["asks"], [])
+        # The five newest comments and the eight newest steps of the timeline, nothing older.
+        self.assertEqual([entry["text"] for entry in detail["comments"]], [f"评论 {index}" for index in range(2, 7)])
+        self.assertEqual(len(detail["timeline"]), 8)
+        self.assertEqual([entry["line"] for entry in detail["timeline"]], [entry["line"] for entry in full["timeline"][-8:]])
+
+    def test_the_detail_carries_reports_ruling_fix_outlets_and_asks(self) -> None:
+        item = self.home.item("已推荐商家群内不弹消息", "书瑶反馈群里不弹消息")
+        number, db = item["number"], self.home.bots_db
+        botstore.set_item(db, number, context={
+            "flow": {"nodes": ["outwebhook", "outgitlab"], "outlets": {"outwebhook": "webhook", "outgitlab": "gitlab"}},
+            "fix": {"summary": "OfflinePushJob 补上漏推的商家", "tests": "没有跑测试", "files": [{"path": "a.java", "status": "modified"}]},
+        })
+        botstore.set_link(db, number, "qwen", "locator", f"item-{number}-qwen", "done", {"summary": "结论" * 300, "root_cause": "另一个说法"})
+        botstore.set_link(db, number, "glm54", "judge", f"item-{number}-glm54", "done", {"decision": "fix"})
+        botstore.set_link(db, number, "outwebhook", "outlet", f"item-{number}-outwebhook", "skipped", {"note": "这类事项不参与"})
+        botstore.set_link(db, number, "outgitlab", "outlet", f"item-{number}-outgitlab", "running", {"note": "等主人确认"})
+        botstore.add_event(db, number, "verdict", {"kind": "bot", "bot": "glm54"}, {"decision": "adopt", "summary": "三份一致：不是平台故障。", "insufficient": False, "missing": ["没拿到浏览器报错"]})
+        botstore.create_ask(db, number, "glm54", f"item-{number}-glm54", "在 GitLab 上建合并请求吗？", options=("创建 MR", "不创建"), kind="push_confirm")
+        detail = dashboard._assist_item_progress(str(number))["detail"]
+        self.assertEqual((detail["number"], detail["status"], detail["task_type"]), (number, "planned", "debug"))
+        self.assertEqual([(report["name"], report["state"]) for report in detail["reports"]], [("Qwen", "done")])
+        self.assertEqual((len(detail["reports"][0]["summary"]), detail["reports"][0]["summary"][:2]), (400, "结论"))
+        self.assertEqual(detail["verdict"], {"decision": "adopt", "summary": "三份一致：不是平台故障。", "insufficient": False, "missing": ["没拿到浏览器报错"]})
+        self.assertEqual(detail["fix"]["summary"], "OfflinePushJob 补上漏推的商家")
+        self.assertEqual([(outlet["name"], outlet["state"], outlet["label"]) for outlet in detail["outlets"]], [("群消息", "skipped", "未参与"), ("GitLab MR", "running", "待确认")])
+        self.assertEqual([outlet["result"]["note"] for outlet in detail["outlets"]], ["这类事项不参与", "等主人确认"])
+        self.assertEqual([(ask["kind"], ask["question"]) for ask in detail["asks"]], [("push_confirm", "在 GitLab 上建合并请求吗？")])
+        self.assertTrue(detail["timeline"])
+
+    def test_words_find_items_by_title_or_description_without_case(self) -> None:
+        first = self.home.item("下单接口超时", "三秒就断")
+        second = self.home.item("支付回调丢失", "订单付款后没到账")
+        flagged = self.home.item("OrderList Empty", "userId 102 没有订单")
+        by_title = dashboard._assist_item_progress("接口")
+        self.assertEqual(([row["number"] for row in by_title["items"]], by_title["detail"]["number"]), ([first["number"]], first["number"]))
+        by_description = dashboard._assist_item_progress("到账")
+        self.assertEqual((by_description["detail"]["number"], by_description["detail"]["title"]), (second["number"], "支付回调丢失"))
+        self.assertEqual(dashboard._assist_item_progress("orderlist")["detail"]["number"], flagged["number"])
+
+    def test_several_matches_list_at_most_five_rows(self) -> None:
+        for index in range(6):
+            self.home.item(f"付款失败 {index}", "付款回调")
+        answer = dashboard._assist_item_progress("付款")
+        self.assertEqual((answer["ok"], len(answer["items"])), (True, 5))
+        self.assertIsNone(answer["detail"])
+        self.assertIn("6", answer["note"])
+        for row in answer["items"]:
+            self.assertEqual(set(row), {"number", "title", "status", "status_label", "stage"})
+
+    def test_no_match_says_so_with_no_items(self) -> None:
+        self.home.item("下单接口超时")
+        for query in ("不存在的词", "99", "  "):
+            answer = dashboard._assist_item_progress(query)
+            self.assertEqual((answer["ok"], answer["items"], answer["detail"]), (True, [], None), query)
+            self.assertTrue(answer.get("note"), query)
+
+    def test_saying_something_to_the_team_goes_to_the_intake_bot(self) -> None:
+        said = {"ok": True, "chat_id": "home-m4", "bot_id": "m4", "turn_id": "turn-1", "started": True}
+        with mock.patch.object(dashboard.bothost, "say", return_value=said) as say:
+            answer = dashboard._assist_create_item("客户说订单列表是空的")
+        intake = dashboard.catalog.INTAKE
+        self.assertEqual(answer, {"ok": True, "bot": intake, "turn_id": "turn-1", "started": True})
+        self.assertEqual(say.call_args[0][1:], (intake, "客户说订单列表是空的"))
+        with mock.patch.object(dashboard.bothost, "say", return_value={"ok": False, "error": "它正在回复。等这一轮结束，或者先停止它。"}):
+            busy = dashboard._assist_create_item("再看一眼")
+        self.assertEqual(busy["ok"], False)
+        self.assertEqual(busy["error"], "它正在回复。等这一轮结束，或者先停止它。")
+
+    def test_without_an_intake_on_the_flow_nothing_is_dispatched(self) -> None:
+        shape, problems = dashboard.botgraph.save(dashboard._config(), {"nodes": [{"id": "qwen", "x": None, "y": None}], "edges": []})
+        self.assertEqual(problems, [])
+        with mock.patch.object(dashboard.bothost, "say") as say:
+            answer = dashboard._assist_create_item("客户说订单列表是空的")
+        self.assertEqual(answer, {"ok": False, "error": "流程图上没有采集 bot。"})
+        say.assert_not_called()
+
+    def test_a_question_is_answered_straight_through(self) -> None:
+        row = botstore.create_ask(self.home.bots_db, None, "qwen", "home-qwen", "客户名是什么？", kind="question")
+        with mock.patch.object(dashboard.bothost, "answer", return_value={"ok": True, "ask_id": row["id"], "started": False}) as answer:
+            result, status = dashboard._assist_answer_ask(row["id"], None, "楼高", False)
+        self.assertEqual((status, result["ok"]), (200, True))
+        self.assertEqual(answer.call_args[0][1:], (row["id"], None, "楼高"))
+
+    def test_a_push_confirmation_waits_for_the_owners_clear_word(self) -> None:
+        db = self.home.bots_db
+        row = botstore.create_ask(db, None, "glm54", "home-glm54", "在 GitLab 上建合并请求吗？", options=("创建 MR", "不创建"), kind="push_confirm")
+        with mock.patch.object(dashboard.bothost, "answer", return_value={"ok": True}) as answer:
+            refused, status = dashboard._assist_answer_ask(row["id"], 0, "", False)
+            self.assertEqual((status, refused["ok"]), (200, False))
+            self.assertEqual(refused["error"], "这是对外动作：先把要发出去的内容告诉主人，等主人明确确认后再试。")
+            answer.assert_not_called()
+            confirmed, status = dashboard._assist_answer_ask(row["id"], 0, "确认", True)
+        self.assertEqual((status, confirmed["ok"]), (200, True))
+        self.assertEqual(answer.call_args[0][1:], (row["id"], 0, "确认"))
+        missing, status = dashboard._assist_answer_ask("no-such-ask", None, "", False)
+        self.assertEqual((status, missing["ok"]), (200, False))
+        self.assertTrue(missing["error"])
+
+
+class GitlabRouteTest(PanelCase):
+    """The GitLab account and pull routes hand the token straight to botgit and never echo it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.use_panel()
+
+    def test_the_account_route_checks_or_saves_with_what_the_page_sent(self) -> None:
+        listed = {"ok": True, "host": "git.example", "default_host": "git.hunliji.com", "has_token": True, "from_shell": False, "account": "tester", "repo_root": "/tmp/repos", "repos": 0}
+        with mock.patch.object(dashboard.botgit, "account", return_value=listed) as account:
+            code, answer = self.panel.get("/api/gitlab/account")
+        self.assertEqual((code, answer), (200, listed))
+        self.assertEqual(account.call_args[0][1:], ("status",))
+        saved = {"ok": True, "message": "存好了"}
+        with mock.patch.object(dashboard.botgit, "account", return_value=saved) as account:
+            code, answer = self.panel.post("/api/gitlab/account", {"host": "git.example", "token": "placeholder-token"})
+        self.assertEqual((code, answer), (200, saved))
+        self.assertEqual(account.call_args[0][1:], ("save", "git.example", "placeholder-token", ""))
+        self.assertNotIn("placeholder-token", json.dumps(answer))
+        # The page may change only where the snapshots go, with no token and no address in the request.
+        with mock.patch.object(dashboard.botgit, "account", return_value=saved) as account:
+            code, answer = self.panel.post("/api/gitlab/account", {"root": "/tmp/snapshots"})
+        self.assertEqual((code, answer), (200, saved))
+        self.assertEqual(account.call_args[0][1:], ("save", "", "", "/tmp/snapshots"))
+        verified = {"ok": True, "username": "tester", "message": "能通"}
+        with mock.patch.object(dashboard.botgit, "account", return_value=verified) as account:
+            code, answer = self.panel.post("/api/gitlab/account", {"host": "git.example", "token": "placeholder-token", "verify_only": True})
+        self.assertEqual((code, answer), (200, verified))
+        self.assertEqual(account.call_args[0][1:], ("verify", "git.example", "placeholder-token", ""))
+
+    def test_the_dirs_route_lists_the_folders_under_the_path_asked(self) -> None:
+        listed = {"ok": True, "path": "/tmp", "parent": "/", "dirs": [{"name": "repos", "path": "/tmp/repos"}], "truncated": False}
+        with mock.patch.object(dashboard.botgit, "list_dirs", return_value=listed) as dirs:
+            code, answer = self.panel.get("/api/gitlab/dirs?path=%2Ftmp")
+        self.assertEqual((code, answer), (200, listed))
+        self.assertEqual(dirs.call_args[0][1:], ("/tmp",))
+        with mock.patch.object(dashboard.botgit, "list_dirs", return_value=listed) as dirs:
+            code, answer = self.panel.get("/api/gitlab/dirs")
+        self.assertEqual((code, answer), (200, listed))
+        self.assertEqual(dirs.call_args[0][1:], ("",))
+        # A folder that cannot be read is said so, not shown as an empty one.
+        refused = {"ok": False, "error": "没有权限读这个文件夹。"}
+        with mock.patch.object(dashboard.botgit, "list_dirs", return_value=refused):
+            code, answer = self.panel.get("/api/gitlab/dirs?path=%2Fprivate")
+        self.assertEqual((code, answer), (200, refused))
+
+    def test_only_the_panels_page_may_change_the_gitlab_account(self) -> None:
+        self.assertEqual(self.panel.post("/api/gitlab/account", {"token": "x"}, marker=False)[0], 403)
+        self.assertEqual(self.panel.post("/api/gitlab/pull", {}, marker=False)[0], 403)
+        self.assertEqual(self.panel.post("/api/gitlab/account", {"token": "x"}, origin="https://elsewhere.example")[0], 403)
+
+    def test_the_pull_routes_report_and_start_the_pull(self) -> None:
+        listed = {"ok": True, "running": False, "job": "", "total": 0, "done": 0, "current": "", "cloned": 0, "updated": 0, "current_count": 0, "skipped": 0, "failed": 0, "problems": [], "started_at": "", "ended_at": "", "error": ""}
+        with mock.patch.object(dashboard.botgit, "pull_status", return_value=listed) as pull:
+            code, answer = self.panel.get("/api/gitlab/pull")
+        self.assertEqual((code, answer), (200, listed))
+        self.assertEqual(pull.call_args[0][1:], ())
+        started = {"ok": True, "started": True, "job": "job-1"}
+        with mock.patch.object(dashboard.botgit, "start_pull", return_value=started) as start:
+            code, answer = self.panel.post("/api/gitlab/pull", {})
+        self.assertEqual((code, answer), (200, started))
+        self.assertEqual(start.call_args[0][1:], ())
 
 
 class PanelScriptTest(unittest.TestCase):

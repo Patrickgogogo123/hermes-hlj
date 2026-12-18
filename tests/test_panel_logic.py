@@ -49,9 +49,9 @@ def page_logic() -> str:
         between("const OUTLET=", "const STATE="),
         between("const LANES=", "const esc="),
         between("function outletOf(id){", "function thumb(b){"),
-        between("function layout(flow,room){", "// One sentence on how work goes down the flow"),
-        between("function selTools(){", "// A pipe between two bots"),
-        between("// ---- the flow as the owner draws it", "// A line being dragged follows the pointer"),
+        between("function layout(flow,room){", "function selTools(){"),
+        between("function selTools(){", "function wave(x1,y1,x2,y2){"),
+        between("function flowNode(id){", "function moveWire(e){"),
     ])
 
 
@@ -65,12 +65,11 @@ def card_logic() -> str:
 
     return "\n".join([
         between("function nameOf(id){", "function avatar(bot,cls){"),
-        between("function nodeState(b){", "// Where every card goes"),
-        between("function flowText(){", "function selTools(){"),
-        between("function outletSecretHtml(", "// A way out's settings"),
-        between("// ---- the ways out", "async function showOutlet(id){"),
+        between("function nodeState(b){", "function layout(flow,room){"),
+        between("function outletSecretHtml(", "async function showOutlet(id){"),
+        between("function nextOutletId(way){", "async function showOutlet(id){"),
         between("function showSettingsTab(", "async function saveSoul(reset){"),
-        between("// ---- 新手指引", "// ---- wiring"),
+        between("const LANE_TEXT={", "document.addEventListener('click',async e=>{"),
     ])
 
 
@@ -78,7 +77,7 @@ def picker_logic() -> str:
     """The parts that choose a model out of the vendors' lists: what a dialog opens on, and what a pick fills in."""
     script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
     a, b = script.index("const esc="), script.index("const $=")
-    c = script.index("// ---- the models there are to choose from")
+    c = script.index("function pickOpen(prefix,list,current,editable,maker){")
     return script[a:b] + "\n" + script[c:script.index("async function showSettings(id){", c)]
 
 
@@ -267,7 +266,7 @@ class OutletCardTests(unittest.TestCase):
             {"id": "outgitlab", "way": "gitlab", "name": "GitLab MR", "types": ["debug"], "configured": True, "detail": "git.example.test"},
             {"id": "outspec", "way": "spec", "name": "spec.md", "types": ["requirement"], "configured": True, "detail": ""},
         ]
-        out = self.run_page(flow, "{webhook:nodeHtml(cardOf('outwebhook'),{x:1,y:2}),gitlab:nodeHtml(cardOf('outgitlab'),{x:1,y:2}),spec:nodeHtml(cardOf('outspec'),{x:1,y:2}),names:[nameOf('outwebhook'),nameOf('fixer'),cardOf('outwebhook').role,cardOf('nobody')],text:flowText()}", outlets, [{"id": bot_id, "name": bot_id, "role": ROLES[bot_id]} for bot_id in LIBRARY])
+        out = self.run_page(flow, "{webhook:nodeHtml(cardOf('outwebhook'),{x:1,y:2}),gitlab:nodeHtml(cardOf('outgitlab'),{x:1,y:2}),spec:nodeHtml(cardOf('outspec'),{x:1,y:2}),names:[nameOf('outwebhook'),nameOf('fixer'),cardOf('outwebhook').role,cardOf('nobody')]}", outlets, [{"id": bot_id, "name": bot_id, "role": ROLES[bot_id]} for bot_id in LIBRARY])
         self.assertIn('class="node outlet nokey"', out["webhook"])
         self.assertIn("没配置", out["webhook"])
         self.assertIn("接：使用咨询", out["webhook"])
@@ -278,7 +277,6 @@ class OutletCardTests(unittest.TestCase):
         self.assertIn("接：排障", out["gitlab"])
         self.assertNotIn('title="按住拖到另一张卡片', out["spec"])
         self.assertEqual(out["names"], ["出口「群消息」", "fixer", "outlet", None])
-        self.assertEqual(out["text"], "m4 把事项派下去；qwen、ds、glm 查日志、查数仓、读代码；glm54 裁定、写稿；fixer 在工作副本里改代码；从出口送出去：群消息（使用咨询）、GitLab MR（排障）、spec.md（需求）。点开任何一个 bot，看它和别的 bot 说了什么。")
 
     def test_the_selection_tools_name_a_way_out_and_the_work_it_takes(self) -> None:
         flow = shipped()
@@ -345,7 +343,8 @@ class OutletCardTests(unittest.TestCase):
         self.assertIn("GITLAB_TOKEN", out["gitlab"])
         self.assertIn('data-act="outlet-check"', out["gitlab"])
         self.assertIn('data-act="outlet-secret-save"', out["gitlab"])
-        self.assertIn("只写进本机的 .env", out["gitlab"])
+        self.assertNotIn("只写进本机的 .env", out["gitlab"])
+        self.assertNotIn("粘贴，保存后不再显示", out["gitlab"])
         self.assertIn('type="text"', out["webhook"])
         self.assertIn("disabled", out["webhook"])
         self.assertNotIn('data-act="outlet-secret-save"', out["webhook"])
@@ -415,6 +414,581 @@ class PickTests(unittest.TestCase):
         self.assertIn("disabled", out["html"])
         out = self.pick("renderPick();", answer={"ok": False})
         self.assertEqual((out["vendor"], out["html"]), ("", ""))
+
+
+CHAT_MARK_START = "const chat={busy:false,hist:[],model:'',hasKey:null,sig:''};"
+CHAT_MARK_END = "function closeOverlay(){"
+
+
+def chat_logic() -> str:
+    """The main chat and the GitLab dialog as the page runs them, with the renderMain that picks a page by S.view."""
+    script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+    a = script.index(CHAT_MARK_START)
+    b = script.index(CHAT_MARK_END, a)
+    c = script.index("function renderMain(){")
+    d = script.index("function closePanes(){$('#sidebar')", c)
+    e = script.index("function closeOverlay(){")
+    g = script.index("function askCancel(){", e)
+    return script[a:b] + "\n" + script[c:d] + "\n" + script[e:g]
+
+
+def theme_logic() -> str:
+    """The three colour settings and how one of them is put on the page."""
+    script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+    a = script.index("const theme={mode:'system'};")
+    b = script.index("function init(){", a)
+    return script[a:b]
+
+
+def state_view() -> str:
+    """The S the page starts with, to read the view it opens on."""
+    script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+    a = script.index("const S={")
+    b = script.index("function botById(id){", a)
+    return script[a:b]
+
+
+def pull_state(running: bool, done: int, total: int, current: str = "", **extra) -> dict:
+    """What the panel answers for a pull in progress: running until the last repo is done."""
+    state = {"ok": True, "running": running, "job": "j1", "total": total, "done": done, "current": current, "cloned": 0, "updated": 0,
+             "current_count": 0, "skipped": 0, "failed": 0, "problems": [], "started_at": "2026-12-18 10:00:00", "ended_at": "", "error": ""}
+    state.update(extra)
+    return state
+
+
+class ChatAndGitlabTests(unittest.TestCase):
+    """The main chat and the GitLab account dialog: what the page opens on, what it sends, and what it never shows."""
+
+    SECRET = "glpat-NOT-A-REAL-TOKEN-7f3a"
+
+    GITLAB_STATUS = {"ok": True, "host": "git.hunliji.com", "default_host": "git.hunliji.com", "has_token": True, "from_shell": False,
+                     "account": "zhangsan", "repo_root": "/srv/hlj/repos", "default_root": "/home/hlj/.hlj/repos", "repos": 12}
+
+    def run_chat(self, answers: dict, steps: str, demo: bool = False) -> dict:
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        harness = "\n".join([
+            "let demo=" + json.dumps(demo) + ";",
+            "const calls=[],statuses=[],queue=[],delays=[];let timerId=1,ticked=0,defer=null;",
+            "const S={view:'flow',split:50,mainBuilt:false,item:null,itemData:null,mainKey:'',itemSig:'',flowSig:'',editing:false,sel:null};",
+            "const mk=id=>({id,innerHTML:'',textContent:'',hidden:false,disabled:false,value:'',scrollTop:0,scrollHeight:0,attrs:{},className:'',"
+            "setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];},"
+            "classList:{on:false,toggle(c,f){if(c==='on')this.on=!!f;},add(){},remove(){}},focus(){}});",
+            "const els=new Proxy({},{get:(t,k)=>{if(typeof k==='string'&&!(k in t))t[k]=mk(k);return t[k];}});",
+            "const $=sel=>{const id=String(sel||'').replace(/^#/,'');return els[id]||(els[id]=mk(id));};",
+            "const rootStyle={props:{},setProperty(k,v){this.props[k]=v;}};"
+            "const document={body:{dataset:{}},documentElement:{dataset:{},style:rootStyle},hidden:false,getElementById:id=>els[id]||null};",
+            "const window={scrollTo(){}};",
+            "const status=(t,err)=>statuses.push([String(t||''),!!err]);",
+            "const isDemo=()=>demo;",
+            "const tick=async()=>{ticked++;};",
+            "const setTimeout=(fn,ms)=>{delays.push(ms);const id=timerId++;queue.push({id,fn});return id;};",
+            "const clearTimeout=id=>{const i=queue.findIndex(x=>x.id===id);if(i>=0)queue.splice(i,1);};",
+            "const POST={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};",
+            "const icon=()=>'';",
+            "const renderItem=()=>{},renderFlow=()=>{},renderSide=()=>{},closePanes=()=>{},relayout=()=>{},tour={on:false},tourEnd=()=>{};",
+            "const localStorage={v:{},setItem(k,x){this.v[k]=x;},getItem(k){return this.v[k]||null;}};",
+            ESC,
+            "const answers=" + json.dumps(answers) + ";",
+            "const seen={};",
+            "const api=async(url,opt)=>{const method=(opt&&opt.method)||'GET';const body=opt&&opt.body?JSON.parse(opt.body):null;calls.push({url,method,body});"
+            "const k=method+' '+url,a=answers[k];if(a===undefined)return {ok:false,error:'no route '+k};"
+            "if(a==='DEFER')return new Promise(r=>{defer=r;});"
+            "if(Array.isArray(a)){const i=seen[k]||0;seen[k]=i+1;return a[Math.min(i,a.length-1)];}"
+            "return a;};",
+            "const flush=async()=>{for(let i=0;i<10;i++)await new Promise(r=>setImmediate(r));};",
+            "const pump=async()=>{const q=queue.splice(0);for(const x of q)await x.fn();await flush();};",
+            "const release=x=>{const d=defer;defer=null;if(d)d(x);};",
+            "const report=o=>process.stdout.write(JSON.stringify(o));",
+            chat_logic(),
+            "(async()=>{",
+            steps,
+            "})().catch(e=>{process.stdout.write(JSON.stringify({error:String((e&&e.stack)||e)}));});",
+        ])
+        done = subprocess.run(["node", "-"], input=harness, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout)
+        self.assertNotIn("error", out, out.get("error"))
+        return out
+
+    def test_the_page_opens_on_the_main_chat_and_shows_the_panel_s_record(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        done = subprocess.run(["node", "-"], input=state_view() + "\nprocess.stdout.write(JSON.stringify([S.view,Object.keys(S).includes('focus')]));\n", text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # 两栏并排是出厂的样子：左边主聊天，右边流程图；没有别的排法可选。
+        self.assertEqual(json.loads(done.stdout), ["flow", False])
+
+        answers = {
+            "GET /api/assist": {"ok": True, "provider": "zhipu", "model": "glm-5.4", "key_name": "ZHIPU_API_KEY", "has_key": True, "from_shell": False},
+            "GET /api/assist/history": {"ok": True, "history": [
+                {"role": "user", "text": "<b>#12 到哪一步了</b>"},
+                {"role": "assistant", "text": "在查日志 <script>alert(1)</script>", "actions": ["<i>看了</i> #12", "派了定位"]},
+                {"role": "assistant", "text": "<img src=x onerror=1>", "err": True},
+            ]},
+        }
+        steps = (
+            "renderMain();await flush();"
+            "const first={html:els.main.innerHTML,log:els['chat-log'].innerHTML,view:document.body.dataset.view,focus:document.body.dataset.focus||'',"
+            "model:els['chat-model'].textContent,modelHidden:els['chat-model'].hidden,"
+            "right:els.right.innerHTML,calls:calls.map(c=>c.method+' '+c.url)};"
+            "report({first});"
+        )
+        out = self.run_chat(answers, steps)
+        first = out["first"]
+        self.assertEqual((first["view"], first["focus"]), ("flow", ""))
+        for piece in ('<div class="split" id="split">', 'id="pane-chat"', 'id="divider"', 'id="pane-flow"', '<div class="chat" id="chat">', "主聊天", "清空对话", "GitLab 账号", 'id="chat-text"', 'id="chat-send"'):
+            self.assertIn(piece, first["html"])
+        self.assertIn("GET /api/assist/history", first["calls"])
+        self.assertIn("GET /api/assist", first["calls"])
+        self.assertEqual(first["model"], "glm-5.4")
+        self.assertFalse(first["modelHidden"])
+        self.assertIn('id="flow"', first["right"])
+        log = first["log"]
+        # The owner's words lean right, the assistant's lean left; every word is escaped rather than run as markup.
+        self.assertIn('class="chat-line me"', log)
+        self.assertIn("&lt;b&gt;#12 到哪一步了&lt;/b&gt;", log)
+        self.assertNotIn("<b>#12", log)
+        self.assertIn('class="chat-line bot"', log)
+        self.assertIn('class="chat-acts"', log)
+        self.assertIn("&lt;i&gt;看了&lt;/i&gt; #12", log)
+        self.assertIn("派了定位", log)
+        self.assertNotIn("<i>看了</i>", log)
+        self.assertNotIn("<script>alert(1)</script>", log)
+        self.assertIn('class="chat-line bot err"', log)
+        self.assertIn("&lt;img src=x onerror=1&gt;", log)
+        self.assertNotIn("<img src=x", log)
+        # 两栏一直都在：左边主聊天，右边流程图。
+        self.assertIn('id="pane-chat"', first["html"])
+        self.assertIn('id="pane-flow"', first["html"])
+
+        # A model with no key yet is marked missing instead of quietly showing only the model's name.
+        missing = self.run_chat(
+            {"GET /api/assist": {"ok": True, "model": "glm-5.4", "has_key": False},
+             "GET /api/assist/history": {"ok": True, "history": []}},
+            "renderMain();await flush();report({tag:els['chat-model'].textContent,hidden:els['chat-model'].hidden,log:els['chat-log'].innerHTML});",
+        )
+        self.assertIn("缺密钥", missing["tag"])
+        self.assertIn("glm-5.4", missing["tag"])
+        self.assertFalse(missing["hidden"])
+        # 空着的主聊天不再放说明文字。
+        self.assertEqual(missing["log"], "")
+
+    def test_the_floating_assistant_is_gone_and_the_chat_and_the_flow_stand_side_by_side(self) -> None:
+        for gone in ("assist-fab", "ASSIST_STORE", "hlj-assist", 'id="assist"', "assistToggle", "assistSend", "assistLoad", "assistRender", "assistLine", 'class="assist'):
+            self.assertNotIn(gone, PAGE)
+        # 本机只记三样：配色、分栏的比例、引导看过没有。
+        keys = set(re.findall(r"localStorage\.(?:getItem|setItem)\('([^']+)'", PAGE))
+        self.assertEqual(keys, {"hlj-theme", "hlj-split", "hlj-tour"})
+        # 顶栏只有「并排」：没有主聊天、流程图两个单栏选项，也没有切换它们的代码和样式。
+        self.assertIn('<span id="view-both" class="on">并排</span>', PAGE)
+        for gone in ('id="view-chat"', 'id="view-flow"', 'data-act="view-', "setView", "syncViewTabs", "data-focus", "S.focus"):
+            self.assertNotIn(gone, PAGE)
+        self.assertRegex(PAGE, r"view:\s*'flow'")
+        # 分隔条和两栏都在样式里，任何宽度下都并排。
+        self.assertIn('class="divider"', PAGE)
+        # 右栏放不下整张流程图时，整张等比缩小：包一层按缩小后的尺寸占位，连线和拖动都按画布自己的像素算。
+        self.assertIn('class="canvas-wrap"', PAGE)
+        self.assertIn("data-scale=", PAGE)
+        self.assertIn("function flowScale(){", PAGE)
+        self.assertIn("el.offsetLeft", PAGE)
+        self.assertIn("grid-template-columns:minmax(0,var(--chat,50%)) 12px minmax(0,1fr)", PAGE)
+        self.assertIn('id="gitlab-token" type="password"', PAGE)
+        self.assertIn("/api/gitlab/account", PAGE)
+        self.assertIn("/api/gitlab/pull", PAGE)
+
+    def test_the_divider_decides_how_much_of_the_room_the_chat_takes(self) -> None:
+        answers = {
+            "GET /api/assist": {"ok": True, "model": "glm-5.4", "has_key": True},
+            "GET /api/assist/history": {"ok": True, "history": []},
+        }
+        out = self.run_chat(
+            answers,
+            "renderMain();await flush();"
+            "setSplit(30);const a={split:S.split,css:rootStyle.props['--chat'],saved:localStorage.v['hlj-split']||''};"
+            "setSplit(90,false);const b={split:S.split,css:rootStyle.props['--chat'],saved:localStorage.v['hlj-split']};"
+            "setSplit(10);const c={split:S.split,css:rootStyle.props['--chat'],saved:localStorage.v['hlj-split']};"
+            "report({a,b,c});",
+        )
+        # 拖的时候只改宽度，松手（或者用键盘调）才记下来；两头都留着一截，不会把哪一栏挤没。
+        self.assertEqual((out["a"]["split"], out["a"]["css"], out["a"]["saved"]), (30, "30.00%", "30"))
+        self.assertEqual((out["b"]["split"], out["b"]["css"], out["b"]["saved"]), (72, "72.00%", "30"))
+        self.assertEqual((out["c"]["split"], out["c"]["saved"]), (28, "28"))
+
+    def test_the_colours_follow_the_system_until_the_owner_picks_one(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        check = "\n".join([
+            "const els={};const $=s=>els[String(s).slice(1)]||(els[String(s).slice(1)]={innerHTML:'',attrs:{},setAttribute(k,v){this.attrs[k]=v;}});",
+            "const document={documentElement:{dataset:{}}};",
+            "let dark=false;const window={matchMedia:()=>({get matches(){return dark;},addEventListener(){},addListener(){}})};",
+            "const icon=n=>'<i>'+n+'</i>';",
+            theme_logic(),
+            "applyTheme();const a={theme:document.documentElement.dataset.theme,icon:els.theme.innerHTML,label:els.theme.attrs['aria-label']};",
+            "dark=true;applyTheme();const b={theme:document.documentElement.dataset.theme};",
+            "theme.mode='light';applyTheme();const c={theme:document.documentElement.dataset.theme};",
+            "theme.mode='dark';applyTheme();const d={theme:document.documentElement.dataset.theme};",
+            "process.stdout.write(JSON.stringify({a,b,c,d}));",
+        ])
+        done = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout)
+        # 跟系统：系统是浅色就是浅色，系统换成深色，页面跟着换；自己挑了哪一档，就不再跟系统变。
+        self.assertEqual(out["a"]["theme"], "light")
+        self.assertIn("auto", out["a"]["icon"])
+        self.assertIn("跟随系统", out["a"]["label"])
+        self.assertEqual(out["b"]["theme"], "dark")
+        self.assertEqual(out["c"]["theme"], "light")
+        self.assertEqual(out["d"]["theme"], "dark")
+
+    def test_sending_posts_only_the_text_and_refreshes_the_overview(self) -> None:
+        answers = {
+            "GET /api/assist": {"ok": True, "model": "glm-5.4", "has_key": True},
+            "GET /api/assist/history": {"ok": True, "history": []},
+            "POST /api/assist": {"ok": True, "reply": "建好了，<b>新 bot</b> 在定位带上。", "actions": ["建了 bot", "连了线"]},
+        }
+        out = self.run_chat(
+            answers,
+            "renderMain();await flush();els['chat-text'].value=' 建一个定位 bot ';await chatSend();"
+            "const posts=calls.filter(c=>c.url==='/api/assist'&&c.method==='POST');"
+            "report({posts:posts.map(c=>c.body),keys:Object.keys(posts[0].body),ticked,log:els['chat-log'].innerHTML,box:els['chat-text'].value,send:els['chat-send'].disabled});",
+        )
+        self.assertEqual(out["posts"], [{"text": "建一个定位 bot"}])
+        self.assertEqual(out["keys"], ["text"])
+        self.assertEqual(out["ticked"], 1)
+        self.assertEqual(out["box"], "")
+        self.assertFalse(out["send"])
+        self.assertIn("建好了，&lt;b&gt;新 bot&lt;/b&gt; 在定位带上。", out["log"])
+        self.assertNotIn("<b>新 bot</b>", out["log"])
+        self.assertIn("建了 bot", out["log"])
+        self.assertIn("连了线", out["log"])
+        self.assertIn('class="chat-line me"', out["log"])
+
+        # While the panel is still answering the box is locked; the reply unlocks it and refreshes the overview.
+        mid = self.run_chat(
+            {"GET /api/assist": {"ok": True, "model": "m", "has_key": True},
+             "GET /api/assist/history": {"ok": True, "history": []},
+             "POST /api/assist": "DEFER"},
+            "renderMain();await flush();els['chat-text'].value='在吗';const p=chatSend();await flush();"
+            "const during=els['chat-send'].disabled;release({ok:true,reply:'在的',actions:[]});await p;await flush();"
+            "report({during,after:els['chat-send'].disabled,ticked,log:els['chat-log'].innerHTML});",
+        )
+        self.assertTrue(mid["during"])
+        self.assertFalse(mid["after"])
+        self.assertEqual(mid["ticked"], 1)
+        self.assertIn("在的", mid["log"])
+
+        failed = self.run_chat(
+            {"GET /api/assist": {"ok": True, "model": "m", "has_key": True},
+             "GET /api/assist/history": {"ok": True, "history": []},
+             "POST /api/assist": {"ok": False, "error": "<b>模型</b>没接通"}},
+            "renderMain();await flush();els['chat-text'].value='在吗';await chatSend();report({log:els['chat-log'].innerHTML,ticked});",
+        )
+        self.assertIn("chat-line bot err", failed["log"])
+        self.assertIn("&lt;b&gt;模型&lt;/b&gt;没接通", failed["log"])
+        self.assertNotIn("<b>模型</b>", failed["log"])
+
+    def test_clearing_posts_to_clear_and_reloads_the_history(self) -> None:
+        answers = {
+            "GET /api/assist": {"ok": True, "model": "m", "has_key": True},
+            "GET /api/assist/history": [{"ok": True, "history": [{"role": "user", "text": "旧话"}]}, {"ok": True, "history": []}],
+            "POST /api/assist/clear": {"ok": True},
+        }
+        out = self.run_chat(
+            answers,
+            "renderMain();await flush();const before=els['chat-log'].innerHTML;await chatClear();"
+            "report({before,after:els['chat-log'].innerHTML,calls:calls.map(c=>c.method+' '+c.url),statuses});",
+        )
+        self.assertIn("旧话", out["before"])
+        self.assertNotIn("旧话", out["after"])
+        self.assertEqual(out["after"], "")
+        self.assertEqual(out["calls"], ["GET /api/assist", "GET /api/assist/history", "POST /api/assist/clear", "GET /api/assist", "GET /api/assist/history"])
+        self.assertIn(["对话清空了。", False], out["statuses"])
+
+    def test_demo_mode_only_shows_the_notice_in_the_chat_and_the_dialog(self) -> None:
+        answers = {
+            "GET /api/assist": {"ok": False, "error": "演示模式只用来查看。"},
+            "GET /api/assist/history": {"ok": False, "error": "演示模式只用来查看。"},
+        }
+        out = self.run_chat(
+            answers,
+            "renderMain();await flush();els['chat-text'].value='帮我建个 bot';await chatSend();await showGitlab();"
+            "report({demoHidden:els['chat-demo'].hidden,inputHidden:els['chat-input'].hidden,send:els['chat-send'].disabled,clear:els['chat-clear'].disabled,"
+            "log:els['chat-log'].innerHTML,statuses,overlay:els.overlay.innerHTML,posts:calls.filter(c=>c.method==='POST').length,"
+            "gitlab:calls.filter(c=>c.url.indexOf('gitlab')>=0).length});",
+            demo=True,
+        )
+        self.assertFalse(out["demoHidden"])
+        self.assertTrue(out["inputHidden"])
+        self.assertTrue(out["send"])
+        self.assertTrue(out["clear"])
+        self.assertIn("演示模式只用来查看", out["log"])
+        self.assertIn("演示模式只用来查看", out["overlay"])
+        self.assertEqual(out["posts"], 0)
+        self.assertEqual(out["gitlab"], 0)
+        self.assertIn(["演示模式只用来查看", True], out["statuses"])
+
+    def test_the_gitlab_dialog_verifies_saves_and_never_shows_the_token(self) -> None:
+        secret = self.SECRET
+        status0 = dict(self.GITLAB_STATUS)
+        answers = {
+            "GET /api/gitlab/account": status0,
+            "GET /api/gitlab/pull": {"ok": True, "running": False, "job": "", "total": 0, "done": 0, "current": "", "cloned": 0, "updated": 0,
+                                     "current_count": 0, "skipped": 0, "failed": 0, "problems": [], "error": ""},
+            "POST /api/gitlab/account": [
+                {"ok": False, "error": "401：令牌 " + secret + " 不能用", "code": "unauthorized"},
+                {"ok": True, "username": "zhangsan", "message": "验证通过"},
+                {**status0, "repo_root": "/srv/hlj/snapshots", "message": "已保存本地保存位置。"},
+            ],
+        }
+        last_post = "calls.filter(c=>c.url==='/api/gitlab/account'&&c.method==='POST').slice(-1)[0].body"
+        steps = (
+            "await showGitlab();"
+            "const opened={html:els.overlay.innerHTML,status:els['gitlab-status'].innerHTML,token:els['gitlab-token'].value,calls:calls.map(c=>c.method+' '+c.url)};"
+            # 验证：只带令牌和 verify_only；地址是固定的，保存位置也不进验证请求；面板的回音里带着令牌，页面也要把它抹掉。
+            "els['gitlab-token'].value=" + json.dumps(secret) + ";await gitlabVerify();"
+            "const verified={body:" + last_post + ",result:els['gitlab-result'].textContent,token:els['gitlab-token'].value,html:els.overlay.innerHTML,cls:els['gitlab-result'].className};"
+            # 验证：改过保存位置之后再验证，请求里依然只有令牌。
+            "els['gitlab-root'].value='/srv/hlj/snapshots';els['gitlab-token'].value=" + json.dumps(secret) + ";await gitlabVerify();"
+            "const second={body:" + last_post + ",result:els['gitlab-result'].textContent,token:els['gitlab-token'].value,html:els.overlay.innerHTML};"
+            # 保存：只改了保存位置，令牌没填，请求里就没有 token，更没有空串。
+            "els['gitlab-token'].value='';await gitlabSave();"
+            "const saved={body:" + last_post + ",result:els['gitlab-result'].textContent,html:els.overlay.innerHTML,status:els['gitlab-status'].innerHTML,root:els['gitlab-root'].value,token:els['gitlab-token'].value};"
+            # 保存：令牌和保存位置都改了，两个字段都带上。
+            "els['gitlab-root'].value='/srv/hlj/other';els['gitlab-token'].value=" + json.dumps(secret) + ";await gitlabSave();"
+            "const both={body:" + last_post + ",result:els['gitlab-result'].textContent,html:els.overlay.innerHTML,token:els['gitlab-token'].value};"
+            # 什么都没改就不发请求，免得把已经保存的令牌和位置覆盖掉。
+            "const before=calls.length;els['gitlab-token'].value='';await gitlabSave();"
+            "report({opened,verified,second,saved,both,blank:{result:els['gitlab-result'].textContent,calls:calls.length-before}});"
+        )
+        out = self.run_chat(answers, steps)
+        opened = out["opened"]
+        self.assertIn('type="password"', opened["html"])
+        self.assertIn('id="gitlab-token"', opened["html"])
+        # 地址是固定的：页面上只显示它，没有能改它的输入框，也不再解释它。
+        self.assertNotIn('id="gitlab-host"', opened["html"])
+        self.assertIn('<dt>地址</dt><dd class="mono">git.hunliji.com</dd>', opened["html"])
+        self.assertNotIn("地址是固定的", opened["html"])
+        self.assertNotIn("HLJ_GITLAB_HOST", opened["html"])
+        # 本地保存位置可以改：框里是现在用的位置，旁边是「浏览…」；输入框里不再放占位提示。
+        self.assertIn('id="gitlab-root"', opened["html"])
+        self.assertIn('value="/srv/hlj/repos"', opened["html"])
+        self.assertNotIn("placeholder=", opened["html"])
+        self.assertIn('data-act="gitlab-browse"', opened["html"])
+        self.assertNotRegex(opened["html"], r'id="gitlab-token"[^>]*value=')
+        self.assertEqual(opened["token"], "")
+        for piece in ("已配置", "zhangsan", "/srv/hlj/repos", "12 个", "本地保存位置"):
+            self.assertIn(piece, opened["html"])
+        self.assertNotIn("未配置", opened["html"])
+        self.assertIn("GET /api/gitlab/account", opened["calls"])
+        self.assertIn("GET /api/gitlab/pull", opened["calls"])
+
+        self.assertEqual(out["verified"]["body"], {"token": secret, "verify_only": True})
+        self.assertIn("不能用", out["verified"]["result"])
+        self.assertIn("令牌已隐去", out["verified"]["result"])
+        self.assertNotIn(secret, out["verified"]["result"])
+        self.assertNotIn(secret, out["verified"]["html"])
+        self.assertEqual(out["verified"]["token"], "")
+        self.assertIn("bad", out["verified"]["cls"])
+
+        self.assertEqual(out["second"]["body"], {"token": secret, "verify_only": True})
+        self.assertIn("可用：zhangsan", out["second"]["result"])
+        self.assertNotIn(secret, out["second"]["result"])
+        self.assertNotIn(secret, out["second"]["html"])
+        self.assertEqual(out["second"]["token"], "")
+
+        self.assertEqual(out["saved"]["body"], {"root": "/srv/hlj/snapshots"})
+        self.assertNotIn("token", out["saved"]["body"])
+        self.assertIn("已保存", out["saved"]["result"])
+        self.assertIn("/srv/hlj/snapshots", out["saved"]["status"])
+        self.assertEqual(out["saved"]["root"], "/srv/hlj/snapshots")
+        self.assertNotIn(secret, out["saved"]["html"])
+        self.assertEqual(out["saved"]["token"], "")
+
+        self.assertEqual(out["both"]["body"], {"token": secret, "root": "/srv/hlj/other"})
+        self.assertNotIn(secret, out["both"]["result"])
+        self.assertNotIn(secret, out["both"]["html"])
+        self.assertEqual(out["both"]["token"], "")
+
+        self.assertEqual(out["blank"]["calls"], 0)
+        self.assertIn("填了令牌或改了本地保存位置", out["blank"]["result"])
+
+        # A fresh machine: no token yet, no account cached, and the dialog says so without inventing a value.
+        fresh = self.run_chat(
+            {"GET /api/gitlab/account": {"ok": True, "host": "", "default_host": "git.hunliji.com", "has_token": False, "from_shell": False,
+                                         "account": "", "repo_root": "/home/hlj/.hlj/repos", "default_root": "/home/hlj/.hlj/repos", "repos": 0},
+             "GET /api/gitlab/pull": {"ok": True, "running": False, "job": "", "total": 0, "done": 0, "current": "", "cloned": 0, "updated": 0,
+                                      "current_count": 0, "skipped": 0, "failed": 0, "problems": [], "error": ""}},
+            "await showGitlab();report({status:els['gitlab-status'].innerHTML,html:els.overlay.innerHTML});",
+        )
+        self.assertIn("未配置", fresh["html"])
+        self.assertIn('<dt>地址</dt><dd class="mono">git.hunliji.com</dd>', fresh["html"])
+        self.assertNotIn("地址是固定的", fresh["html"])
+        self.assertIn("0 个", fresh["html"])
+
+    def test_the_owner_picks_the_snapshot_folder_by_walking_the_folders(self) -> None:
+        status0 = dict(self.GITLAB_STATUS)
+        answers = {
+            "GET /api/gitlab/account": status0,
+            "GET /api/gitlab/pull": pull_state(False, 0, 0),
+            # The page sends the path percent-encoded, as a query value has to be.
+            "GET /api/gitlab/dirs?path=%2Fsrv%2Fhlj%2Frepos": {"ok": True, "path": "/srv/hlj/repos", "parent": "/srv/hlj", "truncated": False,
+                                                               "dirs": [{"name": "team", "path": "/srv/hlj/repos/team"}, {"name": "solo", "path": "/srv/hlj/repos/solo"}]},
+            "GET /api/gitlab/dirs?path=%2Fsrv%2Fhlj%2Frepos%2Fteam": {"ok": True, "path": "/srv/hlj/repos/team", "parent": "/srv/hlj/repos", "truncated": False,
+                                                                     "dirs": [{"name": "api", "path": "/srv/hlj/repos/team/api"}]},
+            "GET /api/gitlab/dirs?path=%2Fsrv%2Fhlj%2Fnot-yet": {"ok": True, "path": "/srv/hlj", "parent": "/srv", "wanted": "/srv/hlj/not-yet", "truncated": False,
+                                                                 "dirs": [{"name": "repos", "path": "/srv/hlj/repos"}]},
+            "POST /api/gitlab/account": {**status0, "repo_root": "/srv/hlj/repos/team", "message": "已保存本地保存位置。"},
+        }
+        steps = (
+            "await showGitlab();"
+            # 去选文件夹之前在框里写的东西，回来时原样还在；选文件夹从现在用的位置开始。
+            "els['gitlab-token'].value='typed-not-sent';els['gitlab-root'].value='/srv/hlj/repos';await gitlabBrowse();"
+            "const listed={html:els.overlay.innerHTML,calls:calls.map(c=>c.method+' '+c.url)};"
+            "await dirsOpen('/srv/hlj/repos/team');"
+            "const inside={html:els.overlay.innerHTML,here:gitlab.here};"
+            # 「用这个文件夹」：把选中的位置带回账号窗口，令牌不动。
+            "gitlab.draft.root=gitlab.here;await showGitlab();"
+            "const back={token:els['gitlab-token'].value,root:els['gitlab-root'].value,html:els.overlay.innerHTML};"
+            # 选完保存：请求里只有改过的位置，没有令牌。
+            "els['gitlab-token'].value='';await gitlabSave();"
+            "const saved={body:calls.filter(c=>c.method==='POST').slice(-1)[0].body,status:els['gitlab-status'].innerHTML,result:els['gitlab-result'].textContent};"
+            # 想选的位置还不存在：从它上面的文件夹开始，不多解释。
+            "await dirsOpen('/srv/hlj/not-yet');const notYet={html:els.overlay.innerHTML};"
+            "report({listed,inside,back,saved,notYet});"
+        )
+        out = self.run_chat(answers, steps)
+        listed = out["listed"]
+        self.assertIn("GET /api/gitlab/dirs?path=%2Fsrv%2Fhlj%2Frepos", listed["calls"])
+        self.assertIn('id="dirs-path"', listed["html"])
+        self.assertIn("/srv/hlj/repos", listed["html"])
+        self.assertIn('data-dir="/srv/hlj/repos/team"', listed["html"])
+        self.assertIn('data-dir="/srv/hlj/repos/solo"', listed["html"])
+        self.assertIn('data-dir="/srv/hlj"', listed["html"])
+        self.assertIn('data-act="gitlab-dir-here"', listed["html"])
+        self.assertIn('data-act="gitlab-browse-back"', listed["html"])
+        # 选文件夹的窗口里没有令牌框：令牌不会跑到第二个窗口里。
+        self.assertNotIn('id="gitlab-token"', listed["html"])
+
+        self.assertIn("/srv/hlj/repos/team/api", out["inside"]["html"])
+        self.assertEqual(out["inside"]["here"], "/srv/hlj/repos/team")
+
+        self.assertEqual(out["back"]["token"], "typed-not-sent")
+        self.assertEqual(out["back"]["root"], "/srv/hlj/repos/team")
+        self.assertIn('id="gitlab-token"', out["back"]["html"])
+
+        self.assertEqual(out["saved"]["body"], {"root": "/srv/hlj/repos/team"})
+        self.assertIn("/srv/hlj/repos/team", out["saved"]["status"])
+        self.assertIn("已保存", out["saved"]["result"])
+
+        self.assertNotIn("还不存在", out["notYet"]["html"])
+        self.assertIn('id="dirs-path">/srv/hlj</div>', out["notYet"]["html"])
+        self.assertIn('data-dir="/srv/hlj/repos"', out["notYet"]["html"])
+        self.assertIn("/api/gitlab/dirs", PAGE)
+
+    def test_the_page_carries_no_explanatory_paragraphs(self) -> None:
+        # 说明性的话全部去掉：怎么用、怎么处理数据、之后会发生什么，都不再写在页面上。
+        for gone in (
+            "把事项派下去", "点开任何一个 bot", "拖动卡片摆放", "要做什么就说一声", "等活派下来",
+            "定位报告到齐后才会裁定", "上游报告到齐后，裁判会在这里裁定", "裁定之后才写稿", "确认后才推送",
+            "地址是固定的", "HLJ_GITLAB_HOST", "只写进本机的 .env", "页面不显示、不记住这个值",
+            "代码快照会克隆到这个文件夹里", "还不存在，从它上面的文件夹开始选", "这个文件夹里没有子文件夹",
+            "密钥按服务商共用", "启动面板的终端里也设了这个变量", "先点厂商，再点型号", "面板自己定时截屏",
+            "读群走的是截屏加看图", "它听到的话是两层叠加", "和上面的设置合并后", "出口，点一下放一个到流程图上",
+            "库里现成的，点一下放到流程图上", "一个新的 bot 就是流程图上的一个节点", "粘贴，保存后不再显示",
+            "事项按类型走",
+            # 短的提示也一样：输入框占位、字段括号里的说明、角色简介、参数说明。
+            "留空就跟模型走", "不勾就是都接", "至少一类", "它的提示词（两级）", "（只读）",
+            "Markdown，留空", "（reasoning_effort）", "（enable_thinking）", "（max_tokens）", "其它参数（JSON）",
+            "单步预算", "你也可以直接贴", "演哪个角色（", "慢而深", "low · 快", "想做什么就说", "回车发送",
+            "企业微信里的群名", "例如 glm-5.3-flash", "已经有一把，要换再粘贴新的", "粘贴 GitLab 令牌",
+        ):
+            self.assertNotIn(gone, PAGE)
+        self.assertNotIn("placeholder=", PAGE)
+        self.assertNotIn("ROLE_HINT", PAGE)
+        # 样式和脚本里的注释也清掉了。
+        style = re.search(r"<style>(.*?)</style>", PAGE, re.S).group(1)
+        script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+        self.assertNotIn("/*", style)
+        self.assertNotRegex(script, r"(?m)^\s*//")
+        self.assertNotRegex(script, r"\s//")
+        # 状态和数据本身还在。
+        for kept in ("还没有记录。", "这一段还没有 bot 说话。", "现在没有未结的事项", "还没有配置群。", "置信度", "依据：", "演示模式只用来查看"):
+            self.assertIn(kept, PAGE)
+
+    def test_pulling_every_repo_polls_every_two_seconds_until_done(self) -> None:
+        answers = {
+            "GET /api/gitlab/account": self.GITLAB_STATUS,
+            "GET /api/gitlab/pull": [
+                pull_state(True, 0, 3, "team/api"),
+                pull_state(False, 3, 3, "", cloned=3, ended_at="2026-12-18 10:00:09"),
+                pull_state(True, 0, 2, "team/api"),
+                pull_state(True, 1, 2, "team/web", cloned=1),
+                pull_state(False, 2, 2, "", cloned=1, updated=1, problems=["team/old：有本地改动，跳过"], ended_at="2026-12-18 10:00:12"),
+            ],
+            "POST /api/gitlab/pull": {"ok": True, "started": True, "job": "j1"},
+        }
+        gets = "calls.filter(c=>c.method==='GET'&&c.url==='/api/gitlab/pull').length"
+        steps = (
+            # 打开弹窗时已有任务在跑：显示当下进度，并排上下一轮。
+            "await showGitlab();const opened={pull:els['gitlab-pull'].innerHTML,hidden:els['gitlab-pull'].hidden,queued:queue.length};"
+            "await pump();const afterOpen={queued:queue.length,gets:" + gets + "};"
+            "await gitlabPull();const started={queued:queue.length,post:calls.filter(c=>c.method==='POST'&&c.url==='/api/gitlab/pull').map(c=>c.body),pull:els['gitlab-pull'].innerHTML};"
+            "await pump();const mid={pull:els['gitlab-pull'].innerHTML,queued:queue.length};"
+            "await pump();const doneView={pull:els['gitlab-pull'].innerHTML,queued:queue.length,result:els['gitlab-result'].textContent};"
+            "report({opened,afterOpen,started,mid,doneView,delays,gets:" + gets + "});"
+        )
+        out = self.run_chat(answers, steps)
+        self.assertFalse(out["opened"]["hidden"])
+        self.assertIn("0 / 3", out["opened"]["pull"])
+        self.assertIn("team/api", out["opened"]["pull"])
+        self.assertIn("正在拉取", out["opened"]["pull"])
+        self.assertEqual(out["opened"]["queued"], 1)
+        self.assertEqual(out["afterOpen"]["queued"], 0)
+        self.assertEqual(out["afterOpen"]["gets"], 2)
+
+        self.assertEqual(out["started"]["post"], [{}])
+        self.assertIn("0 / 2", out["started"]["pull"])
+        self.assertIn("正在拉取", out["started"]["pull"])
+        self.assertEqual(out["started"]["queued"], 1)
+
+        self.assertIn("1 / 2", out["mid"]["pull"])
+        self.assertIn("当前仓库：", out["mid"]["pull"])
+        self.assertIn("team/web", out["mid"]["pull"])
+        self.assertIn("已克隆", out["mid"]["pull"])
+        self.assertEqual(out["mid"]["queued"], 1)
+
+        finished = out["doneView"]["pull"]
+        self.assertIn("2 / 2", finished)
+        for piece in ("已克隆", "已更新", "已是最新", "跳过", "失败", "team/old：有本地改动，跳过"):
+            self.assertIn(piece, finished)
+        self.assertNotIn("正在拉取", finished)
+        self.assertEqual(out["doneView"]["queued"], 0)
+        # Every poll is two seconds apart, and no more polls go out once the panel says it is no longer running.
+        self.assertEqual(out["delays"], [2000, 2000, 2000])
+        self.assertEqual(out["gets"], 5)
+
+    def test_closing_the_gitlab_dialog_stops_the_polling(self) -> None:
+        answers = {
+            "GET /api/gitlab/account": self.GITLAB_STATUS,
+            "GET /api/gitlab/pull": [
+                pull_state(False, 0, 0),
+                pull_state(True, 0, 4, "team/api"),
+                pull_state(True, 1, 4, "team/web"),
+            ],
+            "POST /api/gitlab/pull": {"ok": True, "started": True, "job": "j1"},
+        }
+        gets = "calls.filter(c=>c.method==='GET'&&c.url==='/api/gitlab/pull').length"
+        out = self.run_chat(
+            answers,
+            "await showGitlab();await gitlabPull();const queued=queue.length;closeOverlay();"
+            "const after=queue.length;const before=" + gets + ";await pump();"
+            "report({queued,after,before,afterGets:" + gets + "});",
+        )
+        self.assertEqual(out["queued"], 1)
+        self.assertEqual(out["after"], 0)
+        self.assertEqual(out["before"], 2)
+        self.assertEqual(out["afterGets"], 2)
 
 
 if __name__ == "__main__":

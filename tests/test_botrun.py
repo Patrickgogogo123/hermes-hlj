@@ -1543,6 +1543,29 @@ class EndedTurnTests(Case):
         self.assertEqual(bottools._cut("短问题", 200), "短问题")
 
 
+class IntakeRuleTests(Case):
+    """The collector is told it can look at the screen itself, and what it must not do there."""
+
+    def test_the_collector_is_told_it_can_look_at_the_screen_itself(self):
+        rule = botrun.RULES["intake"]
+        self.assertNotIn("读不到无影云窗口", rule)
+        for word in ("capture_screen", "run_command", "无影云", "企业微信", "主人贴给你的群消息", "make_item", "待核"):
+            self.assertIn(word, rule)
+        self.assertIn("只在需要看屏幕或点窗口时用 capture_screen，其余用 run_command", rule)
+        self.assertIn("不得点开会话", rule)
+        self.assertIn("不得输入", rule)
+        self.assertIn("不得发送任何消息", rule)
+        self.assertIn("除非主人在这一轮明确要求", rule)
+
+    def test_the_collector_is_offered_the_two_new_tools_and_its_own(self):
+        chat_id = botstore.home_chat_id("m4")
+        box = self.box("m4", "intake", None, chat_id)
+        self.assertEqual([spec["function"]["name"] for spec in box.specs()], ["capture_screen", "run_command", "make_item", "ask_owner"])
+        messages = botrun.build_messages(self.config, team(self.config)["m4"], "intake", chat_id, None, team(self.config))
+        self.assertIn("capture_screen", messages[0]["content"])
+        self.assertIn("run_command", messages[0]["content"])
+
+
 class ScreenshotTests(Case):
     """The pictures the owner sent reach the bot that localizes the matter as pictures, not as file names."""
 
@@ -1577,6 +1600,32 @@ class ScreenshotTests(Case):
         context = botstore.item(self.db, made["item"])["context"]
         self.assertEqual(context["screenshots"], ["/api/files/uploads/abcdef123456/shot.png"])
         self.assertEqual(context["screenshot_paths"], [str(self.picture)])
+
+    def test_a_picture_the_collector_took_reaches_the_item_and_the_locator(self):
+        chat_id = self.say_with_picture()
+        looked_at = b"\x89PNG\r\n\x1a\n" + b"1" * 32
+
+        def fake_tui(task, workdir, timeout=420, mcode_bin=""):
+            Path(workdir).mkdir(parents=True, exist_ok=True)
+            (Path(workdir) / "screen.png").write_bytes(looked_at)
+            return {"ok": True, "state": "done", "seconds": 12.0, "result": {"summary": "企业微信左侧有 3 个未读会话", "screenshots": []}}
+
+        with mock.patch.object(bottools.botcli, "run_tui", fake_tui), \
+                mock.patch.object(botflow.bothost, "start", lambda config, turn_id: {"ok": True, "turn_id": turn_id}):
+            box = self.box("m4", "intake", chat_id=chat_id)
+            looked = box.call("capture_screen", {"task": "看企业微信左侧会话列表并截图"})
+            made = box.call("make_item", {"title": "门店下不了单", "description": "企业微信里看到 3 个未读会话"})
+        self.assertTrue(looked["ok"], looked)
+        context = botstore.item(self.db, made["item"])["context"]
+        self.assertEqual(len(context["screenshot_paths"]), 2)
+        self.assertEqual(context["screenshot_paths"][0], str(self.picture))
+        taken = Path(context["screenshot_paths"][1])
+        self.assertEqual(taken.read_bytes(), looked_at)
+        self.assertTrue(taken.resolve().is_relative_to((Path(self.config["data_dir"]) / "attachments").resolve()))
+        self.assertEqual(context["screenshots"][0], "/api/files/uploads/abcdef123456/shot.png")
+        self.assertEqual(context["screenshots"][1], looked["screenshots"][0])
+        kinds = [part["type"] for part in self.pictures_in("locator", botstore.item(self.db, made["item"]))]
+        self.assertEqual(kinds, ["text", "image_url", "image_url"])
 
     def test_a_locator_is_shown_the_picture_itself(self):
         parts = self.pictures_in("locator", self.item_with_picture())

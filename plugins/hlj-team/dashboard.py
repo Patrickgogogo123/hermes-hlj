@@ -38,6 +38,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import botgraph  # noqa: E402
 import botassist  # noqa: E402
+import botgit  # noqa: E402
 import botgitlab  # noqa: E402
 import botmonitor  # noqa: E402
 import botkeys  # noqa: E402
@@ -686,6 +687,206 @@ def _assist_items(status: str) -> dict[str, Any]:
     return {"ok": True, "items": [{"number": row.get("number"), "title": str(row.get("title") or "")[:60], "status": row.get("status"), "type": row.get("task_type")} for row in rows]}
 
 
+def _clip(value: Any, limit: int = 400) -> Any:
+    """The same value with its long text cut short: enough for the assistant to read, never the whole report."""
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, list):
+        return [_clip(entry, limit) for entry in value[:20]]
+    if isinstance(value, dict):
+        return {str(key): _clip(entry, limit) for key, entry in value.items()}
+    return value
+
+
+def _report_line(report: Any) -> str:
+    """The one sentence a locator's report boils down to, cut short."""
+    data = report if isinstance(report, dict) else {}
+    return _clip(data.get("summary") or data.get("root_cause") or data.get("note") or "", 400)
+
+
+def _assist_item_detail(item: dict[str, Any], stage_word: str) -> dict[str, Any]:
+    """One item as the assistant reads it: the page's view cut down to what answers 「到哪一步了」."""
+    number = int(item["number"])
+    view = item_view(number) or {}
+    verdict_row = view.get("verdict") if isinstance(view.get("verdict"), dict) else None
+    return {
+        "number": number,
+        "title": _clip(view.get("title") or item.get("title") or "", 200),
+        "status": view.get("status") or item.get("status"),
+        "status_label": view.get("status_label") or "",
+        "task_type": view.get("task_type") or item.get("task_type") or "",
+        "task_label": view.get("task_label") or "",
+        "stage": stage_word,
+        "owner": view.get("owner_name") or "",
+        "reports": [
+            {"name": entry.get("name") or entry.get("bot") or "", "state": entry.get("state") or "", "summary": _report_line(entry.get("report"))}
+            for entry in view.get("reports") or []
+        ],
+        "verdict": None if verdict_row is None else {
+            "decision": verdict_row.get("decision") or "",
+            "summary": _clip(verdict_row.get("summary") or "", 400),
+            "insufficient": bool(verdict_row.get("insufficient")),
+            "missing": [str(gap)[:200] for gap in (verdict_row.get("missing") or [])][:10],
+        },
+        "fix": _clip(view.get("fix") or {}),
+        "outlets": [
+            {
+                "name": entry.get("name") or "", "state": entry.get("state") or "", "label": entry.get("label") or "",
+                "result": _clip(entry.get("result") or {}),
+            }
+            for entry in view.get("outlets") or []
+        ],
+        "asks": [
+            {"id": str(entry.get("id") or ""), "kind": entry.get("kind") or "", "question": _clip(entry.get("question") or "", 400)}
+            for entry in view.get("asks") or []
+        ],
+        "comments": [
+            {"text": _clip(entry.get("text") or "", 400), "who": entry.get("who") or "", "clock": entry.get("clock") or ""}
+            for entry in (view.get("comments") or [])[-5:]
+        ],
+        "timeline": [
+            {"line": _clip(entry.get("line") or "", 400), "clock": entry.get("clock") or ""}
+            for entry in (view.get("timeline") or [])[-8:]
+        ],
+    }
+
+
+def _assist_item_progress(query: str) -> dict[str, Any]:
+    """Where an item stands, for the assistant: by number, or by words in its title or description.
+
+    One match comes back with the whole picture in short; several come back as at most five rows to
+    pick from; nothing found says so.
+    """
+    words = str(query or "").strip()
+    nothing: dict[str, Any] = {"ok": True, "items": [], "detail": None}
+    if not words:
+        return {**nothing, "note": "要给事项编号，或者给一个关键词。"}
+    config, db = _config(), _db()
+    if not db.exists():
+        return {**nothing, "note": "还没有任何事项。"}
+    if words.isdigit():
+        found = botstore.item(db, int(words))
+        matches = [found] if found is not None else []
+        if not matches:
+            return {**nothing, "note": f"没有编号为 {words} 的事项。"}
+    else:
+        needle = words.lower()
+        matches = [
+            row for row in botstore.items(db)
+            if needle in str(row.get("title") or "").lower() or needle in str(row.get("description") or "").lower()
+        ]
+        if not matches:
+            return {**nothing, "note": f"没有找到标题或描述里有「{words}」的事项。"}
+    names = {bot["id"]: str(bot.get("name") or bot["id"]) for bot in bothost.library(config)}
+    rows: list[dict[str, Any]] = []
+    stages: list[str] = []
+    for row in matches[:5]:
+        number = int(row["number"])
+        stage_word = botview.stage(row, botstore.links(db, number), botstore.asks(db, item_number=number, status="open"), names)
+        stages.append(stage_word)
+        rows.append({
+            "number": number, "title": _clip(row.get("title") or "", 100), "status": row.get("status"),
+            "status_label": botview.STATUS_LABEL.get(str(row.get("status")), ""), "stage": stage_word,
+        })
+    if len(matches) > 1:
+        more = "，先列前 5 件" if len(matches) > 5 else ""
+        return {"ok": True, "items": rows, "detail": None, "note": f"找到 {len(matches)} 件相符的事项{more}；要哪一件请给编号。"}
+    return {"ok": True, "items": rows, "detail": _assist_item_detail(matches[0], stages[0])}
+
+
+def _assist_create_item(text: str) -> dict[str, Any]:
+    """Say something to the intake bot on the flow, as the owner would, so the team takes it on as an item."""
+    config = _config()
+    shape = botgraph.load(config)
+    roles = botgraph.parts(config, shape)
+    bot_id = next((str(node.get("id") or "") for node in shape["nodes"] if roles.get(str(node.get("id") or "")) == "intake"), "")
+    if not bot_id:
+        return {"ok": False, "error": "流程图上没有采集 bot。"}
+    answer = bothost.say(config, bot_id, str(text or "").strip())
+    result: dict[str, Any] = {
+        "ok": bool(answer.get("ok")), "bot": bot_id,
+        "turn_id": str(answer.get("turn_id") or ""), "started": bool(answer.get("started")),
+    }
+    if answer.get("error"):
+        result["error"] = str(answer["error"])
+    return result
+
+
+def _assist_answer_ask(ask_id: str, choice: Any, text: str, confirmed: Any) -> tuple[dict[str, Any], int]:
+    """Answer a bot's question, or settle a push or merge request, which only goes through on the owner's clear word."""
+    key = str(ask_id or "").strip()
+    row = botstore.ask(_db(), key)
+    if row is None:
+        return {"ok": False, "error": "没有找到这个提问。"}, 200
+    if row.get("kind") != "question" and not confirmed:
+        return {"ok": False, "error": "这是对外动作：先把要发出去的内容告诉主人，等主人明确确认后再试。"}, 200
+    return bothost.answer(_config(), key, _int(choice), str(text or "")), 200
+
+
+def _assist_stop_turn(turn_id: str) -> tuple[dict[str, Any], int]:
+    """Stop a running turn, as the page's stop button does."""
+    return bothost.stop(_config(), str(turn_id or "")), 200
+
+
+def _assist_gitlab_account(action: str, host: str = "", token: str = "", root: str = "") -> dict[str, Any]:
+    """GitLab account status, a token check or a save; the token goes straight to botgit and is never kept here."""
+    return botgit.account(_config(), str(action or "status"), str(host or ""), str(token or ""), str(root or ""))
+
+
+def assist_history() -> tuple[dict[str, Any], int]:
+    """The main chat's talk so far, kept under the home."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    return {"ok": True, "history": botassist.history(_config())}, 200
+
+
+def assist_clear() -> tuple[dict[str, Any], int]:
+    """Forget the main chat's talk."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    botassist.clear_history(_config())
+    return {"ok": True}, 200
+
+
+def gitlab_account_view() -> tuple[dict[str, Any], int]:
+    """What this home knows about its GitLab account: never the token itself."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    return botgit.account(_config(), "status"), 200
+
+
+def gitlab_account_save(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Check or keep a GitLab account from what the owner typed. The token lives only in this request and botgit's hands."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    host = str(payload.get("host") or "").strip()
+    token = str(payload.get("token") or "")
+    root = str(payload.get("root") or "").strip()
+    action = "verify" if payload.get("verify_only") else "save"
+    return botgit.account(_config(), action, host, token, root), 200
+
+
+def gitlab_dirs_view(path: str) -> tuple[dict[str, Any], int]:
+    """The folders under a path, so that the owner can pick where the snapshots go without typing the whole path."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    return botgit.list_dirs(_config(), str(path or "")), 200
+
+
+def gitlab_pull_view() -> tuple[dict[str, Any], int]:
+    """How the pull of the account's repositories stands."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    return botgit.pull_status(_config()), 200
+
+
+def gitlab_pull_start() -> tuple[dict[str, Any], int]:
+    """Start pulling every repository of the GitLab account into the code snapshots."""
+    if DEMO:
+        return {"ok": False, "error": "演示模式只用来查看。"}, 409
+    return botgit.start_pull(_config()), 200
+
+
 def assist_view() -> tuple[dict[str, Any], int]:
     """What the page opens the assistant with: the model it answers with, and whether its key is there."""
     if DEMO:
@@ -698,13 +899,14 @@ def assist_view() -> tuple[dict[str, Any], int]:
 
 
 def assist_run(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """One exchange with the assistant: the owner's words in, its answer and its deeds out."""
+    """One exchange with the assistant: the owner's words in, its answer and its deeds out.
+
+    The talk is kept under the home, so the page's own history is no longer read (None lets botassist use and record it).
+    """
     text = str(payload.get("text") or "").strip()
     if not text:
         return {"ok": False, "error": "想让我做什么，说一句。"}, 200
-    history = payload.get("history")
-    history = history if isinstance(history, list) else []
-    answer, status = botassist.run(_config(), text[:8000], history, {
+    answer, status = botassist.run(_config(), text[:8000], None, {
         "overview": _assist_overview,
         "make_bot": make_bot,
         "save_settings": save_settings,
@@ -714,6 +916,17 @@ def assist_run(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
         "list_items": _assist_items,
         "monitor_list": lambda: monitor_view()[0],
         "monitor_change": monitor_groups_change,
+        "item_progress": _assist_item_progress,
+        "create_item": _assist_create_item,
+        "comment": comment,
+        "retry_item": retry_item,
+        "close_item": close_item,
+        "set_type": set_type,
+        "answer_ask": _assist_answer_ask,
+        "stop_turn": _assist_stop_turn,
+        "gitlab_account": _assist_gitlab_account,
+        "gitlab_pull_start": lambda: botgit.start_pull(_config()),
+        "gitlab_pull_status": lambda: botgit.pull_status(_config()),
     })
     return answer, status
 
@@ -1184,6 +1397,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/assist":
                 _json(self, *assist_view())
                 return
+            if path == "/api/assist/history":
+                _json(self, *assist_history())
+                return
+            if path == "/api/gitlab/account":
+                _json(self, *gitlab_account_view())
+            if path == "/api/gitlab/dirs":
+                asked = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                _json(self, *gitlab_dirs_view((asked.get("path") or [""])[0]))
+                return
+            if path == "/api/gitlab/pull":
+                _json(self, *gitlab_pull_view())
+                return
             if path == "/api/monitor":
                 _json(self, *monitor_view())
                 return
@@ -1304,6 +1529,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/assist":
                 _json(self, *assist_run(payload))
+                return
+            if path == "/api/assist/clear":
+                _json(self, *assist_clear())
+                return
+            if path == "/api/gitlab/account":
+                _json(self, *gitlab_account_save(payload))
+                return
+            if path == "/api/gitlab/pull":
+                _json(self, *gitlab_pull_start())
                 return
             if path == "/api/assist/settings":
                 _json(self, *assist_settings(payload))
