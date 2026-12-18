@@ -449,6 +449,7 @@ button:disabled{cursor:not-allowed;opacity:.45}
   <span class="spacer"></span>
   <button id="home" type="button" class="icon-button" data-act="home" aria-label="回到流程首页" title="回到流程首页（Home 键）"><svg class="icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.8L8 2.5l5.5 5.3"/><path d="M4 7v6.2h8V7"/><path d="M6.6 13.2V9.6h2.8v3.6"/></svg></button>
   <button id="tour" type="button" class="ghost" data-act="tour" title="新手引导：遮罩带你把每一块都认一遍">初次使用</button>
+  <button id="monitor" type="button" class="ghost" data-act="monitor" title="监控的群：面板自己定时读聊天列表，发现新消息就建事项">监控</button>
   <button id="theme" type="button" class="icon-button" aria-label="切换配色"></button>
 </header>
 <div id="banner" class="banner" role="alert" hidden></div>
@@ -903,6 +904,9 @@ async function doAct(name){
   if(name==='edit-drop'){askDropNode();return;}
   if(name==='edit-drop-yes'){closeOverlay();await dropSelection();return;}
   if(name==='settings'||name==='edit-bot'){showSettings();return;}
+  if(name==='monitor'){showMonitor();return;}
+  if(name==='monitor-add'){await monitorAdd();return;}
+  if(name==='monitor-del'){await monitorDel(b.dataset.group||'');return;}
   if(name==='say'){await sendSay();return;}
   if(name==='key-check'){await keyCheck();return;}
   if(name==='key-save'){await keySave();return;}
@@ -1146,6 +1150,42 @@ function pickTyped(prefix){
 function followVendor(prefix,vendor){
   const pick=S.pick;if(!pick||!pick.editable||pick.params||!vendor||vendor===pick.vendor||!pick.vendors.some(v=>v.id===vendor))return;
   pick.vendor=vendor;renderPick();
+}
+// ---- 监控的群：面板自己定时读聊天列表，名单在这里加、在这里删
+async function showMonitor(){
+  const d=await api('/api/monitor');
+  if(!d||!d.ok){status((d&&d.error)||'没有读到监控配置。',true);return;}
+  const rows=(d.groups||[]).map(g=>'<span class="chip on" style="display:inline-flex;align-items:center;gap:6px">'+esc(g)+'<button type="button" class="icon-button" data-act="monitor-del" data-group="'+esc(g)+'" aria-label="删掉 '+esc(g)+'" style="width:18px;height:18px">'+icon('x')+'</button></span>').join(' ');
+  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="monitor-title"><header><h2 id="monitor-title">监控的群</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+    '<p style="margin:0 0 8px">面板自己定时截屏，用模型读聊天列表，发现新消息就切成事项派下去（当前每 '+esc(String(d.interval))+' 分钟一轮）。</p>'+
+    '<div style="display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px">'+(rows||'<span class="note">还没有配置群。</span>')+'</div>'+
+    '<div style="display:flex;gap:8px"><input class="text" id="monitor-name" style="flex:1" maxlength="60" placeholder="企业微信里的群名，例如：客户成功交流群" aria-label="群名"><button type="button" class="button primary" data-act="monitor-add">加一个群</button></div>'+
+    '<p class="note" style="margin-top:10px">读群走的是截屏加看图：群名要和企业微信里显示的一模一样，列表里才找得到。</p>'+
+    (d.last&&d.last.error?'<p class="note" style="color:var(--fail)">上一轮巡检：'+esc(d.last.error)+'</p>':(d.last&&d.last.made?'<p class="note">上一轮巡检建了 '+esc(String(d.last.made.length))+' 件事。</p>':''))+
+    '</div></div>';
+  $('#overlay').hidden=false;const box=$('#monitor-name');if(box)box.focus();
+}
+async function monitorAdd(){
+  const box=$('#monitor-name'),name=String((box&&box.value)||'').trim();
+  if(!name){status('先填群名。',true);return;}
+  if(S.busy)return;S.busy=true;
+  try{
+    const r=await api('/api/monitor',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',group:name})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没有加上');
+    status('监控群「'+name+'」加上了。');
+    await showMonitor();
+  }catch(e){status((e.message||'没有加上')+'。',true);}
+  finally{S.busy=false;}
+}
+async function monitorDel(group){
+  if(!group||S.busy)return;S.busy=true;
+  try{
+    const r=await api('/api/monitor',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',group})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没有删掉');
+    status('监控群「'+group+'」删掉了。');
+    await showMonitor();
+  }catch(e){status((e.message||'没有删掉')+'。',true);}
+  finally{S.busy=false;}
 }
 async function showSettings(id){
   const botId=id||S.sheet,bot=botById(botId);

@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import botgraph  # noqa: E402
 import botassist  # noqa: E402
 import botgitlab  # noqa: E402
+import botmonitor  # noqa: E402
 import botkeys  # noqa: E402
 import botmodel  # noqa: E402
 import botmodels  # noqa: E402
@@ -711,12 +712,82 @@ def assist_run(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
         "save_secret": save_secret,
         "try_key": try_provider_key,
         "list_items": _assist_items,
+        "monitor_list": lambda: monitor_view()[0],
+        "monitor_change": monitor_groups_change,
     })
     return answer, status
 
 
 def assist_settings(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
     return botassist.save_settings_file(_config(), payload)
+
+
+# ---------------------------------------------------------------- 监控群与面板自己的巡检
+
+_WATCHER: botmonitor.Watcher | None = None
+
+
+def _watch_make_item(group: str, label: str, entry: dict[str, Any]) -> int | None:
+    """巡检读到的新消息，按采集会做的那样变成事项，并让流程接着往下走。"""
+    import botflow
+
+    config, db = _config(), _db()
+    if not db.exists():
+        with suppress(OSError):
+            bothost.ensure(config)
+        db = _db()
+    number = botstore.create_item(
+        db, catalog.INTAKE, "home-" + catalog.INTAKE, label,
+        description=f"巡检在「{group}」的聊天列表里读到的新消息。",
+        made_by="bot",
+        context={"group": group, "reporter": str(entry.get("who") or ""), "seen": str(entry.get("text") or "")},
+    )
+    botstore.set_status(db, number, "working", {"kind": "bot"}, note="巡检读到新消息")
+    botflow.revive(config, number)
+    botflow.converge(config, number)
+    return number
+
+
+def watcher() -> botmonitor.Watcher:
+    """面板常驻的那条巡检线程；第一次被用到时才起。"""
+    global _WATCHER
+    if _WATCHER is None:
+        _WATCHER = botmonitor.Watcher(_config, _watch_make_item)
+        _WATCHER.start()
+    return _WATCHER
+
+
+def monitor_view() -> tuple[dict[str, Any], int]:
+    return {"ok": True, **botmonitor.read(_config()), "last": watcher().last}, 200
+
+
+def monitor_save(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """两种写法都收：直接给 groups 列表，或给 {action: add|remove, group: 名字} 动一个名字。"""
+    if payload.get("action") in ("add", "remove"):
+        return monitor_groups_change(str(payload.get("action")), str(payload.get("group") or "").strip())
+    return botmonitor.save(_config(), payload)
+
+
+def monitor_groups_change(action: str, group: str) -> tuple[dict[str, Any], int]:
+    """助手的加群/删群：在现有名单上动一个名字，其余不动。"""
+    config = _config()
+    groups = list(botmonitor.read(config)["groups"])
+    if action == "add":
+        if group in groups:
+            return {"ok": True, **botmonitor.read(config), "note": "已经在监控了。"}, 200
+        groups.append(group)
+    elif action == "remove":
+        if group not in groups:
+            return {"ok": False, "error": "监控名单里没有这个群。"}, 200
+        groups = [entry for entry in groups if entry != group]
+    else:
+        return {"ok": False, "error": "action 只能是 add 或 remove。"}, 200
+    return botmonitor.save(config, {"groups": groups})
+
+
+def monitor_round() -> tuple[dict[str, Any], int]:
+    """手动跑一轮巡检，不等下一次定时。"""
+    return botmonitor.sweep_round(_config(), make_item=_watch_make_item), 200
 
 
 # ---------------------------------------------------------------- a bot's model and name, and a bot made on the page
@@ -1113,6 +1184,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/assist":
                 _json(self, *assist_view())
                 return
+            if path == "/api/monitor":
+                _json(self, *monitor_view())
+                return
             if path == "/api/health":
                 _json(self, {"ok": True, "source": "demo" if DEMO else "live", "home": None if DEMO else str(HOME), "port": PORT})
                 return
@@ -1233,6 +1307,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/assist/settings":
                 _json(self, *assist_settings(payload))
+                return
+            if path == "/api/monitor":
+                _json(self, *monitor_save(payload))
+                return
+            if path == "/api/monitor/round":
+                _json(self, *monitor_round())
                 return
             if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "key":
                 _json(self, *save_key(parts[2], payload))
@@ -1355,6 +1435,9 @@ def main() -> int:
         print(f"wrote {args.snapshot}")
         return 0
     DEMO = args.demo
+    if not DEMO:
+        # 面板常驻的巡检线程：按 monitor.json 的节奏盯配置好的群。
+        watcher()
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
     except OSError as exc:

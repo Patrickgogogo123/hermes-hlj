@@ -73,6 +73,13 @@ OPS: botassist.Ops = {
     ),
     "try_key": lambda provider, value: ({"ok": True, "message": "这把密钥能通。"}, 200),
     "list_items": lambda status: ({"ok": True, "items": [{"number": 1, "title": "t", "status": "working"}]}, 200),
+    "monitor_list": lambda: ({"ok": True, "groups": ["新云犀-使用反馈群"]}, 200),
+    "monitor_change": lambda action, group: (
+        {"ok": True, "groups": ["新云犀-使用反馈群", group]} if action == "add" and group else
+        {"ok": True, "groups": [entry for entry in ["新云犀-使用反馈群"] if entry != group]} if action == "remove" and group else
+        {"ok": False, "error": "要说出群的名字。"},
+        200,
+    ),
 }
 
 
@@ -214,7 +221,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(out["actions"], [])
 
     def test_a_bot_s_own_rules_are_written_and_cleared_through_the_assistant(self) -> None:
-        def gateway(_config, _bot, messages, _tools=None, **_kw: Any) -> dict[str, Any]:
+        def gateway(_config, _bot, messages, _tools=None, **_kw: Any):
             if len(messages) == 2:
                 return answer("", [call("write_soul", {"bot_id": "glm", "text": "# 只看支付域的日志"})])
             return answer("写好了。")
@@ -231,6 +238,34 @@ class RunTest(unittest.TestCase):
         with mock.patch.object(botmodel, "complete", side_effect=clearer):
             out, _ = botassist.run(self.config, "把守则清掉", [], self.ops())
         self.assertEqual(out["actions"], ["清掉了 bot glm 自己的守则"])
+
+    def test_monitor_groups_are_listed_added_and_removed_through_the_assistant(self) -> None:
+        def gateway(_config, _bot, messages, _tools=None, **_kw: Any):
+            if len(messages) == 2:
+                return answer("", [call("monitor_groups", {"action": "add", "group": "客户成功交流群"})])
+            return answer("加上了。")
+
+        with mock.patch.object(botmodel, "complete", side_effect=gateway):
+            out, _ = botassist.run(self.config, "再监控一个群：客户成功交流群", [], self.ops())
+        self.assertEqual(out["actions"], ["加了监控群「客户成功交流群」"])
+
+        def removing(_config, _bot, messages, _tools=None, **_kw: Any):
+            if len(messages) == 2:
+                return answer("", [call("monitor_groups", {"action": "remove", "group": "客户成功交流群"})])
+            return answer("删掉了。")
+
+        with mock.patch.object(botmodel, "complete", side_effect=removing):
+            out, _ = botassist.run(self.config, "把那个群删了", [], self.ops())
+        self.assertEqual(out["actions"], ["删掉了监控群「客户成功交流群」"])
+        # 没说群名就不动手。
+        def unnamed(_config, _bot, messages, _tools=None, **_kw: Any):
+            if len(messages) == 2:
+                return answer("", [call("monitor_groups", {"action": "add", "group": ""})])
+            return answer("请说出群名。")
+
+        with mock.patch.object(botmodel, "complete", side_effect=unnamed):
+            out, _ = botassist.run(self.config, "加个群", [], self.ops())
+        self.assertEqual(out["actions"], [])
 
     def test_a_home_without_the_provider_is_told_apart_from_a_missing_key(self) -> None:
         lonely = dict(self.config)

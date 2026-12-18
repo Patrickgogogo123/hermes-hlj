@@ -176,6 +176,21 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "monitor_groups",
+            "description": "看或改监控的群：巡检每轮盯哪些企业微信群。action=list 列出；action=add 加一个群；action=remove 删一个群。这个列表同时管着面板自己的自动巡检。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "add", "remove"]},
+                    "group": {"type": "string", "description": "action=add/remove 时的群名，要和企业微信里显示的名字一致。"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_soul",
             "description": "给某个 bot 写它自己这层的提示词（守则），叠在它那一级的定位词之上；每层共用定位词，每个 bot 的守则可以不同。text 留空就清掉自己的守则。第一行要用 # 起个标题。",
             "parameters": {"type": "object", "properties": {"bot_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["bot_id", "text"]},
@@ -330,6 +345,17 @@ def _tool_call(name: str, args: Mapping[str, Any], config: Mapping[str, Any], op
         return _compact(*ops["try_key"](str(args.get("provider") or ""), str(args.get("value") or "")))
     if name == "list_items":
         return ops["list_items"](str(args.get("status") or "open"))
+    if name == "monitor_groups":
+        action = str(args.get("action") or "list")
+        group = str(args.get("group") or "").strip()
+        if action == "list":
+            return _compact(*ops["monitor_list"]())
+        if not group:
+            return {"ok": False, "error": "要说出群的名字。"}
+        out = _compact(*ops["monitor_change"](action, group))
+        if out.get("ok"):
+            actions.append(("加了监控群" if action == "add" else "删掉了监控群") + f"「{group}」")
+        return out
     return {"ok": False, "error": "没有这个工具。"}
 
 
