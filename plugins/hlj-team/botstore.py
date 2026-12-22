@@ -598,6 +598,24 @@ def set_item(path: str | Path, number: int, **fields: Any) -> dict[str, Any] | N
     return _decode(row, "question", "context")
 
 
+def closers(path: str | Path) -> dict[int, dict[str, Any]]:
+    """Who closed each item: the actor of the status change that last moved it into a closed status.
+
+    An item is closed once, so this is one small query over the status changes; an item that is
+    still open has no entry.
+    """
+    found: dict[int, dict[str, Any]] = {}
+    with session(path) as conn:
+        rows = conn.execute(
+            "SELECT item_number, actor_json, data_json FROM item_events WHERE kind = 'status' ORDER BY id"
+        ).fetchall()
+    for row in rows:
+        data = _loads(row["data_json"], {})
+        if str((data or {}).get("to") or "") in CLOSED_STATUSES:
+            found[int(row["item_number"])] = _loads(row["actor_json"], {}) or {}
+    return found
+
+
 def add_event(path: str | Path, number: int, kind: str, actor: dict[str, Any], data: dict[str, Any] | None = None) -> dict[str, Any]:
     stamp = now()
     with session(path) as conn:
@@ -677,15 +695,25 @@ def links(path: str | Path, number: int | None = None, bot_id: str | None = None
     return [_decode(row, "report") or {} for row in rows]
 
 
-def clear_links(path: str | Path, number: int, states: Iterable[str]) -> int:
-    """Forget how far some nodes got with an item, so that they can be started again. How many were forgotten comes back."""
-    wanted = tuple(states)
-    if not wanted:
+def clear_links(path: str | Path, number: int, states: Iterable[str] | None = None, bot_ids: Iterable[str] | None = None) -> int:
+    """Forget how far some nodes got with an item, so that they can be started again: those in the given states, and
+    those of the given nodes whichever state they are in. How many were forgotten comes back.
+
+    With neither given nothing is forgotten: an item's links are never all dropped by accident.
+    """
+    clauses, args = ["item_number = ?"], [int(number)]
+    wanted = tuple(states or ())
+    if wanted:
+        clauses.append(f"state IN ({','.join('?' * len(wanted))})")
+        args.extend(wanted)
+    nodes = tuple(bot_ids or ())
+    if nodes:
+        clauses.append(f"bot_id IN ({','.join('?' * len(nodes))})")
+        args.extend(nodes)
+    if len(clauses) == 1:
         return 0
     with session(path) as conn:
-        cursor = conn.execute(
-            f"DELETE FROM item_links WHERE item_number = ? AND state IN ({','.join('?' * len(wanted))})", [int(number), *wanted],
-        )
+        cursor = conn.execute(f"DELETE FROM item_links WHERE {' AND '.join(clauses)}", args)
         return int(cursor.rowcount or 0)
 
 

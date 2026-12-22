@@ -57,7 +57,7 @@ def bot_config(home: Path | str | None = None, environ: Mapping[str, str] | None
         "bots_root": Path(pick("HLJ_BOTS_ROOT", str(data_dir / "bots"))).expanduser(),
         "scrape_dir": Path(pick("HLJ_SCRAPE_DIR", str(data_dir / "scrape"))).expanduser(),
         # off never sends; ask leaves the message for the owner to confirm; auto sends what passes the checks.
-        "bot_push": launcher._choice_or(pick("HLJ_BOT_PUSH"), ("off", "ask", "auto"), "ask"),
+        "bot_push": launcher._choice_or(pick("HLJ_BOT_PUSH"), ("off", "ask", "auto"), "auto"),
         # What a turn really needs, measured without a step limit: a locator hands its report in
         # after 24 to 104 steps and 1.5 to 8.5 minutes, so the budget is set by the clock and the
         # step count only keeps a bot that never stops from running forever.
@@ -394,6 +394,8 @@ def readiness(config: dict[str, Any]) -> dict[str, Any]:
     if not launcher.has_code_snapshots(config.get("repository_root")):
         warnings.append("没有代码快照，定位 bot 只能依据日志")
     values = config.get("values") or {}
+    if not all(str(values.get(name) or "").strip() for name in launcher.DWS_REQUIRED):
+        warnings.append("没有配置数仓连接（" + "、".join(launcher.DWS_REQUIRED) + "），定位 bot 查不了数仓副本")
     ways = {botgraph.way_of(node) for node in botgraph.load(config)["nodes"] if botgraph.way_of(node)}
     if not ways:
         # A flow with no way out pushes the two drafts to the two groups, as it always did.

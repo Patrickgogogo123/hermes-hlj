@@ -27,6 +27,7 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
+# botgit reaches the old store for its clock as launcher.store.
 import store  # noqa: E402
 
 
@@ -208,131 +209,6 @@ def worker_config(home: Path | str | None = None, environ: Mapping[str, str] | N
     }
 
 
-def ensure_dirs(config: dict[str, Any]) -> None:
-    """The directories a run writes to, private to this user from the start."""
-    worker_home = Path(config["worker_home"]).expanduser()
-    paths = [Path(config["db"]).expanduser().parent, *(Path(config[key]).expanduser() for key in ("work_root", "worker_home", "codex_home", "zcode_data_dir")), worker_home / "tmp"]
-    for path in paths:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(path, 0o700)
-        except OSError:
-            pass
-
-
-def validated_auth_env(values: Any) -> list[str]:
-    """The environment-variable names that may carry a credential to the engine."""
-    if not isinstance(values, list):
-        return []
-    accepted = []
-    for value in values:
-        name = str(value).strip()
-        if _AUTH_ENV_NAME.fullmatch(name) and name in PROVIDER_AUTH_ENV and name not in RESERVED_ENV:
-            accepted.append(name)
-    return sorted(set(accepted))
-
-
-def worker_command(config: dict[str, Any], task_id: str, operation_id: str) -> list[str]:
-    """The command that runs one task. The only place this is written."""
-    script = Path(config.get("worker_script") or PLUGIN_DIR / "bin" / "worker.py")
-    argv = [
-        sys.executable,
-        str(script),
-        "--task-id", task_id,
-        "--operation-id", operation_id,
-        "--db", str(Path(config["db"]).expanduser().resolve()),
-        "--work-root", str(Path(config["work_root"]).expanduser().resolve()),
-        "--worker-home", str(Path(config["worker_home"]).expanduser().resolve()),
-        "--codex-home", str(Path(config["codex_home"]).expanduser().resolve()),
-        "--zcode-data-dir", str(Path(config["zcode_data_dir"]).expanduser().resolve()),
-        "--plugin-dir", str(PLUGIN_DIR),
-        "--repository-root", str(Path(config["repository_root"]).expanduser().resolve()),
-        "--codex-bin", config["codex_bin"],
-        "--zcode-bin", config["zcode_bin"],
-        "--zcode-node-bin", config["zcode_node_bin"],
-        "--model", config["model"],
-        "--fallback-base-url", config["fallback_base_url"],
-        "--fallback-model", config["fallback_model"],
-        "--fallback-auth-env", config["fallback_auth_env"],
-        "--timeout", str(max(60, min(int(config["timeout"]), 7200))),
-    ]
-    for name in validated_auth_env(config["auth_env_vars"]):
-        argv.extend(["--auth-env", name])
-    argv.extend(["--hplus-base-url", config["hplus_base_url"]])
-    argv.extend(["--hplus-cookie-env", config["hplus_cookie_env"]])
-    argv.extend(["--hplus-token-env", config["hplus_token_env"]])
-    # No recipient group is ever named: the Worker keeps its result in the task record.
-    argv.extend(["--home", str(Path(config["home"]).expanduser().resolve())])
-    argv.extend(["--supervisor-max-rounds", str(max(0, min(int(config.get("supervisor_max_rounds", 0)), 2)))])
-    argv.extend(["--supervisor-strictness", "strict" if config.get("supervisor_strictness") == "strict" else "lenient"])
-    argv.extend(["--mcode-bin", str(config.get("mcode_bin", "") or "")])
-    argv.extend(["--mcode-data-dir", str(config.get("mcode_data_dir", "") or "")])
-    argv.extend(["--mcode-permission", _choice_or(config.get("mcode_permission"), ("smart", "full", "off"), "smart")])
-    argv.extend(["--mcode-timeout", str(max(60, min(int(config.get("mcode_timeout", 1800)), 7200)))])
-    argv.extend(["--mcode-escalation", _choice_or(config.get("mcode_escalation"), ("auto", "on", "off"), "auto")])
-    argv.extend(["--escalation-threshold", str(_float_or(config.get("escalation_threshold"), 0.7))])
-    argv.extend(["--triage-mode", _choice_or(config.get("triage_mode"), ("off", "auto", "on"), "auto")])
-    argv.extend(["--triage-base-url", str(config.get("triage_base_url", "") or "")])
-    argv.extend(["--triage-auth-env", str(config.get("triage_auth_env", "") or "DASHSCOPE_API_KEY")])
-    argv.extend(["--triage-workers", str(config.get("triage_workers", "") or "")])
-    argv.extend(["--triage-providers", json.dumps(config.get("triage_providers") or {}, ensure_ascii=False)])
-    argv.extend(["--triage-judge-model", str(config.get("triage_judge_model", "") or "")])
-    argv.extend(["--triage-timeout", str(max(10, min(int(config.get("triage_timeout", 120)), 600)))])
-    argv.extend(["--publish-mode", _choice_or(config.get("publish_mode"), ("off", "auto", "on"), "off")])
-    argv.extend(["--publish-model", str(config.get("publish_model", "") or "")])
-    return argv
-
-
-def supervisor_command(config: dict[str, Any], task_id: str, operation_id: str) -> list[str]:
-    worker = worker_command(config, task_id, operation_id)
-    # The supervisor restarts only a Worker that vanished; a handled failure
-    # stays final and is never published twice.
-    return [
-        sys.executable, str(PLUGIN_DIR / "bin" / "supervisor.py"),
-        "--max-restarts", str(max(0, int(config.get("max_restarts", 2)))),
-        "--restart-delay", str(max(0.0, float(config.get("restart_delay", 2.0)))),
-        "--task-id", task_id,
-        "--operation-id", operation_id,
-        "--db", str(Path(config["db"]).expanduser().resolve()),
-        "--worker-script", worker[1],
-        "--", *worker[2:],
-    ]
-
-
-def start(config: dict[str, Any], task_id: str, operation_id: str) -> dict[str, Any]:
-    """Run a queued task under its supervisor, in a process group of its own.
-
-    The log goes to a file rather than a terminal, so the run outlives whatever
-    started it and its output can be read back later.
-    """
-    ensure_dirs(config)
-    logs = Path(config["data_dir"]) / "logs"
-    logs.mkdir(parents=True, exist_ok=True, mode=0o700)
-    log = logs / f"{task_id}.log"
-    with log.open("ab") as handle:
-        try:
-            os.chmod(log, 0o600)
-        except OSError:
-            pass
-        handle.write(f"\n===== {store.beijing_now()} operation {operation_id[:8]} =====\n".encode("utf-8"))
-        handle.flush()
-        process = subprocess.Popen(
-            supervisor_command(config, task_id, operation_id),
-            stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
-            cwd=str(Path(config["work_root"]).expanduser()), start_new_session=True,
-        )
-    # Until this process waits for it, a finished supervisor is a zombie that
-    # still answers a liveness probe. Keeping the handle lets alive() reap it.
-    _CHILDREN[process.pid] = process
-    pid_file = logs / f"{task_id}.pid"
-    pid_file.write_text(f"{process.pid}\n{operation_id}\n", encoding="utf-8")
-    try:
-        os.chmod(pid_file, 0o600)
-    except OSError:
-        pass
-    return {"pid": process.pid, "log": str(log)}
-
-
 _CHILDREN: dict[int, subprocess.Popen] = {}
 
 
@@ -387,44 +263,6 @@ def collect_children() -> None:
         child.poll()
 
 
-def _supervisor_pid(config: dict[str, Any], task_id: str) -> int | None:
-    try:
-        return int((Path(config["data_dir"]) / "logs" / f"{task_id}.pid").read_text(encoding="utf-8").split()[0])
-    except (OSError, IndexError, ValueError):
-        return None
-
-
-def supervisor_alive(config: dict[str, Any], task_id: str) -> bool:
-    pid = _supervisor_pid(config, task_id)
-    return pid is not None and alive(pid)
-
-
-def _reporter_name() -> str:
-    return str(os.environ.get("HLJ_REPORTER_NAME") or "").strip()[:64] or getpass.getuser()
-
-
-def normalize_task_type(value: Any, question: str) -> str:
-    """The task type comes only from a bracketed prefix a person wrote, or from the caller.
-
-    Nothing here reads the question to guess whether it is an incident: that guess used to send
-    "why is X like this" questions down the consultation path, where no log is ever read. Only an
-    explicit ``[consultation]`` / ``[debug]`` / ``[requirement]`` prefix overrides the caller's value.
-    """
-    requested = str(value or "").strip().lower()
-    text = str(question or "").strip().lower()
-    explicit = (
-        ("consultation", ("[consultation]", "[咨询]")),
-        ("debug", ("[debug]", "[bugfix]", "[排障]")),
-        ("requirement", ("[requirement]", "[需求]")),
-    )
-    for task_type, markers in explicit:
-        if any(text.startswith(marker) for marker in markers):
-            return task_type
-    # "auto" is how a caller says "not chosen"; it is an investigation like an empty value, so
-    # that the task never carries a type the Worker has to interpret.
-    return "debug" if requested in ("", "auto") else requested
-
-
 def safe_images(config: dict[str, Any], raw_paths: Any) -> list[str]:
     """Screenshot paths a task may carry: real image files from this home's upload directory.
 
@@ -446,151 +284,6 @@ def safe_images(config: dict[str, Any], raw_paths: Any) -> list[str]:
         if source.is_file() and source.is_relative_to(root) and source.suffix.lower() in IMAGE_EXTENSIONS and 0 < size <= MAX_IMAGE_BYTES and text not in accepted:
             accepted.append(text)
     return accepted
-
-
-def validate_request(config: dict[str, Any], request: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    """(the request to store, an error). Every limit is checked before a task exists."""
-    question = str(request.get("question") or "").strip()
-    if not question:
-        return None, "question 不能为空。"
-    if len(question) > 2000:
-        return None, "question 最多 2000 个字符。"
-    task_type = str(request.get("task_type") or "auto").strip().lower()
-    if task_type not in TASK_TYPES:
-        return None, "task_type 仅支持 auto、consultation、debug、requirement。"
-    environment = str(request.get("environment") or "prod").strip().lower()
-    service = str(request.get("service") or "general").strip()
-    trace_id = str(request.get("trace_id") or "").strip()
-    keyword = str(request.get("keyword") or "").strip()
-    try:
-        minutes = int(request.get("minutes", 60))
-        limit = int(request.get("limit", 20))
-    except (TypeError, ValueError):
-        return None, "minutes 和 limit 必须是整数。"
-    if environment not in ENVIRONMENTS:
-        return None, "environment 仅支持 test、pre、prod。"
-    if not service:
-        return None, "service 不能为空。"
-    if len(service) > 200 or len(trace_id) > 512 or len(keyword) > 500 or any("\x00" in value for value in (service, trace_id, keyword, question)):
-        return None, "服务名最多 200 字符，traceId 最多 512 字符，关键字最多 500 字符，且不能包含 NUL。"
-    if not 1 <= minutes <= 10080:
-        return None, "minutes 必须在 1 到 10080（7 天）之间。"
-    if not 1 <= limit <= 50:
-        return None, "limit 必须在 1 到 50 之间。"
-    image_paths = safe_images(config, request.get("image_paths"))
-    value: dict[str, Any] = {
-        "task_type": normalize_task_type(task_type, question),
-        "environment": environment,
-        "service": service,
-        "trace_id": trace_id,
-        "keyword": keyword,
-        "minutes": minutes,
-        "limit": limit,
-        "question": question,
-        # When the question was asked and by whom, for the Worker's prompt. The Worker anchors
-        # its log search here when the words carry no time.
-        "reported_at": store.beijing_now(),
-        "reported_by": str(request.get("reported_by") or "").strip()[:64] or _reporter_name(),
-    }
-    if image_paths:
-        value["image_paths"] = image_paths
-    return value, None
-
-
-def create_task(config: dict[str, Any], request: dict[str, Any], operation_id: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
-    value, error = validate_request(config, request)
-    if value is None or error:
-        return None, error
-    # A task that names no chat cannot match any recipient group, so the Worker keeps its result.
-    identity = {"platform": "panel", "chat_id": "panel", "chat_type": "dm", "user_id": _reporter_name()}
-    operation_id = operation_id or uuid.uuid4().hex
-    try:
-        created = store.create_task(config["db"], identity, value, operation_id=operation_id)
-    except Exception as exc:  # the database may be locked or unreadable; the type is all we report
-        return None, f"任务记录创建失败：{type(exc).__name__}"
-    return {"id": created["id"], "operation_id": operation_id, "request": value}, None
-
-
-def dispatch(config: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
-    """Create a task and run it. A task that could not be started is marked failed, never left queued."""
-    operation_id = uuid.uuid4().hex
-    created, error = create_task(config, request, operation_id)
-    if created is None:
-        return {"ok": False, "error": error}
-    try:
-        started = start(config, created["id"], operation_id)
-    except OSError as exc:
-        store.fail_task(config["db"], created["id"], operation_id, "DISPATCH_FAILED", f"Worker 进程未能启动：{type(exc).__name__}")
-        return {"ok": False, "task_id": created["id"], "error": f"Worker 进程未能启动：{type(exc).__name__}"}
-    return {"ok": True, "task_id": created["id"], "status": "queued", "pid": started["pid"]}
-
-
-def queue_followup(config: dict[str, Any], task_id: str, question: str) -> dict[str, Any]:
-    """Ask the same session a further question once a task has finished."""
-    target_id = str(task_id or "").strip()
-    text = str(question or "").strip()
-    if not target_id or not text:
-        return {"ok": False, "error": "task_id 和 question 均为必填。"}
-    if len(text) > 2000:
-        return {"ok": False, "error": "追问最多 2000 个字符。"}
-    task = store.get_task(config["db"], target_id)
-    if not task:
-        return {"ok": False, "error": "没有找到该任务。"}
-    operation_id = uuid.uuid4().hex
-    if not store.queue_followup(config["db"], target_id, operation_id, text):
-        return {"ok": False, "error": "任务正在运行，或没有可恢复的分析会话。"}
-    try:
-        started = start(config, target_id, operation_id)
-    except OSError as exc:
-        store.fail_task(config["db"], target_id, operation_id, "DISPATCH_FAILED", f"Worker 进程未能启动：{type(exc).__name__}")
-        return {"ok": False, "task_id": target_id, "error": f"Worker 进程未能启动：{type(exc).__name__}"}
-    return {"ok": True, "task_id": target_id, "status": "queued", "pid": started["pid"]}
-
-
-def restart(config: dict[str, Any], task_id: str) -> dict[str, Any]:
-    """Start a Worker again for a task whose process is gone (a reboot, a killed supervisor)."""
-    task = store.get_task(config["db"], str(task_id or "").strip())
-    if not task:
-        return {"ok": False, "error": "没有找到该任务。"}
-    if task.get("status") != "running":
-        return {"ok": False, "error": "只有运行中的任务可以重新启动。"}
-    if alive(task.get("worker_pid")) or supervisor_alive(config, task["id"]):
-        return {"ok": False, "error": "Worker 进程还在运行。"}
-    if not store.requeue_crashed_worker(config["db"], task["id"], task["operation_id"], "Worker 进程已离线，正在重新启动。"):
-        return {"ok": False, "error": "任务状态已变化，未重新启动。"}
-    try:
-        started = start(config, task["id"], task["operation_id"])
-    except OSError as exc:
-        store.fail_task(config["db"], task["id"], task["operation_id"], "DISPATCH_FAILED", f"Worker 进程未能启动：{type(exc).__name__}")
-        return {"ok": False, "task_id": task["id"], "error": f"Worker 进程未能启动：{type(exc).__name__}"}
-    return {"ok": True, "task_id": task["id"], "status": "queued", "pid": started["pid"]}
-
-
-def stop(config: dict[str, Any], task_id: str) -> dict[str, Any]:
-    """End a running task: its whole process group goes, and the task is recorded as cancelled.
-
-    The supervisor was started in a session of its own, so one signal reaches it, the
-    Worker and whatever the Worker started.
-    """
-    task = store.get_task(config["db"], str(task_id or "").strip())
-    if not task:
-        return {"ok": False, "error": "没有找到该任务。"}
-    if task.get("status") != "running":
-        return {"ok": False, "error": "任务已经结束。"}
-    pid = _supervisor_pid(config, task["id"])
-    if pid:
-        for signum in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(pid, signum)
-            except OSError:
-                break
-            for _ in range(50):
-                if not alive(task.get("worker_pid")) and not alive(pid):
-                    break
-                time.sleep(0.1)
-    if store.get_task(config["db"], task["id"])["status"] == "running":
-        store.fail_task(config["db"], task["id"], task["operation_id"], "CANCELLED", "任务已被停止。")
-    return {"ok": True, "task_id": task["id"], "status": "failed"}
 
 
 def _has_log_query_key(config: dict[str, Any]) -> bool:
@@ -618,6 +311,46 @@ def has_code_snapshots(root: Any) -> bool:
         return path.is_dir() and any(child.is_dir() for child in path.iterdir())
     except OSError:
         return False
+
+
+# What a warehouse connection needs before a query can run at all.
+DWS_REQUIRED = ("HLJ_DWS_HOST", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")
+
+
+def sources(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Which of the outside sources a locator can read right now: the logs, the warehouse copy, the code snapshot.
+
+    Only whether each piece is configured is looked at, never what it holds; the answer names the variable that is
+    missing and carries no credential. A source that is not there is a fault of ours, not a gap in what a colleague
+    sent, and a locator is told so before it starts.
+    """
+    values = config.get("values") or {}
+    missing = [name for name in DWS_REQUIRED if not str(values.get(name) or "").strip()]
+    logs = _has_log_query_key(dict(config))
+    code = has_code_snapshots(config.get("repository_root"))
+    return [
+        {"id": "sls", "name": "日志", "ok": logs, "why": "" if logs else f"本机没有日志查询密钥（{SLS_KEY_ENV}）"},
+        {"id": "dws", "name": "数仓", "ok": not missing, "why": "" if not missing else "没有配置 " + "、".join(missing)},
+        {"id": "code", "name": "代码快照", "ok": code, "why": "" if code else "这台机器上没有代码快照"},
+    ]
+
+
+def sources_line(config: Mapping[str, Any]) -> str:
+    """One line for a locator's request: what it can read now, and what it must not try.
+
+    A source that is down must not be searched and must not be written down as "no records found": that turns our
+    own fault into a question the group is asked to answer.
+    """
+    rows = sources(config)
+    good = [row["name"] for row in rows if row["ok"]]
+    bad = [f"{row['name']}（{row['why']}）" for row in rows if not row["ok"]]
+    if not bad:
+        return "此刻能查的数据源都可用：日志、数仓、代码快照。"
+    return (
+        "此刻能用的数据源：" + ("、".join(good) or "一个都没有") + "；用不了：" + "、".join(bad) + "。"
+        "用不了的不用去查，也别把它写成「查不到记录」：把它写进报告的 unavailable，缺口 missing 的 kind 写「工具不可用」，"
+        "how 写怎么才能把它修好。"
+    )
 
 
 def readiness(config: dict[str, Any]) -> dict[str, Any]:

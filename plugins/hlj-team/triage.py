@@ -117,7 +117,56 @@ def classify(status: int, body: str) -> str:
     return f"HTTP_{status}"
 
 
-def _post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+def _streamed(response: Any, on_delta: Callable[[str, str], None]) -> dict[str, Any]:
+    """A streamed answer, put back together as the one message the gateway would have sent whole.
+
+    Each piece is handed to `on_delta` as it arrives: "think" for the model's
+    reasoning, "say" for its answer. The reasoning is passed on and then left
+    out of the message: it is not part of the conversation.
+    """
+    content: list[str] = []
+    calls: dict[int, dict[str, Any]] = {}
+    for raw in response:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        body = line[5:].strip()
+        if body == "[DONE]":
+            break
+        try:
+            event = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        choices = event.get("choices") if isinstance(event, dict) else None
+        delta = choices[0].get("delta") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        if not isinstance(delta, dict):
+            continue
+        for kind, field in (("think", "reasoning_content"), ("say", "content")):
+            text = delta.get(field)
+            if isinstance(text, str) and text:
+                if kind == "say":
+                    content.append(text)
+                on_delta(kind, text)
+        for call in delta.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            index = call.get("index")
+            slot = calls.setdefault(index if isinstance(index, int) else len(calls),
+                                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+            if call.get("id"):
+                slot["id"] = str(call["id"])
+            function = call.get("function")
+            if isinstance(function, dict):
+                for part in ("name", "arguments"):
+                    if function.get(part):
+                        slot["function"][part] += str(function[part])
+    return {"choices": [{"message": {"role": "assistant", "content": "".join(content),
+                                     "tool_calls": [calls[i] for i in sorted(calls)]}}]}
+
+
+def _post(url: str, api_key: str, payload: dict[str, Any], timeout: int,
+          on_delta: Callable[[str, str], None] | None = None) -> dict[str, Any]:
     request = urlrequest.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -130,6 +179,8 @@ def _post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> dict
     )
     try:
         with urlrequest.urlopen(request, timeout=max(10, int(timeout))) as response:
+            if on_delta is not None and "text/event-stream" in str(response.headers.get("content-type") or ""):
+                return _streamed(response, on_delta)
             body = response.read().decode("utf-8", "replace")
     except urlerror.HTTPError as exc:
         try:

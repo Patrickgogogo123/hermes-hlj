@@ -26,16 +26,41 @@ import botgitlab
 import botgraph
 import botkeys
 import botstore
+import launcher
 import bothost
 import botview
 from bots import catalog
 
 # The two drafts the judge writes, and the setting that names where each one goes.
 PUSH_TARGETS = (("feedback", "feedback_webhook_env"), ("report", "deep_webhook_env"))
+# Why a push is on an item: the ruling found the evidence short, and the group is told what to supply.
+MISSING_PUSH = "missing_evidence"
+# And why an item that could not go on at all was mentioned in the group. Each of these is said once for an item.
+STOPPED_PUSH = "stopped"
+OUTLET_PUSH = "outlet_failed"
+NO_OUTLET_PUSH = "no_outlet"
+NO_NODES_PUSH = "no_nodes"
+BLOCKED_PUSH = "draft_blocked"
+# What an item says in the group when it could not go on: nothing of how the team works goes in — no bot, no code, no variable.
+FALLBACK_WORDS = "这件事暂时没能处理完，我们已经在跟进，暂时不需要你做什么。"
 PUSH_QUESTION = "这两段稿子推到群里吗？"
 PUSH_OPTIONS = ("推送", "不推送")
 # The ways out, as the owner reads them.
 OUTLET_NAME = botview.OUTLET_NAME
+# What a judge is told about a shortfall that is our own fault: a source that was down is not something a colleague can supply.
+JUDGE_TOOLS_LINE = (
+    "上游报告里的 unavailable 是我们自己的数据源用不了，不是同事缺资料：缺口全是这一类时，insufficient 填 true、tool_blocked 填 true，missing 的 kind 写「工具不可用」、how 写怎么把数据源修好，并且不要向群里要资料。"
+)
+# How many times a piece of work that failed a check is handed back to the bot that made it, per item.
+MAX_REASKS = 5
+# What a way out says when the ruling, not the way out, is what is wrong: each is a thing the judge can put right.
+REASK_CODES = ("OUTLET_BLOCKED", "OUTLET_NO_REPO", "OUTLET_NOTHING_TO_WRITE")
+# And when the ruling's own drafts did not pass the check.
+DRAFT_BLOCKED = "DRAFT_BLOCKED"
+# The tool each part hands its work in with.
+HAND_IN_TOOL = {"locator": "submit_report", "judge": "submit_verdict", "fixer": "submit_fix"}
+# Why an item stopped for a reason of ours is written on it, and nothing is asked of the group.
+TOOLS_DOWN_NOTE = "裁定是资料不足，卡在我们自己的数据源上：{what}。没有往群里要资料；把数据源修好后重试。"
 # A group robot refuses a message over its byte budget, so a long draft goes in pieces.
 WEBHOOK_BYTES = 3500
 WEBHOOK_TIMEOUT = 30
@@ -91,9 +116,20 @@ def _plan(item: Mapping[str, Any]) -> dict[str, Any]:
     return botgraph.plan(botgraph.legacy(), catalog.INTAKE)
 
 
-def _stop_with_owner(db: Any, number: int, note: str) -> dict[str, Any]:
-    """An item that cannot go on by itself waits with its owner, and says why."""
+def _stop_with_owner(config: Mapping[str, Any], number: int, note: str, kind: str = STOPPED_PUSH, said: str = "",
+                     stop_code: str = "", stop_reason: str = "") -> dict[str, Any]:
+    """An item that cannot go on by itself waits with its owner, says why, and is mentioned in the group once:
+    nothing an item goes through ends without a word leaving the team."""
+    db = config["bots_db"]
+    item = botstore.item(db, number) or {"number": number, "title": ""}
+    # What the owner is told is why the item stopped; how the group was told is on the item's own record.
+    # An empty kind means the group was already told when the step itself failed.
+    if kind:
+        _tell_group(config, db, number, item, _plan(item), kind, said or _fallback_text(item))
     botstore.set_status(db, number, "needs_you", {"kind": "flow"}, note=note[:200])
+    # What the item stopped on is written on it, so that the ruling can be given back without anybody pressing anything.
+    if stop_code:
+        botstore.set_item(db, number, context={"stop": {"code": stop_code, "reason": stop_reason or note[:200]}})
     botstore.set_item(db, number, wait_event=note[:200])
     return {"state": "needs_you", "reason": note[:200]}
 
@@ -119,17 +155,36 @@ def _request(config: Mapping[str, Any], role: str, item: Mapping[str, Any], upst
             "debug": f"这是{kind}类事项：给研发的报告写清根因、位置和证据；问题在代码里就填 repo（代码快照里的目录，如 limao/order），修复靠它找到要改的地方。",
             "consultation": f"这是{kind}类事项：给同事看的摘要就是答案，写清怎么用、注意什么；不用查根因。",
             "requirement": f"这是{kind}类事项：把规格说明写进 spec（背景、要做成什么、验收标准），必须写。",
-        }.get(_kind(item), "")
+        }.get(_kind(item), "") + JUDGE_TOOLS_LINE
+    # What can be read right now is said before the locator starts, so a source that is down is never searched and never
+    # written down as "no records found".
+    now = launcher.sources_line(config)
     if upstream and handed:
-        return f"上游交了{count}份报告，都在下面。请接着查：查日志、查数仓、读代码，交一份你自己的报告，并说明你和上游哪里不一样。"
+        return f"上游交了{count}份报告，都在下面。请接着查：查日志、查数仓、读代码，交一份你自己的报告，并说明你和上游哪里不一样。" + now
     if upstream:
-        return f"派给你一件事：{item['title']}。上游没有参与这类事项，没有报告给你。查日志、查数仓、读代码，交一份你自己的报告。"
-    return f"派给你一件事：{item['title']}。查日志、查数仓、读代码，交一份你自己的报告。"
+        return f"派给你一件事：{item['title']}。上游没有参与这类事项，没有报告给你。查日志、查数仓、读代码，交一份你自己的报告。" + now
+    return f"派给你一件事：{item['title']}。查日志、查数仓、读代码，交一份你自己的报告。" + now
 
 
 def _unestablished(item: Mapping[str, Any]) -> bool:
     """Whether the ruling on an item says the evidence fell short: a cause was not settled, so there is nothing to fix, to merge or to write down."""
     return bool(((item.get("context") or {}).get("verdict") or {}).get("insufficient"))
+
+
+def _our_own_tools(item: Mapping[str, Any]) -> str:
+    """What the ruling says could not be read because our own sources were down, as one line; "" when what is short
+    is something a colleague could supply. Only a ruling of insufficient evidence can be one of ours."""
+    verdict = (item.get("context") or {}).get("verdict") or {}
+    if not verdict.get("insufficient"):
+        return ""
+    missing = verdict.get("missing") if isinstance(verdict.get("missing"), list) else []
+    ours = [
+        str(entry.get("what") or "").strip()[:80]
+        for entry in missing if isinstance(entry, Mapping) and entry.get("kind") == "工具不可用"
+    ]
+    if not (verdict.get("tool_blocked") or (missing and len(ours) == len(missing))):
+        return ""
+    return "、".join(name for name in ours if name)[:160] or "数据源用不了"
 
 
 def _missing_evidence(item: Mapping[str, Any]) -> str:
@@ -138,6 +193,182 @@ def _missing_evidence(item: Mapping[str, Any]) -> str:
     missing = verdict.get("missing") if isinstance(verdict, Mapping) else None
     names = [str(entry.get("what") or "").strip()[:80] for entry in missing or [] if isinstance(entry, Mapping)] if isinstance(missing, list) else []
     return "、".join(name for name in names if name)[:160]
+
+
+def reask(config: Mapping[str, Any], number: int, bot_id: str, role: str, reason: str) -> dict[str, Any] | None:
+    """Hand a piece of work that failed a check back to the bot that made it, with what was wrong, and start its turn again.
+
+    The bot is told the check it failed, in its own chat, and works on the item again; nobody is asked to press anything.
+    For a ruling, everything it set going below the judge is forgotten — the links of the fixer and the ways out, the
+    questions they were holding, the drafts waiting to be sent and the working copy — so that the new ruling walks the
+    same flow from the start. None comes back once that bot has been asked MAX_REASKS times on this item: then the item
+    stops with its owner, as it always did.
+    """
+    db = config["bots_db"]
+    item = botstore.item(db, number)
+    if item is None:
+        return None
+    asked = len(botstore.events(db, number, kinds=["reask"]))
+    if asked >= MAX_REASKS:
+        return None
+    if role == "judge":
+        for ask in botstore.asks(db, item_number=number, status="open"):
+            botstore.resolve_ask(db, ask["id"], "superseded")
+        for push in botstore.pushes(db, number):
+            if push["status"] == "draft":
+                botstore.set_push(db, push["id"], "skipped", {"reason": "裁判重新裁定"})
+        botstore.clear_links(db, number, bot_ids=_below(_plan(item), bot_id))
+        botstore.set_item(db, number, context={"outlet_asks": {}, "work": None, "stop": None})
+        botfix.clean(config, number)
+    else:
+        botstore.set_item(db, number, context={"stop": None})
+    botstore.add_event(db, number, "reask", {"kind": "flow", "bot": bot_id}, {"reason": reason[:300], "time": asked + 1})
+    chat = botstore.item_chat(db, bot_id, number, f"#{number} · {item.get('title') or ''}")
+    tool = HAND_IN_TOOL.get(role, "submit_report")
+    what = "裁定" if role == "judge" else "报告"
+    again = "重新裁定，并重新写两段稿子" if role == "judge" else "重新查证，并写一份报告"
+    text = f"上一次的{what}没有通过运行校验：{reason}。请{again}，仍然用 {tool} 交。"
+    botstore.append(db, chat["id"], "message", "request", {"text": text, "item": number})
+    botstore.set_link(db, number, bot_id, role, chat["id"], "running")
+    turn = botstore.create_turn(db, chat["id"], bot_id, role, origin="flow", item_number=number)
+    result = bothost.start(config, turn["id"])
+    if not result.get("ok"):
+        botstore.set_link(db, number, bot_id, role, chat["id"], "failed", error_code="BOT_CRASHED")
+    botstore.set_status(db, number, "working", {"kind": "flow"}, note="重新裁定" if role == "judge" else "重新查证")
+    botstore.set_item(db, number, wait_event=None)
+    return {"bot": bot_id, "role": role, "turn": turn["id"], "ok": bool(result.get("ok")), "reask": asked + 1}
+
+
+def _stuck_reason(db: Any, item: Mapping[str, Any]) -> tuple[str, str]:
+    """Why an item is waiting: the check its ruling failed, and the words the judge is to be told.
+
+    What the item stopped on is written on it; an item that stopped before that was written down is read from its
+    own rows — the way out that failed, and the drafts that did not pass the check. ("", "") when it waits for
+    something else.
+    """
+    context = item.get("context") or {}
+    stop = context.get("stop") if isinstance(context.get("stop"), Mapping) else None
+    if stop and stop.get("code"):
+        return str(stop.get("code")), str(stop.get("reason") or "裁定没有通过运行校验")
+    drafts = context.get("drafts") if isinstance(context.get("drafts"), Mapping) else {}
+    errors = drafts.get("errors") if isinstance(drafts, Mapping) else None
+    if errors:
+        return DRAFT_BLOCKED, "稿子没过校验：" + "；".join(str(error) for error in errors)
+    shape = _plan(item)
+    for row in botstore.links(db, number=int(item["number"])):
+        code = str(row.get("error_code") or "")
+        if row.get("state") != "failed" or code not in REASK_CODES:
+            continue
+        kind = str((shape.get("outlets") or {}).get(str(row.get("bot_id"))) or "")
+        note = str((row.get("report") or {}).get("note") or "")
+        return code, f"出口「{OUTLET_NAME.get(kind, kind)}」 没走通：{note}"
+    return "", ""
+
+
+def resume_stuck(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Give the ruling back to its judge for every item that stopped because a ruling failed a check.
+
+    Nobody has to press anything for it to be tried again: the item waits with its owner until the check is put
+    right, and the judge is asked, at most MAX_REASKS times, with what was wrong.
+    """
+    db = config["bots_db"]
+    started: list[dict[str, Any]] = []
+    for item in botstore.items(db, statuses=("needs_you",)):
+        code, reason = _stuck_reason(db, item)
+        if code not in REASK_CODES and code != DRAFT_BLOCKED:
+            continue
+        number = int(item["number"])
+        judge = next((row["bot_id"] for row in botstore.links(db, number=number)
+                      if row["role"] == "judge" and row["state"] == "done"), "")
+        if not judge:
+            continue
+        out = reask(config, number, judge, "judge", reason or "裁定没有通过运行校验")
+        if out is None:
+            # Asked as often as it may be asked: the item stays with its owner.
+            botstore.set_item(db, number, context={"stop": None})
+            continue
+        started.append(out)
+    return started
+
+
+def _group_robot(config: Mapping[str, Any], shape: Mapping[str, Any]) -> tuple[str, str]:
+    """The group robot a way out would use: the variable its address is kept in, and the address itself. A flow with no
+    group way out, or one whose address is not set, falls back to whichever group robot is configured."""
+    node = next((node_id for node_id, kind in (shape.get("outlets") or {}).items() if kind == "webhook"), "")
+    settings = (shape.get("settings") or {}).get(node) or {}
+    env = str(settings.get("env") or botgraph.WEBHOOK_ENVS[0])
+    values = config.get("values") or {}
+    url = str(values.get(env) or "").strip()
+    if url:
+        return env, url
+    for name in botgraph.WEBHOOK_ENVS:
+        found = str(values.get(name) or "").strip()
+        if found:
+            return name, found
+    return env, ""
+
+
+def _ask_text(item: Mapping[str, Any]) -> str:
+    """What the group is asked for when the evidence fell short: what is missing, one line each. The reply the
+    judge wrote for colleagues stands in when the ruling named nothing. "" when there is nothing to ask."""
+    verdict = (item.get("context") or {}).get("verdict") or {}
+    lines = []
+    for entry in verdict.get("missing") if isinstance(verdict.get("missing"), list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        what, how = str(entry.get("what") or "").strip()[:120], str(entry.get("how") or "").strip()[:120]
+        if what:
+            lines.append("- " + what + (f"（{how}）" if how else ""))
+    if not lines:
+        drafts = verdict.get("drafts") or {}
+        written = str(drafts.get("feedback") or "").strip()
+        return written if written and not drafts.get("errors") else ""
+    head = f"**#{item['number']} {item['title']}**\n这件事还缺资料，暂时没法继续，麻烦在群里补一下："
+    return head + "\n" + "\n".join(lines) + "\n补上后回复本群即可，我们会重新跟进。"
+
+
+def _fallback_text(item: Mapping[str, Any]) -> str:
+    """What the group is told about an item that could not go on: what the item is, and that it is being followed up."""
+    head = f"**#{item.get('number')} {str(item.get('title') or '').strip()[:120]}**"
+    return head + "\n" + FALLBACK_WORDS
+
+
+def _tell_group(config: Mapping[str, Any], db: Any, number: int, item: Mapping[str, Any], shape: Mapping[str, Any],
+                kind: str, content: str) -> str:
+    """Say one thing about an item in the group, once for that reason on that item; a try that did not get through is
+    tried again the next time the item is looked at. What comes back is a sentence for the owner: what went out, or
+    why nothing did."""
+    rows = [push for push in botstore.pushes(db, number) if (push.get("result") or {}).get("reason") == kind]
+    if any(push["status"] == "sent" for push in rows):
+        return "这件事已经往群里说过了。"
+    if not content:
+        _keep_push(db, number, rows, kind, "", "skipped", "没有要说的内容")
+        return "没有往群里推：没有要说的内容。"
+    if _mode(config) == "off":
+        _keep_push(db, number, rows, kind, content, "skipped", "推送设置是 off")
+        return "按设置没有往群里推。"
+    env, url = _group_robot(config, shape)
+    if not url:
+        _keep_push(db, number, rows, kind, content, "failed", f"没有配置群机器人地址（{env}）")
+        return f"群里没推成：没有配置群机器人地址（{env}）。"
+    sent, note = send_webhook(url, content)
+    _keep_push(db, number, rows, kind, content, "sent" if sent else "failed", note)
+    botstore.add_event(db, number, "push", {"kind": "flow"}, {"status": "sent" if sent else "failed", "reason": kind})
+    return "已把情况推送到群里。" if sent else f"群里没推成：{note}。"
+
+
+def _keep_push(db: Any, number: int, rows: list[Mapping[str, Any]], kind: str, content: str, status: str, note: str) -> None:
+    """Write how the notice about `kind` ended. A try that failed before is written over rather than piled up beside it."""
+    failed = next((push for push in rows if push["status"] == "failed"), None)
+    if failed is not None:
+        botstore.set_push(db, failed["id"], status, {"reason": kind, "result": note})
+    else:
+        botstore.record_push(db, number, "webhook", content, status, {"reason": kind, "result": note})
+
+
+def _mode(config: Mapping[str, Any]) -> str:
+    """How things leave the team: at once, or only once the owner has said so, or not at all. At once unless said otherwise."""
+    return str(config.get("bot_push") or "auto")
 
 
 def _skip(config: Mapping[str, Any], db: Any, number: int, node_id: str, role: str, chat_id: str, item: Mapping[str, Any], why: str = "") -> dict[str, Any]:
@@ -184,7 +415,7 @@ def _start(config: Mapping[str, Any], number: int, item: Mapping[str, Any], bot_
     if bot is None or role not in ("locator", "judge", "fixer"):
         # Only a locator, a judge or a fixer can be handed an item. Anything else on the way is a hole in the flow, and the owner is told.
         why = f"流程里的 {bot_id} 不在了" if bot is None else f"流程里的 {bot_id} 是采集，不能接在别的 bot 下面"
-        return {**_stop_with_owner(db, number, f"{why}，这件事走不下去。改好流程图后重试。"), "bot": bot_id, "ok": False, "error": why}
+        return {**_stop_with_owner(config, number, f"{why}，这件事走不下去。改好流程图后重试。"), "bot": bot_id, "ok": False, "error": why}
     upstream = [str(above) for above in shape["up"].get(bot_id) or []]
     links = {row["bot_id"]: row for row in botstore.links(db, number=number)}
     chat = botstore.item_chat(db, bot_id, number, f"#{number} · {item['title']}")
@@ -230,7 +461,7 @@ def dispatch(config: Mapping[str, Any], number: int, from_bot: str = catalog.INT
     shape = botgraph.plan(botgraph.load(config), from_bot)
     item = botstore.set_item(db, number, context={"flow": shape}) or item
     if not shape["nodes"]:
-        _stop_with_owner(db, number, f"流程图上 {_names(config, [from_bot])} 的下面没有接别的 bot，这件事派不出去。改好流程图后重试。")
+        _stop_with_owner(config, number, f"流程图上 {_names(config, [from_bot])} 的下面没有接别的 bot，这件事派不出去。改好流程图后重试。", kind=NO_NODES_PUSH)
         return []
     return [_start(config, number, item, bot_id, shape) for bot_id in shape["down"].get(from_bot, [])]
 
@@ -265,7 +496,9 @@ def _stopped(config: Mapping[str, Any], number: int, shape: Mapping[str, Any], l
             continue
         codes = "、".join(sorted({str(links[bot_id].get("error_code") or "未知原因") for bot_id in mine}))
         parts.append(f"{_names(config, mine, shape.get('outlets'))} {words}（{codes}）")
-    return _stop_with_owner(db, number, "；".join(parts)[:200])
+    # A way out that failed has already told the group when it failed; only what failed above one is told here.
+    kind = "" if all(str(links[bot_id]["role"]) == "outlet" for bot_id in failed) else STOPPED_PUSH
+    return _stop_with_owner(config, number, "；".join(parts)[:200], kind=kind)
 
 
 def converge(config: Mapping[str, Any], number: int) -> dict[str, Any]:
@@ -301,11 +534,17 @@ def converge(config: Mapping[str, Any], number: int) -> dict[str, Any]:
             if ways and all(str((links.get(way) or {}).get("state")) == "skipped" for way in ways):
                 # Every way out stood aside and nothing was sent. The owner is told, rather than the item ending quietly,
                 # when nothing could have come out: the ruling settled nothing, or no way out takes this kind of item.
+                blocked = _our_own_tools(item)
+                if blocked:
+                    # Our own sources were down: the group is not asked for anything, and the owner is told what to fix.
+                    return _stop_with_owner(config, number, TOOLS_DOWN_NOTE.format(what=blocked), kind="")
                 if _unestablished(item):
                     short = f"：缺 {_missing_evidence(item)}" if _missing_evidence(item) else ""
-                    return _stop_with_owner(db, number, f"裁定是资料不足{short}，这件事没有往下走，也没有送出去。补上资料后让裁判重新裁定。")
+                    return _stop_with_owner(config, number, f"裁定是资料不足{short}，这件事没有往下走，也没有送出去。补上资料后让裁判重新裁定。",
+                                            kind=MISSING_PUSH, said=_ask_text(item))
                 if all(not _takes(config, item, shape, way) for way in ways):
-                    return _stop_with_owner(db, number, f"流程里的出口都不接{botview.TASK_LABEL.get(_kind(item), '排障')}类事项，这件事没有送出去。给出口加上这类事项，或者改这件事的类型。")
+                    return _stop_with_owner(config, number, f"流程里的出口都不接{botview.TASK_LABEL.get(_kind(item), '排障')}类事项，这件事没有送出去。给出口加上这类事项，或者改这件事的类型。",
+                                            kind=NO_OUTLET_PUSH)
             came_out = [f"{OUTLET_NAME[shape['outlets'][way]]}：{str((links[way].get('report') or {}).get('note') or '已完成')}" for way in ways if links.get(way, {}).get("state") == "done"]
             stood = [str((links[way].get("report") or {}).get("note") or "") for way in ways if links.get(way, {}).get("state") == "skipped" and _takes(config, item, shape, way)]
             # What came out is the note on the item; when nothing did, why each way out stood aside is.
@@ -328,6 +567,10 @@ def converge(config: Mapping[str, Any], number: int) -> dict[str, Any]:
         links = {row["bot_id"]: row for row in botstore.links(db, number=number) if row["bot_id"] in shape["up"]}
         halted = _stopped(config, number, shape, links)
         return halted or {"state": "needs_you", "reason": "；".join(str(entry.get("error") or "") for entry in started if not entry["ok"])}
+    reasked = next((entry for entry in started if entry.get("reask")), None)
+    if reasked is not None:
+        # The ruling was handed back: what the other ways out were holding is withdrawn, and the judge is at work again.
+        return {"state": "judging", "turn": reasked["turn"]}
     waiting = next((entry for entry in started if entry.get("ask")), None)
     if waiting is not None:
         return {"state": "needs_you", "reason": "等主人确认后才送出去", "ask": waiting["ask"]}
@@ -456,27 +699,29 @@ def send_webhook(url: str, content: str) -> tuple[bool, str]:
 
 def _send_all(config: Mapping[str, Any], number: int, drafts: Mapping[str, Any], webhooks: Mapping[str, str],
               judge: str = catalog.JUDGE) -> dict[str, Any]:
+    """Send the two drafts to the two groups. A group with no robot configured is left out and said so; as long as one
+    of them went out the item has left the team, and what did not go is written on it."""
     db = config["bots_db"]
     waiting = {push["target"]: push for push in botstore.pushes(db, number) if push["status"] == "draft"}
     results: dict[str, Any] = {}
-    sent_all = True
+    sent_any = False
     for name, _env in PUSH_TARGETS:
         content = str(drafts.get(name) or "")
-        sent, note = send_webhook(webhooks[name], content)
-        sent_all = sent_all and sent
+        url = str(webhooks.get(name) or "").strip()
+        sent, note = send_webhook(url, content) if url else (False, "没有配置这个群的机器人地址")
+        sent_any = sent_any or sent
         results[name] = {"ok": sent, "note": note}
         if name in waiting:
             botstore.set_push(db, waiting[name]["id"], "sent" if sent else "failed", {"result": note})
         else:
             botstore.record_push(db, number, name, content, "sent" if sent else "failed", {"result": note})
-    botstore.add_event(db, number, "push", {"kind": "bot", "bot": judge}, {"status": "sent" if sent_all else "failed", "results": results})
-    if sent_all:
-        botstore.set_status(db, number, "done", {"kind": "flow"}, note="已推送到群里")
+    botstore.add_event(db, number, "push", {"kind": "bot", "bot": judge}, {"status": "sent" if sent_any else "failed", "results": results})
+    missed = "；".join(f"{name}：{result['note']}" for name, result in results.items() if not result["ok"])
+    if sent_any:
+        botstore.set_status(db, number, "done", {"kind": "flow"}, note=("已推送到群里" + (f"（{missed}）" if missed else ""))[:200])
         botstore.set_item(db, number, wait_event=None)
         return {"status": "sent", "results": results}
-    failed = "；".join(f"{name}：{result['note']}" for name, result in results.items() if not result["ok"])
-    botstore.set_status(db, number, "needs_you", {"kind": "flow"}, note="推送没有成功")
-    botstore.set_item(db, number, wait_event=f"推送没有成功：{failed}"[:200])
+    _stop_with_owner(config, number, f"推送没有成功：{missed}"[:160])
     return {"status": "failed", "results": results}
 
 
@@ -607,8 +852,10 @@ def _outlet_end(config: Mapping[str, Any], number: int, node_id: str, kind: str,
             botstore.record_push(db, number, kind, str(plan.get("text") or plan.get("description") or ""), "sent" if outcome.get("ok") else "failed", written)
     botstore.add_event(db, number, "outlet", {"kind": "flow"}, {"outlet": node_id, "way": kind, **result, "status": state})
     if state == "failed":
-        botstore.set_status(db, number, "needs_you", {"kind": "flow"}, note=f"{OUTLET_NAME[kind]}没走通：{outcome.get('note')}"[:200])
-        botstore.set_item(db, number, wait_event=f"{OUTLET_NAME[kind]}没走通：{outcome.get('note')}"[:200])
+        note = f"{OUTLET_NAME[kind]}没走通：{outcome.get('note')}"
+        # What the owner is told, said the same way, so that the judge is given the words the owner sees.
+        said = f"出口「{OUTLET_NAME[kind]}」 没走通：{outcome.get('note')}"
+        _stop_with_owner(config, number, note, kind=OUTLET_PUSH, stop_code=str(outcome.get("code") or ""), stop_reason=said)
     return {"bot": node_id, "role": "outlet", "ok": state != "failed", "skipped": state == "skipped"}
 
 
@@ -621,6 +868,10 @@ def _reach(config: Mapping[str, Any], number: int, item: Mapping[str, Any], node
     chat = botstore.item_chat(db, judge, number, f"#{number} · {item['title']}")["id"]
     if not _takes(config, item, shape, node_id):
         return _skip(config, db, number, node_id, "outlet", chat, item)
+    blocked = _our_own_tools(item)
+    if blocked:
+        # Nothing leaves when the shortfall is our own: a message asking the group for what our tools could not read would be a lie.
+        return _skip(config, db, number, node_id, "outlet", chat, item, f"裁定卡在我们自己的数据源上（{blocked}），没有送出去")
     if kind in ("gitlab", "spec") and _unestablished(item):
         # Nothing was settled above: a merge request or a specification made now would be a guess. A message to the
         # group still goes, because the reply to the colleague is how what is missing gets asked for.
@@ -629,8 +880,13 @@ def _reach(config: Mapping[str, Any], number: int, item: Mapping[str, Any], node
     botstore.append(db, chat, "message", "request", {"text": f"这件事交给了出口「{OUTLET_NAME.get(kind, kind)}」。", "item": number, "from": judge})
     plan = _plan_outlet(config, number, item, node_id, kind, shape)
     if not plan.get("ok"):
+        if str(plan.get("code") or "") in REASK_CODES:
+            # What is wrong is the ruling, not the way out: the judge is told what failed and rules again.
+            asked = reask(config, number, judge, "judge", str(plan.get("error") or ""))
+            if asked is not None:
+                return asked
         return _outlet_end(config, number, node_id, kind, chat, judge, {"ok": False, "note": plan.get("error"), "code": plan.get("code") or "OUTLET_FAILED"}, {})
-    mode = str(config.get("bot_push") or "ask")
+    mode = _mode(config)
     if kind != "spec" and mode == "off":
         botstore.record_push(db, number, kind, str(plan.get("text") or plan.get("description") or ""), "skipped", {"reason": "推送设置是 off"})
         return _outlet_end(config, number, node_id, kind, chat, judge, {"ok": True, "skipped": True, "note": "推送设置是 off，按设置没有做"}, plan)
@@ -683,20 +939,28 @@ def decide_push(config: Mapping[str, Any], number: int, verdict: Mapping[str, An
     chat_id = botstore.item_chat_id(judge_id, number)
     if errors:
         note = "稿子没过校验：" + "；".join(errors)
+        asked = reask(config, number, judge_id, "judge", note)
+        if asked is not None:
+            return {"status": "reask", **asked}
         botstore.add_event(db, number, "push", {"kind": "bot", "bot": judge_id}, {"status": "blocked", "errors": errors})
-        botstore.set_status(db, number, "needs_you", {"kind": "flow"}, note=note[:200])
-        botstore.set_item(db, number, wait_event=note[:200])
+        _stop_with_owner(config, number, note, kind=BLOCKED_PUSH, stop_code=DRAFT_BLOCKED, stop_reason=note)
         return {"status": "blocked", "errors": errors}
     ruled = {row["bot_id"]: row["state"] for row in botstore.links(db, number=number) if row["role"] == "judge"}
     if any(ruled.get(other) != "done" for other in rulers if other != judge_id):
         return {"status": "waiting", "note": "还有裁判没有裁定"}
+    blocked = _our_own_tools(item)
+    if blocked:
+        # Our own sources were down: nothing is pushed, and the item waits with its owner until they are fixed.
+        botstore.add_event(db, number, "push", {"kind": "bot", "bot": judge_id}, {"status": "held", "reason": "tool_blocked"})
+        _stop_with_owner(config, number, TOOLS_DOWN_NOTE.format(what=blocked), kind="")
+        return {"status": "held", "blocked": blocked}
     ways = _below(_plan(item), judge_id)
     if ways:
         # Something stands below this judge (a fixer, or a way out, or both): the flow carries the item on from here,
         # as it starts everything else, and the last of them delivers it.
         botstore.add_event(db, number, "push", {"kind": "bot", "bot": judge_id}, {"status": "flow", "below": ways})
         return {"status": "flow", "below": ways}
-    mode = str(config.get("bot_push") or "ask")
+    mode = _mode(config)
     if mode == "off":
         for name, _env in PUSH_TARGETS:
             botstore.record_push(db, number, name, str(drafts.get(name) or ""), "skipped", {"reason": "推送设置是 off"})
@@ -705,10 +969,9 @@ def decide_push(config: Mapping[str, Any], number: int, verdict: Mapping[str, An
         botstore.set_item(db, number, wait_event=None)
         return {"status": "skipped"}
     webhooks = _webhooks(config)
-    if mode == "auto" and all(webhooks.values()):
-        return _send_all(config, number, drafts, webhooks, judge_id)
     if mode == "auto":
-        botstore.add_event(db, number, "push", {"kind": "flow"}, {"status": "ask", "reason": "没有配置群机器人地址"})
+        # What can be sent is sent at once, to whichever group robots are configured; what could not is said in words.
+        return _send_all(config, number, drafts, webhooks, judge_id)
     for name, _env in PUSH_TARGETS:
         botstore.record_push(db, number, name, str(drafts.get(name) or ""), "draft")
     ask = botstore.create_ask(db, number, judge_id, chat_id, PUSH_QUESTION, PUSH_OPTIONS, 0, kind="push_confirm")

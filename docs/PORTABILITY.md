@@ -17,7 +17,7 @@
 | 配置目录 `HERMES_HOME` | `/Users/<user>/.hermes` | `HLJ_HOME`，默认 `~/.hlj` |
 | 旧面板的口令 | 硬编码 hash + secret | 不再需要：面板只绑 `127.0.0.1`，写接口校验同源和页面自己的请求头 |
 | `plugins/hlj-team/launcher.py` | 上述同一批默认值（原在插件入口里） | 进程环境 + `.env` + 安装清单，回退到文档化的默认值 |
-| `plugins/hlj-team/bin/worker.py` | `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=/Applications/...` | 仅在环境变量指向的文件存在时才设置 |
+| `plugins/hlj-team/launcher.py`（readiness） | `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=/Applications/...` | 仅在环境变量指向的文件存在时才设置 |
 | `skills/hlj-sls-troubleshooting/SKILL.md` | `/Users/<user>/Documents/Codex/repos/...` | `$HLJ_REPO_ROOT`（安装时探测） |
 | `.env` | 真实 key、bot secret、webhook、cookie | 只提交 `.env.example` 占位符 |
 | 备用线路 | 无 | DeepSeek 地址是公开固定值；只有 `DEEPSEEK_API_KEY` 从 `.env` 读取 |
@@ -77,6 +77,6 @@ python3 -m unittest discover -s tests -v
 
 ## 7. 不宜随手改的名字
 
-- `plugins/hlj-team/`：仓库外的评测脚本按 `plugins/hlj-team/worker.py` 这个路径引用它。
+- `plugins/hlj-team/`：bin/botrun.py 是每个回合的入口，路径写死在 bothost 里。
 - 任务号前缀 `HLJ-` 和环境变量前缀 `HLJ_`：任务库里已有的记录带着它们。
 - 仓库名 `hermes-hlj`：GitHub 远端和已有的检出用的是这个名字。

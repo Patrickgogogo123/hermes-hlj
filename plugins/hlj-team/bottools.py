@@ -28,6 +28,8 @@ from typing import Any, Callable, Iterator, Mapping
 import botcli
 import botfix
 import botflow
+import botmodel
+import botmonitor
 import botstore
 import launcher
 from bots import catalog
@@ -38,6 +40,9 @@ DWS_SCRIPT = PLUGIN_DIR / "skills" / "hlj-db-query" / "scripts" / "dws_query.py"
 SLS_KEY_ENV = launcher.SLS_KEY_ENV
 DWS_ENV = ("HLJ_DWS_HOST", "HLJ_DWS_PORT", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")
 DWS_REQUIRED = ("HLJ_DWS_HOST", "HLJ_DWS_USER", "HLJ_DWS_PASSWORD")
+# Where the warehouse script keeps the count of one turn's calls: named by us, so that no turn spends another's budget.
+DWS_USAGE_ENV = "HLJ_DWS_USAGE_FILE"
+DWS_USAGE_DIR = "dws-usage"
 # What a child process may see: enough to run python, and nothing else. The two
 # credentials its own script reads are added by name below.
 CHILD_ENV = ("PATH", "HOME", "LANG", "PYTHONIOENCODING", "SYSTEMROOT", "TMPDIR")
@@ -112,11 +117,17 @@ def child_env(config: Mapping[str, Any]) -> dict[str, str]:
     return env
 
 
-def run_script(script: Path, argv: list[str], config: Mapping[str, Any], timeout: int = SCRIPT_TIMEOUT) -> dict[str, Any]:
-    """Run one of the query scripts and read what it printed. Its own words are kept short."""
+def run_script(script: Path, argv: list[str], config: Mapping[str, Any], timeout: int = SCRIPT_TIMEOUT,
+                env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Run one of the query scripts and read what it printed. Its own words are kept short.
+
+    `env` adds to what the script is given, for a script that keeps something of its own per caller.
+    """
+    child = child_env(config)
+    child.update({str(name): str(value) for name, value in (env or {}).items()})
     try:
         done = subprocess.run(
-            [sys.executable, str(script), *argv], cwd=str(script.parent), env=child_env(config),
+            [sys.executable, str(script), *argv], cwd=str(script.parent), env=child,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -332,7 +343,14 @@ def _inside(root: Path, relative: Any) -> Path | None:
 
 # Why a report could not close a question. A judge reads these across the three reports: the
 # same kind from three locators is the question's real blocker, not one model's bad luck.
-MISSING_KINDS = ("标识符对不上", "对象定不了", "日志查不到", "配额用完", "快照没这段代码", "其他")
+MISSING_KINDS = ("标识符对不上", "对象定不了", "日志查不到", "配额用完", "快照没这段代码", "工具不可用", "其他")
+# The outside sources a locator reads, by the name a report speaks of them.
+SOURCE_NAME = {"sls": "日志", "dws": "数仓", "code": "代码快照"}
+# What a failing tool says when the source itself could not be read, as against the question asked of it being wrong.
+_UNAVAILABLE_WORDS = (
+    "未配置", "缺少环境变量", "密钥", "无法访问", "接口", "超时", "没有返回", "返回非 JSON", "返回 HTTP", "没能启动", "无法连接", "连接失败", "权限",
+    "次数已用完", "pymysql", "Can't connect", "timed out", "Access denied", "Connection refused",
+)
 
 
 def _yes(value: Any) -> bool:
@@ -358,6 +376,30 @@ def _missing(items: Any) -> list[dict[str, str]]:
     return result
 
 
+def _source_down(source: str, result: Mapping[str, Any]) -> str:
+    """Why a source could not be read at all, when a tool failed for a reason of the source itself and not of the
+    question asked of it; "" when the tool answered. A query that ran and found nothing is an answer, not a failure."""
+    if result.get("ok") is not False:
+        return ""
+    error = str(result.get("error") or "").strip()
+    if not error or not any(word in error for word in _UNAVAILABLE_WORDS):
+        return ""
+    return f"{SOURCE_NAME[source]}：{error}"
+
+
+def _unavailable(said: Any, met: Mapping[str, str]) -> list[str]:
+    """The sources that could not be read this turn: what the bot wrote down, and what its tools ran into, once each."""
+    lines: list[str] = []
+    for entry in said if isinstance(said, list) else []:
+        text = _short(entry, 200)
+        if text and text not in lines:
+            lines.append(text)
+    for text in met.values():
+        if text and text not in lines:
+            lines.append(text)
+    return lines[:8]
+
+
 def normalize_report(args: Mapping[str, Any]) -> dict[str, Any]:
     """A locator's report in the one shape the item stores."""
     evidence, gaps, confidence = args.get("evidence"), args.get("gaps"), args.get("confidence")
@@ -369,6 +411,7 @@ def normalize_report(args: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
         "gaps": [_short(item, 300) for item in gaps][:8] if isinstance(gaps, list) else [],
         "missing": _missing(args.get("missing")),
+        "unavailable": _unavailable(args.get("unavailable"), {}),
         "summary": _short(args.get("summary"), 800),
     }
 
@@ -420,6 +463,17 @@ def chat_attachments(db: Any, chat_id: str) -> list[dict[str, str]]:
 # pictures a capture may bring back for the page and for the locators to see.
 CAPTURE_DIR = "capture"
 CAPTURE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+# 这个 bot 用哪家厂商的模型，看屏幕、点窗口就交给哪家的程序（见 botcli.VENDORS）；面板里写这一个变量可以指定别的，写 off 是不交给任何程序。
+VENDOR_ENV_NAME = "HLJ_COMPUTER_USE_VENDOR"
+# 厂商的程序只带着这些启动：终端自己的设置和代理。密钥不传；面板若是从 ZCode 桌面版里启动的，它带在身上的那些 ZCODE_*
+# 也不传——那是桌面版那一个会话的，其中服务商配置的路径还带着版本号。
+VENDOR_ENV = (
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+)
+# ZCode 放内置服务商配置和数据目录的地方：只认 home 的 .env 里明写的。它自己的那份服务商配置
+# （ZCODE_PERSONAL_PROVIDER_CONFIG_FILE）不给：交给 ZCode 的每一轮带的是 bot 自己的模型，见 Toolbox._zcode_model。
+VENDOR_ZCODE_SETTINGS = ("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", "ZCODE_DATA_BASE_DIR")
 
 
 def _capture_images(work: Path, result: Any) -> list[Path]:
@@ -545,21 +599,23 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     }, ("path",)),
     "capture_screen": _function(
         "capture_screen",
-        "用电脑操控看屏幕、点窗口：在伪终端里开一轮 mcode TUI（mcode --computer-use），去看无影云、企业微信这类窗口并截图，"
-        "结果从工作目录里的 result.json 读回，带回来的图片会跟着 make_item 建的事项走。"
-        "只在需要看屏幕或点窗口时用它；task 里要写清要看什么、允许做什么、不允许做什么（例如只看不改、不点开会话、不输入、不发消息）。",
+        "去看无影云、企业微信这类窗口现在是什么样：看的是云电脑的窗口本身，按窗口截图，窗口被别的窗口挡着也看得到，不截整块屏幕。"
+        "这个 bot 用哪家厂商的模型，就交给哪家的程序去看，用的仍是这个 bot 自己的模型和密钥：智谱 GLM 交给 ZCode，MiniMax 交给 mcode，能看也能点；"
+        "机器上没有那家的程序时，由读图的模型照着截图回答 task 里的问题，只能看。"
+        "带回来的图片会跟着 make_item 建的事项走。"
+        "只在需要看屏幕或点窗口时用它；task 里要写清要看什么、找什么，只能看时把要问的问题写成一句话。",
         {
-            "task": {"type": "string", "description": "要 mcode 在界面上做什么：看哪个窗口、找什么、允许点和不允许点的事"},
+            "task": {"type": "string", "description": "要看什么、找什么：交给厂商的程序时写允许点和不允许点的事；只能看时写一句要照着截图回答的问题"},
             "timeout": {"type": "integer", "description": "最多等多少秒，默认 420，范围 30 到 1800"},
         },
         ("task",),
     ),
     "run_command": _function(
         "run_command",
-        "让 mcode 用无界面 CLI（mcode exec）跑一段任务，拿回文字结果；适合查文件、跑脚本、读结果。它看不到屏幕，"
-        "要看屏幕或点窗口用 capture_screen。task 里写清要做什么、结果怎么给。",
+        "让这个 bot 所用厂商的程序用无界面 CLI 跑一段任务（智谱 GLM 是 ZCode，MiniMax 是 mcode exec），拿回文字结果；"
+        "适合查文件、跑脚本、读结果。它看不到屏幕，要看屏幕或点窗口用 capture_screen。task 里写清要做什么、结果怎么给。",
         {
-            "task": {"type": "string", "description": "交给 mcode 的任务：要查什么、跑什么、结果怎么给"},
+            "task": {"type": "string", "description": "交给厂商程序的任务：要查什么、跑什么、结果怎么给"},
             "timeout": {"type": "integer", "description": "最多等多少秒，默认 300，范围 30 到 1800"},
         },
         ("task",),
@@ -584,6 +640,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             },
             "description": "查不下去的缺口。类别写「证据不足」时至少一条；查得到就别写",
         },
+        "unavailable": {
+            "type": "array", "items": {"type": "string"},
+            "description": "这一轮里用不了的数据源：工具本身不可用（没配置、连不上、超时），不是查不到记录。写清哪个源、为什么用不了",
+        },
         "summary": {"type": "string", "description": "两三句话说完"},
     }, ("root_cause", "summary")),
     "ask_owner": _function("ask_owner", "问主人一个你查不下去的问题。问了就把事项交给主人，这一轮结束。", {
@@ -602,6 +662,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "spec": {"type": "string", "description": "需求类事项的规格说明（Markdown）：背景、要做成什么、验收标准。需求类事项必填"},
         "repo": {"type": "string", "description": "排障类事项：出问题的仓库在代码快照里的目录，如 limao/order。问题在代码里时要填，修复靠它找到要改的地方"},
         "insufficient": {"type": "boolean", "description": "上游的报告都判不了：缺的是同一样东西。判资料不足时为 true"},
+        "tool_blocked": {
+            "type": "boolean",
+            "description": "判资料不足是因为我们自己的数据源用不了（上游报告的 unavailable），不是同事缺资料：这时为 true，missing 的 kind 写「工具不可用」、how 写怎么把数据源修好；不要向群里要资料",
+        },
         "missing": {
             "type": "array",
             "items": {
@@ -711,6 +775,10 @@ class Toolbox:
         self.outcome = ""
         # Pictures capture_screen brought back this turn, kept as {path, url} in the upload directory.
         self.screenshots: list[dict[str, str]] = []
+        # The sources this turn could not read at all, by id: our own fault, and written into the report whatever the bot says.
+        self.blocked: dict[str, str] = {}
+        # What the last check refused, in words: the bot is asked again with it, without anybody pressing anything.
+        self.refused = ""
 
     @property
     def number(self) -> int | None:
@@ -723,6 +791,7 @@ class Toolbox:
         return [TOOL_SPECS[name] for name in self.allowed()]
 
     def call(self, name: str, args: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        self.refused = ""
         handler = _HANDLERS.get(name)
         if handler is None or name not in self.allowed():
             return {"ok": False, "error": f"没有这个工具：{name}"}
@@ -762,6 +831,9 @@ class Toolbox:
             argv.append("--plan")
         result = run_script(SLS_SCRIPT, argv, self.config)
         result.setdefault("detail", f"{environment} · {service} · {window}")
+        down = _source_down("sls", result)
+        if down:
+            self.blocked["sls"] = down
         return result
 
     def _sls_plan(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -771,8 +843,15 @@ class Toolbox:
         return self._sls(args, False)
 
     def _dws(self, argv: list[str], detail: str) -> dict[str, Any]:
-        result = run_script(DWS_SCRIPT, argv, self.config)
+        # The script counts its calls in the directory it runs in, and every turn would share that one file: the
+        # budget of the first turn would be spent by all the others. Each turn counts its own, under the home's data.
+        name = re.sub(r"[^\w.-]+", "_", str(self.turn_id or self.chat_id or "home"))[:80] or "home"
+        usage = Path(str(self.config.get("data_dir") or ".")) / DWS_USAGE_DIR / f"{name}.json"
+        result = run_script(DWS_SCRIPT, argv, self.config, env={DWS_USAGE_ENV: str(usage)})
         result.setdefault("detail", detail)
+        down = _source_down("dws", result)
+        if down:
+            self.blocked["dws"] = down
         return result
 
     def _dws_tables(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -805,6 +884,7 @@ class Toolbox:
     def _code_search(self, args: Mapping[str, Any]) -> dict[str, Any]:
         root = self._code_root()
         if root is None:
+            self.blocked["code"] = "代码快照：这台机器上没有代码快照"
             return {"ok": False, "error": "这台机器上没有代码快照。"}
         needle = str(args.get("query") or "").strip()
         if not needle:
@@ -819,6 +899,7 @@ class Toolbox:
     def _code_read(self, args: Mapping[str, Any]) -> dict[str, Any]:
         root = self._code_root()
         if root is None:
+            self.blocked["code"] = "代码快照：这台机器上没有代码快照"
             return {"ok": False, "error": "这台机器上没有代码快照。"}
         path = _inside(root, args.get("path"))
         if path is None:
@@ -841,12 +922,56 @@ class Toolbox:
             "lines": len(lines),
         }
 
-    # ------------------------------------------------------------ looking with mcode
+    # ------------------------------------------------------------ looking with the vendor's program
 
     def _mcode_bin(self) -> str:
         """Where mcode is: what the launcher resolved, or what the home names in HLJ_MCODE_BIN."""
         values = self.config.get("values") or {}
         return str(self.config.get("mcode_bin") or values.get("HLJ_MCODE_BIN") or "").strip()
+
+    def _vendor(self) -> str:
+        """Whose program looks at the screen for this bot: "zcode" for Zhipu's GLM, and "mcode" for any other model, as every bot
+        went to mcode before there was a choice; "" when the home turns the hand off. What the home names in
+        HLJ_COMPUTER_USE_VENDOR stands over the vendor of the model."""
+        values = self.config.get("values") or {}
+        named = str(values.get(VENDOR_ENV_NAME) or "").strip().lower()
+        if named == "off":
+            return ""
+        if named in botcli.VENDOR_IDS:
+            return named
+        return botcli.vendor_for(str(self.bot.get("provider") or ""), self.config.get("triage_providers")) or "mcode"
+
+    def _zcode_bin(self) -> tuple[str, str]:
+        """Where ZCode's command line is, as the launcher resolved it or the home names it: the program, and the Node beside it."""
+        values = self.config.get("values") or {}
+        return (str(self.config.get("zcode_bin") or values.get("HLJ_ZCODE_BIN") or "").strip(),
+                str(self.config.get("zcode_node_bin") or values.get("HLJ_ZCODE_NODE_BIN") or "").strip())
+
+    def _zcode_model(self) -> tuple[dict[str, Any], str]:
+        """The model a ZCode turn thinks with: this bot's own — the provider, the model and the key it answers with, read
+        exactly as its own turns read them — in the shape of ZCode's provider settings. Empty, with the reason in Chinese,
+        when they cannot be given to it: the turn is not handed over then, for a turn that thought with some other model
+        would not be this bot's."""
+        model = str(self.bot.get("model") or "").strip()
+        if not model:
+            return {}, "交给 ZCode 的这一轮没能用上这个 bot 自己的模型——这个 bot 没有指定模型。"
+        try:
+            base_url, key = botmodel.endpoint(self.config, self.bot)
+        except botmodel.ModelError as exc:
+            return {}, f"交给 ZCode 的这一轮没能用上这个 bot 自己的模型——{exc.message}"
+        if not base_url:
+            return {}, f"交给 ZCode 的这一轮没能用上这个 bot 自己的模型——{self.bot.get('provider')} 没有配接口地址。"
+        return botcli.zcode_model_config(model, base_url, key, name=f"HLJ {self.bot.get('name') or self.bot.get('id')}"), ""
+
+    def _vendor_env(self) -> dict[str, str]:
+        """What the vendor's program is started with: the shell's own settings that are set, and — only as the home's .env
+        names them — where ZCode keeps its provider settings. Never the home's keys, never a desktop session's own settings."""
+        values = self.config.get("values") or {}
+        env = {name: str(values[name]) for name in VENDOR_ENV if values.get(name)}
+        home = self.config.get("home")
+        named = launcher.load_env(Path(home).expanduser() / ".env") if home else {}
+        env.update({name: value for name, value in named.items() if name in VENDOR_ZCODE_SETTINGS and value.strip()})
+        return env
 
     def _capture_dir(self, kind: str) -> Path:
         """A fresh folder under the home's data directory for one capture or command run.
@@ -862,23 +987,40 @@ class Toolbox:
     def _capture_screen(self, args: Mapping[str, Any]) -> dict[str, Any]:
         task = str(args.get("task") or "").strip()[:4000]
         if not task:
-            return {"ok": False, "error": "要 mcode 看什么、允许做什么、不允许做什么，写进 task。"}
+            return {"ok": False, "error": "要看什么、找什么，写进 task。"}
         timeout = _int(args.get("timeout"), botcli.DEFAULT_TUI_TIMEOUT, botcli.MIN_TIMEOUT, botcli.MAX_TIMEOUT)
         try:
             work = self._capture_dir("screen")
         except OSError as exc:
             return {"ok": False, "error": f"截图工作目录建不了：{type(exc).__name__}。"}
-        result = botcli.run_tui(task, str(work), timeout=timeout, mcode_bin=self._mcode_bin())
+        vendor = self._vendor()
+        if not vendor:
+            return self._look_through_window(task, work, botcli.VENDOR_OFF)
+        if vendor == "zcode":
+            # ZCode 的 computer use 不在它的界面里才有：一条无界面的 prompt 就是一轮，没有界面要驱动。
+            # 这一轮用的是这个 bot 自己的模型；给不了它，就只看不点。
+            bound, why = self._zcode_model()
+            command = botcli.zcode_command(*self._zcode_bin(), bound=True) if bound else []
+            if not bound or not command:
+                return self._look_through_window(task, work, why or botcli.ZCODE_MISSING)
+            result = botcli.run_zcode(task, str(work), timeout=timeout, command=command, env=self._vendor_env(), model_config=bound)
+        else:
+            # Without mcode there is no interface to drive: the window is looked at, and that is all.
+            if not botcli.has_mcode(self._mcode_bin()):
+                return self._look_through_window(task, work)
+            result = botcli.run_tui(task, str(work), timeout=timeout, mcode_bin=self._mcode_bin())
         if not result.get("ok"):
             return {"ok": False, "error": str(result.get("error") or "看屏幕没有成功。")}
         data = result.get("result")
-        text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+        if isinstance(data, str):
+            text = data
+        elif data is None:
+            # 没写 result.json：它最后回答的那一句就是答复。
+            text = str(result.get("text") or "")
+        else:
+            text = json.dumps(data, ensure_ascii=False)
         kept = keep_uploads(self.config, _capture_images(work, data))
-        have = {entry["path"] for entry in self.screenshots}
-        for entry in kept:
-            if entry["path"] not in have and len(self.screenshots) < launcher.MAX_IMAGES:
-                self.screenshots.append(entry)
-                have.add(entry["path"])
+        self._keep_screens(kept)
         try:
             seconds = int(round(float(result.get("seconds") or 0)))
         except (TypeError, ValueError):
@@ -886,15 +1028,57 @@ class Toolbox:
         detail = f"看屏幕 · {len(kept)} 张图 · {seconds} 秒"
         return {"ok": True, "detail": detail, "text": text[:MAX_TOOL_TEXT], "screenshots": [entry["url"] for entry in kept]}
 
+    def _keep_screens(self, kept: list[dict[str, str]]) -> None:
+        """Pictures a capture brought back ride along with what the owner's own words carried, up to the limit."""
+        have = {entry["path"] for entry in self.screenshots}
+        for entry in kept:
+            if entry["path"] not in have and len(self.screenshots) < launcher.MAX_IMAGES:
+                self.screenshots.append(entry)
+                have.add(entry["path"])
+
+    def _look_through_window(self, task: str, work: Path, why: str = "") -> dict[str, Any]:
+        """capture_screen where there is no program to drive the cloud computer's window.
+
+        The cloud computer's window is captured as it is — not the whole
+        screen, on which the window usually stands behind another — and the
+        model that reads the screen answers the task from that picture.
+        Nothing is clicked and nothing is typed: this is a look, not a hand.
+        `why` says which program this bot's vendor would have had do it, and why there is none.
+
+        The picture is read with this bot's own model: a bot that asks to see
+        the screen sees it with the eyes it thinks with.
+        """
+        looked = botmonitor.look({**self.config, "reader": self.bot}, task)
+        if not looked.get("ok"):
+            return {"ok": False, "error": str(looked.get("error") or "看屏幕没有成功。")}
+        pictures: list[Path] = []
+        for index, shot in enumerate(looked.get("shots") or []):
+            target = work / f"window-{index + 1}-{int(shot.get('number') or 0)}.png"
+            try:
+                target.write_bytes(bytes(shot.get("data") or b""))
+            except (OSError, TypeError, ValueError):
+                continue
+            pictures.append(target)
+        kept = keep_uploads(self.config, pictures)
+        self._keep_screens(kept)
+        text = str(looked.get("text") or "") + "\n\n（只看了云电脑窗口的截图：没有点击，也没有输入。" + (why + "）" if why else "）")
+        return {"ok": True, "detail": f"看云电脑窗口 · {len(kept)} 张图", "text": text[:MAX_TOOL_TEXT],
+                "screenshots": [entry["url"] for entry in kept]}
+
     def _run_command(self, args: Mapping[str, Any]) -> dict[str, Any]:
         task = str(args.get("task") or "").strip()[:4000]
         if not task:
-            return {"ok": False, "error": "要 mcode 做什么，写进 task。"}
+            return {"ok": False, "error": "要做什么，写进 task。"}
         timeout = _int(args.get("timeout"), botcli.DEFAULT_CLI_TIMEOUT, botcli.MIN_TIMEOUT, botcli.MAX_TIMEOUT)
         try:
             work = self._capture_dir("command")
         except OSError as exc:
             return {"ok": False, "error": f"命令工作目录建不了：{type(exc).__name__}。"}
+        vendor = self._vendor()
+        if not vendor:
+            return {"ok": False, "error": botcli.VENDOR_OFF}
+        if vendor == "zcode":
+            return self._run_zcode(task, work, timeout)
         result = botcli.run_cli(task, str(work), timeout=timeout, mcode_bin=self._mcode_bin())
         if not result.get("ok"):
             return {"ok": False, "error": str(result.get("error") or "mcode 没有跑出结果。")}
@@ -903,6 +1087,26 @@ class Toolbox:
             "ok": True, "detail": f"跑命令 · {len(output)} 字",
             "text": output[:MAX_TOOL_TEXT] or "（mcode 没有返回文字结果。）",
             "status": str(result.get("status") or ""),
+        }
+
+    def _run_zcode(self, task: str, work: Path, timeout: int) -> dict[str, Any]:
+        """run_command for a bot that thinks with GLM: one headless ZCode turn, answering in the shape run_cli answers."""
+        bound, why = self._zcode_model()
+        if not bound:
+            return {"ok": False, "error": why, "status": ""}
+        command = botcli.zcode_command(*self._zcode_bin(), bound=True)
+        if not command:
+            return {"ok": False, "error": botcli.ZCODE_MISSING, "status": ""}
+        # 一句文字就是答复的任务：不在收尾时向它要 result.json。
+        result = botcli.run_zcode(task, str(work), timeout=timeout, command=command, env=self._vendor_env(), closing=False,
+                                  model_config=bound)
+        if not result.get("ok"):
+            return {"ok": False, "error": str(result.get("error") or "ZCode 没有跑出结果。"), "status": str(result.get("state") or "")}
+        output = str(result.get("text") or "")
+        return {
+            "ok": True, "detail": f"跑命令 · {len(output)} 字",
+            "text": output[:MAX_TOOL_TEXT] or "（ZCode 没有返回文字结果。）",
+            "status": "succeeded",
         }
 
     # ------------------------------------------------------------ handing in the work
@@ -925,14 +1129,21 @@ class Toolbox:
         self.finished, self.outcome = True, f"有个问题需要确认：{question}"
         return {"ok": True, "detail": question[:120], "ask": ask["id"]}
 
+    def _refuse(self, error: str) -> dict[str, Any]:
+        """A check that refused the work: the reason is kept, so that the bot can be asked again with it."""
+        self.refused = str(error)
+        return {"ok": False, "error": self.refused}
+
     def _submit_report(self, args: Mapping[str, Any]) -> dict[str, Any]:
         if self.number is None:
             return {"ok": False, "error": "这一轮没有关联事项。"}
         report = normalize_report(args)
+        # What the tools ran into is written down whatever the bot said: a source that was down is not a gap in the material.
+        report["unavailable"] = _unavailable(args.get("unavailable"), self.blocked)
         if not report["root_cause"] and not report["summary"]:
-            return {"ok": False, "error": "报告里至少要写根因或结论。"}
+            return self._refuse("报告里至少要写根因或结论。")
         if "证据不足" in report["category"] and not report["missing"]:
-            return {"ok": False, "error": "写「证据不足」就要说清缺什么、怎么补：至少一条 missing。"}
+            return self._refuse("写「证据不足」就要说清缺什么、怎么补：至少一条 missing。")
         botstore.set_link(self.db, self.number, self.bot["id"], "locator", self.chat_id, "done", report)
         botstore.add_event(
             self.db, self.number, "report", {"kind": "bot", "bot": self.bot["id"]},
@@ -955,7 +1166,7 @@ class Toolbox:
         # A wish is answered with a specification; a bug in code names the repository it is in, for whoever fixes it.
         spec, repo = str(args.get("spec") or "").strip()[:20000], _short(args.get("repo"), 120).replace("\\", "/").strip("/")
         if str(self.item.get("task_type") or "debug") == "requirement" and not spec:
-            return {"ok": False, "error": "这是需求类事项：要把规格说明写进 spec（背景、要做成什么、验收标准）。"}
+            return self._refuse("这是需求类事项：要把规格说明写进 spec（背景、要做成什么、验收标准）。")
         verdict = {
             "decision": _short(args.get("decision"), 200),
             # Every bot it found worth following is named: a flow may have far more above a judge than the three it ships with.
@@ -964,15 +1175,16 @@ class Toolbox:
             "reasoning": _short(args.get("reasoning"), 1500),
             "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None,
             "insufficient": insufficient,
+            "tool_blocked": _yes(args.get("tool_blocked")),
             "missing": missing,
             "drafts": drafts,
             "spec": spec,
             "repo": repo,
         }
         if not verdict["decision"] or not verdict["summary"]:
-            return {"ok": False, "error": "裁定至少要写结论和一句话说明。"}
+            return self._refuse("裁定至少要写结论和一句话说明。")
         if insufficient and not missing:
-            return {"ok": False, "error": "判「资料不足」就要说清缺什么、怎么补：至少一条 missing。"}
+            return self._refuse("判「资料不足」就要说清缺什么、怎么补：至少一条 missing。")
         botstore.add_event(self.db, self.number, "verdict", {"kind": "bot", "bot": self.bot["id"]}, verdict)
         botstore.set_item(self.db, self.number, context={"drafts": drafts, "verdict": verdict})
         botstore.set_link(self.db, self.number, self.bot["id"], "judge", self.chat_id, "done", verdict)

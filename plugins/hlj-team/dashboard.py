@@ -11,8 +11,6 @@ processes and operate a window, so it is never served to a network.
     python3 dashboard.py --demo     # a scripted day in the life of the team
     python3 dashboard.py --snapshot out.html   # the demo page as one file, for review
 
-The task endpoints of the pipeline that ran before the team (/api/tasks)
-are kept: nothing on the page calls them.
 """
 
 from __future__ import annotations
@@ -24,12 +22,13 @@ import email.policy
 import json
 import os
 import re
-import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 import uuid
-from contextlib import closing, suppress
+from contextlib import suppress
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +40,8 @@ import botassist  # noqa: E402
 import botgit  # noqa: E402
 import botgitlab  # noqa: E402
 import botmonitor  # noqa: E402
+import mcodetui  # noqa: E402
+import mcoderound  # noqa: E402
 import botkeys  # noqa: E402
 import botmodel  # noqa: E402
 import botmodels  # noqa: E402
@@ -134,8 +135,8 @@ def _avatar_src(bot: dict[str, Any]) -> str:
     return f"/api/avatars/{bot['id']}"
 
 
-def _rows(db: Path) -> dict[str, list[dict[str, Any]]]:
-    """Everything the overview reads, in four queries."""
+def _rows(db: Path) -> dict[str, Any]:
+    """Everything the overview reads, in a handful of queries."""
     return {
         "live": botstore.turns(db),
         "ended": botstore.turns(db, ("done", "failed", "interrupted")),
@@ -143,13 +144,14 @@ def _rows(db: Path) -> dict[str, list[dict[str, Any]]]:
         "asks": botstore.asks(db, status=None),
         "items": botstore.items(db, statuses=botstore.OPEN_STATUSES + botstore.CLOSED_STATUSES, limit=200),
         "links": botstore.links(db),
+        "closers": botstore.closers(db),
     }
 
 
 def _listing(config: dict[str, Any], rows: dict[str, list[dict[str, Any]]], now: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     # The side shows the team as it stands on the flow; an item on its way may still name a bot that was since taken off it.
     side = botview.sidebar(bothost.bots(config), rows["chats"], rows["live"] + rows["ended"], rows["asks"], now, _alive, rows["links"], rows["items"])
-    listing = botview.item_rows(rows["items"], rows["links"], rows["asks"], rows["live"], bothost.library(config), now, _alive)
+    listing = botview.item_rows(rows["items"], rows["links"], rows["asks"], rows["live"], bothost.library(config), now, _alive, rows.get("closers"))
     return side, listing
 
 
@@ -179,6 +181,8 @@ def state() -> dict[str, Any]:
         "counts": {group["key"]: len(group["items"]) for group in groups},
         # The flow as the page draws it, with whether each way out on it has what it needs, and what the kinds cost.
         "workflow": {**botgraph.public(config), "outlets": _outlets(config), "waykinds": _way_kinds(config)},
+        # The watch on the feedback groups, with whether a round is running this instant.
+        "monitor": {"groups": [], "interval": botmonitor.DEFAULT_INTERVAL, "running": False, "started_at": "", "last": {}} if DEMO else {**botmonitor.read(config), **_watcher_status()},
     }
 
 
@@ -794,12 +798,18 @@ def _assist_item_progress(query: str) -> dict[str, Any]:
     return {"ok": True, "items": rows, "detail": _assist_item_detail(matches[0], stages[0])}
 
 
+def _intake_bot(config: dict[str, Any] | None = None) -> str:
+    """The bot on the flow that takes things in; "" when the flow has none."""
+    config = _config() if config is None else config
+    shape = botgraph.load(config)
+    roles = botgraph.parts(config, shape)
+    return next((str(node.get("id") or "") for node in shape["nodes"] if roles.get(str(node.get("id") or "")) == "intake"), "")
+
+
 def _assist_create_item(text: str) -> dict[str, Any]:
     """Say something to the intake bot on the flow, as the owner would, so the team takes it on as an item."""
     config = _config()
-    shape = botgraph.load(config)
-    roles = botgraph.parts(config, shape)
-    bot_id = next((str(node.get("id") or "") for node in shape["nodes"] if roles.get(str(node.get("id") or "")) == "intake"), "")
+    bot_id = _intake_bot(config)
     if not bot_id:
         return {"ok": False, "error": "流程图上没有采集 bot。"}
     answer = bothost.say(config, bot_id, str(text or "").strip())
@@ -940,45 +950,135 @@ def assist_settings(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
 _WATCHER: botmonitor.Watcher | None = None
 
 
-def _watch_make_item(group: str, label: str, entry: dict[str, Any]) -> int | None:
-    """巡检读到的新消息，按采集会做的那样变成事项，并让流程接着往下走。"""
+def _watch_hand_over(news: list[dict[str, Any]]) -> dict[str, Any]:
+    """巡检读到的新消息，像主人那样说给流程上的采集 bot：由它切成事项，按现在的流程派下去。
+
+    一轮里的新消息合成一句说。采集一次只答一轮，紧跟在后面的话会被它挡回来；
+    被挡回来的这一轮就不算交出去，巡检留着这些群下一轮再说。
+    """
+    bot_id = _intake_bot()
+    if not bot_id:
+        return {"ok": False, "error": "流程图上没有采集 bot。"}
+    # 点进会话读到的全文和图片内容接在预览后面：采集立不立得了项，看的是它们。
+    text = "\n\n".join(
+        "群：" + str(entry.get("group") or "") + "\n"
+        + (str(entry.get("who")) + ": " if entry.get("who") else "") + str(entry.get("text") or "")
+        + ("\n" + str(entry["more"]) if entry.get("more") else "")
+        for entry in news)
+    answer = bothost.say(_config(), bot_id, text)
+    return {"ok": bool(answer.get("ok")), "error": str(answer.get("error") or "")}
+
+
+def _intake_model() -> dict[str, Any]:
+    """读图和采集是一件事：读屏幕的就是流程上采集 bot 自己的模型，采集的设置里是哪个，读的就是哪个。
+    流程上没有采集 bot、或它没写模型时是 {}：巡检就用它自带的那一个。"""
+    bot_id = _intake_bot()
+    bot = next((entry for entry in bothost.bots(_config()) if entry.get("id") == bot_id), None)
+    return dict(bot) if bot and str(bot.get("model") or "").strip() else {}
+
+
+def _watch_config() -> dict[str, Any]:
+    """面板的配置，带上读屏幕的模型：巡检的每一轮、页面上巡检的那一块，都从这里拿。"""
+    config = _config()
+    return {**config, "reader": _intake_model()}
+
+
+def _make_items(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把 mcode 巡检切成的事项建进团队，并派给流程里排在前面的 bot。
+
+    采集不再接模型：事项是 mcode 读屏、读全文之后切好的，这里只负责落库和派发。
+    同一件事（同名、同反馈人）只建一次。
+    """
     import botflow
 
     config, db = _config(), _db()
-    if not db.exists():
-        with suppress(OSError):
-            bothost.ensure(config)
-        db = _db()
-    number = botstore.create_item(
-        db, catalog.INTAKE, "home-" + catalog.INTAKE, label,
-        description=f"巡检在「{group}」的聊天列表里读到的新消息。",
-        made_by="bot",
-        context={"group": group, "reporter": str(entry.get("who") or ""), "seen": str(entry.get("text") or "")},
-    )
-    botstore.set_status(db, number, "working", {"kind": "bot"}, note="巡检读到新消息")
-    botflow.revive(config, number)
-    botflow.converge(config, number)
-    return number
+    bot_id = _intake_bot(config)
+    if not bot_id:
+        return []
+    chat_id = botstore.home_chat_id(bot_id)
+    made: list[dict[str, Any]] = []
+    for entry in entries:
+        title = str(entry.get("title") or "").strip()[:300]
+        description = str(entry.get("description") or "").strip()[:6000]
+        if not title or not description:
+            continue
+        asker = str(entry.get("asker") or "").strip()[:64]
+        if any(row["title"] == title and str((row.get("context") or {}).get("asker") or "") == asker for row in botstore.items(db)):
+            continue
+        said = str(entry.get("task_type") or "debug")
+        context: dict[str, Any] = {"source": "mcode"}
+        if asker:
+            context["asker"] = asker
+        item = botstore.create_item(
+            db, bot_id, chat_id, title, description, str(entry.get("done_means") or "")[:500],
+            context=context, task_type=said if said in catalog.TASK_TYPES else "debug", made_by="bot",
+        )
+        number = int(item["number"])
+        botstore.append(db, chat_id, "card", None, {"card": "item", "item": number, "title": title, "status": item["status"]})
+        botstore.set_status(db, number, "working", {"kind": "bot", "bot": bot_id}, note="派出去了")
+        started = botflow.dispatch(config, number, from_bot=bot_id)
+        made.append({"number": number, "title": title, "dispatched": started})
+    return made
+
+
+def _watch_round(config: dict[str, Any], stage: Any = None, note: Any = None, force: bool = False) -> dict[str, Any]:
+    """一轮巡检：读屏、点会话、切成事项都交给 mcode 的 TUI 去做，面板只收结果。"""
+    return mcoderound.run(config, make_items=_make_items, stage=stage, note=note, force=force)
+
+
+def _housekeeping() -> None:
+    """Every half minute: close what was left open, and give a ruling that failed a check back to its judge.
+
+    Nobody has to press anything for a ruling that did not pass the checks to be tried again.
+    """
+    import botflow
+    while True:
+        time.sleep(30)
+        try:
+            config = _config()
+            bothost.reap(config)
+            botflow.resume_stuck(config)
+        except Exception as exc:
+            # Said in the log, not swallowed: a thread that fails quietly is a thread that is not there.
+            print(f"housekeeping: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
 
 def watcher() -> botmonitor.Watcher:
     """面板常驻的那条巡检线程；第一次被用到时才起。"""
     global _WATCHER
     if _WATCHER is None:
-        _WATCHER = botmonitor.Watcher(_config, _watch_make_item)
+        _WATCHER = botmonitor.Watcher(_watch_config, _watch_hand_over, round_fn=_watch_round)
         _WATCHER.start()
     return _WATCHER
 
 
+def _watcher_status() -> dict[str, Any]:
+    """巡检此刻在不在跑、跑到哪一步、下一轮几点，这一轮到现在看了什么想了什么，以及最近几轮跑成什么样。"""
+    w = _WATCHER
+    next_at = w.next_at if w and w.next_at else 0.0
+    return {"running": bool(w and w.running), "started_at": str(w.round_started_at) if w and w.running else "",
+            "stage": str(w.stage) if w else "", "model": botmonitor.reader(_watch_config())["model"],
+            "next": datetime.fromtimestamp(next_at).strftime("%H:%M") if next_at else "",
+            "log": [dict(entry) for entry in w.log] if w else [],
+            "history": (list(w.history) if w else []), "last": (w.last if w else {}) or {}}
+
+
 def monitor_view() -> tuple[dict[str, Any], int]:
-    return {"ok": True, **botmonitor.read(_config()), "last": watcher().last}, 200
+    # grant、hand：此刻有没有能点的手、是谁的（面板自己的进程，或它自带的小助手）——有，巡检才点得进会话、提得出被盖住的窗口。只看，不装也不叫。
+    # pending：巡检点不进去、只交了预览的会话，等客户端来读全文。
+    return {"ok": True, **botmonitor.read(_config()), **botmonitor.hand_state(_config()), "pending": botmonitor.pending(_config()),
+            "mcode": mcodetui.state(_config()), **_watcher_status()}, 200
 
 
 def monitor_save(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """两种写法都收：直接给 groups 列表，或给 {action: add|remove, group: 名字} 动一个名字。"""
     if payload.get("action") in ("add", "remove"):
         return monitor_groups_change(str(payload.get("action")), str(payload.get("group") or "").strip())
-    return botmonitor.save(_config(), payload)
+    answer, status = botmonitor.save(_config(), payload)
+    if answer.get("ok") and "paused" in payload:
+        # 暂停或恢复之后，下一轮按新的状态重新排。
+        watcher().reschedule()
+    return answer, status
 
 
 def monitor_groups_change(action: str, group: str) -> tuple[dict[str, Any], int]:
@@ -999,8 +1099,13 @@ def monitor_groups_change(action: str, group: str) -> tuple[dict[str, Any], int]
 
 
 def monitor_round() -> tuple[dict[str, Any], int]:
-    """手动跑一轮巡检，不等下一次定时。"""
-    return botmonitor.sweep_round(_config(), make_item=_watch_make_item), 200
+    """手动跑一轮巡检，不等下一次定时。主人点了「立即巡检」，这一轮不等他离开键盘。"""
+    return watcher().run_now(force=True), 200
+
+
+def monitor_read(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """客户端替巡检点进会话读到的全文——哪个群、它最新的那条、读到的全文——像巡检自己读到的那样交给采集。"""
+    return botmonitor.read_full(_watch_config(), payload if isinstance(payload, dict) else {}, _watch_hand_over), 200
 
 
 # ---------------------------------------------------------------- a bot's model and name, and a bot made on the page
@@ -1260,80 +1365,6 @@ def save_workflow(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
     return workflow_view()
 
 
-# ---------------------------------------------------------------- the pipeline that ran before the team
-
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_config()["db"]), timeout=5)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-_ARTIFACT_CACHE: dict[str, tuple[tuple[int, int], object]] = {}
-
-
-def _artifact(path: Path) -> object | None:
-    """A task artifact, parsed once per (mtime, size)."""
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    key = str(path)
-    stamp = (stat.st_mtime_ns, stat.st_size)
-    cached = _ARTIFACT_CACHE.get(key)
-    if cached and cached[0] == stamp:
-        return cached[1]
-    try:
-        value: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        value = None
-    if len(_ARTIFACT_CACHE) >= 1024:
-        _ARTIFACT_CACHE.clear()
-    _ARTIFACT_CACHE[key] = (stamp, value)
-    return value
-
-
-def _entries() -> list[tuple[dict, dict]]:
-    """Every task with its artifacts, newest first."""
-    db = _config()["db"]
-    if not db.exists():
-        return []
-    try:
-        with closing(_connect()) as conn, conn:
-            rows = conn.execute("SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC LIMIT 200").fetchall()
-    except sqlite3.Error:
-        return []
-    return [_row_task(row) for row in rows]
-
-
-def _row_task(row: sqlite3.Row) -> tuple[dict, dict]:
-    task = dict(row)
-    try:
-        task["request"] = json.loads(task.pop("request_json"))
-    except (KeyError, json.JSONDecodeError):
-        task["request"] = {}
-    try:
-        task["progress_history"] = json.loads(task.get("progress_history") or "[]")
-    except (TypeError, json.JSONDecodeError):
-        task["progress_history"] = []
-    workdir = _config()["work_root"] / str(task.get("id") or "")
-    files = {
-        "verification": "verification-attempts.json", "validation_error": "validation-error.json", "final_result": "final-result.json",
-        "provider_route": "provider-route.json", "triage": "triage-result.json", "signal_errors": "signal-errors.json", "mcode_run": "mcode-run.json",
-    }
-    return task, {name: _artifact(workdir / filename) for name, filename in files.items()}
-
-
-def detail(task_id: str) -> dict | None:
-    for task, artifacts in _entries():
-        if task.get("id") != task_id:
-            continue
-        return {
-            "id": task_id, "status": task.get("status"), "artifacts": {name: value for name, value in artifacts.items() if value is not None},
-            "stale": task.get("status") == "running" and not launcher.alive(task.get("worker_pid")) and not launcher.supervisor_alive(_config(), task_id),
-        }
-    return None
-
-
 # ---------------------------------------------------------------- the server
 
 def _json(handler: BaseHTTPRequestHandler, value: object, status: int = 200) -> None:
@@ -1476,10 +1507,6 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 _bytes(self, found[0], found[1])
                 return
-            if path.startswith("/api/tasks/"):
-                found = detail(urllib.parse.unquote(path[len("/api/tasks/"):]))
-                _json(self, found if found else {"error": "没有找到该任务。"}, 200 if found else 404)
-                return
             if path in {"/", "/index.html"}:
                 body = PAGE.encode("utf-8")
                 self.send_response(200)
@@ -1548,6 +1575,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/monitor/round":
                 _json(self, *monitor_round())
                 return
+            if path == "/api/monitor/read":
+                _json(self, *monitor_read(payload))
+                return
             if len(parts) == 4 and parts[:2] == ["api", "bots"] and parts[3] == "key":
                 _json(self, *save_key(parts[2], payload))
                 return
@@ -1601,20 +1631,6 @@ class Handler(BaseHTTPRequestHandler):
                     answer, status = {"ok": False, "error": "没有这个操作。"}, 404
                 _json(self, answer, status)
                 return
-            if path == "/api/tasks":
-                _json(self, launcher.dispatch(_config(), payload))
-                return
-            if len(parts) == 4 and parts[:2] == ["api", "tasks"]:
-                task_id, action = urllib.parse.unquote(parts[2]), parts[3]
-                if action == "followup":
-                    _json(self, launcher.queue_followup(_config(), task_id, str(payload.get("question") or "")))
-                    return
-                if action == "stop":
-                    _json(self, launcher.stop(_config(), task_id))
-                    return
-                if action == "restart":
-                    _json(self, launcher.restart(_config(), task_id))
-                    return
         except (OSError, ValueError, KeyError) as exc:
             _json(self, {"ok": False, "error": f"本机操作失败：{type(exc).__name__}"}, 500)
             return
@@ -1672,6 +1688,8 @@ def main() -> int:
     if not DEMO:
         # 面板常驻的巡检线程：按 monitor.json 的节奏盯配置好的群。
         watcher()
+        # And a thread of its own: what was left open is closed, and a ruling that failed a check is given back.
+        threading.Thread(target=_housekeeping, name="hlj-housekeeping", daemon=True).start()
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
     except OSError as exc:

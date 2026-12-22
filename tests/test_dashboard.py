@@ -31,6 +31,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugins" / "hlj-team"))
 
+# The page is one script; the tests that run it need an engine, wherever this machine keeps it.
+try:
+    from .page_check import node_binary  # type: ignore[no-redef]
+except ImportError:  # the tests run as loose modules: `python3 -m unittest discover -s tests`
+    from page_check import node_binary
+
 
 def load(relative: str) -> types.ModuleType:
     """Import a script from this repository under a throwaway module name."""
@@ -44,33 +50,28 @@ def load(relative: str) -> types.ModuleType:
 
 dashboard = load("plugins/hlj-team/dashboard.py")
 launcher, botstore, bothost = dashboard.launcher, dashboard.botstore, dashboard.bothost
+
+KEEP_OUT: Any = None
+
+
+def setUpModule() -> None:
+    """跑的是真的一轮，可谁也没交代替身的手：测试里不去真的问系统、造小助手、叫起它、碰云电脑。
+    不管这台机器给没给控制权限、屏幕锁没锁，都当什么手都没有、屏幕开着。"""
+    global KEEP_OUT
+    KEEP_OUT = mock.patch.multiple(dashboard.botmonitor.cuahelper, trusted=lambda: False, ensure=lambda config: "测试里不叫小助手。", call=lambda *args, **kwargs: None,
+                                   post=lambda *args, **kwargs: False, lift=lambda *args, **kwargs: "", ask_for_grant=lambda *args, **kwargs: None,
+                                   locked=lambda *args, **kwargs: False, activate=lambda *args, **kwargs: False)
+    KEEP_OUT.start()
+
+
+def tearDownModule() -> None:
+    KEEP_OUT.stop()
+
 store = load("plugins/hlj-team/store.py")
 # The flow engine is the one the panel reaches for, under its own name: a panel call and a test call must move the same item.
 botflow = importlib.import_module("botflow")
 
 # A Worker that behaves like the real one as far as the task record goes, and does nothing else.
-STUB_WORKER = r'''import json, os, sys, time
-from pathlib import Path
-
-def arg(name):
-    return sys.argv[sys.argv.index(name) + 1]
-
-sys.path.insert(0, arg("--plugin-dir"))
-import store
-
-db, task_id, op = arg("--db"), arg("--task-id"), arg("--operation-id")
-task = store.claim_task(db, task_id, op)
-if task is None:
-    raise SystemExit(1)
-workdir = Path(arg("--work-root")) / task_id
-workdir.mkdir(parents=True, exist_ok=True)
-(workdir / "argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
-store.update_progress(db, task_id, op, "sls_query", "桩 Worker 正在查询日志")
-if os.environ.get("STUB_MODE") == "hang":
-    time.sleep(120)
-store.update_progress(db, task_id, op, "validating", "正在校验 Worker 的结论、证据和发布格式")
-store.complete_task(db, task_id, op, "===FEEDBACK===\n桩结论\n===REPORT===\n桩报告", "桩结论", "stub-session")
-'''
 
 # A turn runner that behaves like the real one as far as the store goes, and does nothing else.
 STUB_RUNNER = r'''import os, sys, time
@@ -180,19 +181,20 @@ class Panel:
 
 
 class Home:
-    """A home directory with a stub Worker and a stub turn runner in place of the real ones, and nothing configured."""
+    """A home directory with a stub turn runner in place of the real one, and nothing configured."""
 
     def __init__(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="hlj-panel-")
         self.root = Path(self._tmp.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
-        self.stub = self.root / "stub_worker.py"
-        self.stub.write_text(STUB_WORKER, encoding="utf-8")
         self.runner = self.root / "stub_runner.py"
         self.runner.write_text(STUB_RUNNER, encoding="utf-8")
         self.config = launcher.worker_config(self.home)
-        launcher.ensure_dirs(self.config)
+        # The directories a run writes to, private to this user from the start.
+        worker_home = Path(self.config["worker_home"]).expanduser()
+        for path in [Path(self.config["db"]).expanduser().parent, *(Path(self.config[key]).expanduser() for key in ("work_root", "worker_home", "codex_home", "zcode_data_dir")), worker_home / "tmp"]:
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     @property
     def bots_db(self) -> Path:
@@ -216,11 +218,6 @@ class Home:
                 if pid and launcher.alive(pid):
                     with suppress(OSError):
                         os.killpg(int(pid), signal.SIGKILL)
-        for pid_file in sorted((self.home / "hlj-team" / "logs").glob("*.pid")):
-            pid = launcher._supervisor_pid(self.config, pid_file.stem)
-            if pid and launcher.alive(pid):
-                with suppress(OSError):
-                    os.killpg(pid, signal.SIGKILL)
         for child in list(dashboard.launcher._CHILDREN.values()):
             with suppress(OSError):
                 child.kill()
@@ -259,11 +256,6 @@ class PanelCase(unittest.TestCase):
         self.addCleanup(panel.close)
         return panel
 
-    def use_stub_worker(self) -> None:
-        patcher = mock.patch.dict(os.environ, {"HLJ_WORKER_SCRIPT": str(self.home.stub), "HLJ_MAX_RESTARTS": "0", "HLJ_RESTART_DELAY": "0.2"})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
     def use_stub_runner(self, mode: str = "") -> None:
         patcher = mock.patch.dict(os.environ, {"HLJ_BOT_RUNNER_SCRIPT": str(self.home.runner), "HLJ_TEST_PLUGIN_DIR": str(ROOT / "plugins" / "hlj-team"), "STUB_MODE": mode})
         patcher.start()
@@ -300,16 +292,20 @@ class PageTest(PanelCase):
 
     def test_the_page_script_parses(self) -> None:
         # One stray bracket and the whole page sits still on 「连接中」.
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
+            # Said out loud: this is the one check that hears a page that cannot run at all.
+            print("\n!!! 页面脚本没有做语法检查（没找到 node）：脚本坏了，其余测试也发现不了。", file=sys.stderr)
             self.skipTest("node is not installed")
         script = re.search(r"<script>(.*?)</script>", self.page(), re.S).group(1)
-        checked = subprocess.run(["node", "--check", "-"], input=script, text=True, capture_output=True)
+        checked = subprocess.run([engine, "--check", "-"], input=script, text=True, capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_every_call_carries_the_panels_marker_even_with_headers_of_its_own(self) -> None:
         # A call that brought its own headers once replaced the marker with them, and every button on
         # the page that changed anything was refused with 403.
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
         script = re.search(r"<script>(.*?)</script>", self.page(), re.S).group(1)
         api = re.search(r"^const api=.*$", script, re.M).group(0)
@@ -324,7 +320,7 @@ class PageTest(PanelCase):
             "  if (seen.headers['X-HLJ-Panel'] !== '1' || seen.headers['Content-Type'] !== 'application/json' || seen.method !== 'POST') throw new Error('a write lost its marker');"
             "})().catch((error) => { console.error(error.message); process.exit(1); });\n"
         )
-        checked = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        checked = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_the_api_answers_json_that_is_never_cached(self) -> None:
@@ -351,7 +347,7 @@ class SideTest(PanelCase):
         self.assertEqual(state["bots"][0]["avatar_src"], "/api/avatars/m4")
         # Nothing is configured here: the page says so by name, and a push waits for the owner's word.
         self.assertEqual(set(state["ready"]), {"ready", "problems", "warnings", "push"})
-        self.assertEqual((state["ready"]["ready"], state["ready"]["problems"], state["ready"]["push"]), (False, ["六个 bot 都没有配置模型密钥"], "ask"))
+        self.assertEqual((state["ready"]["ready"], state["ready"]["problems"], state["ready"]["push"]), (False, ["六个 bot 都没有配置模型密钥"], "auto"))
         self.assertTrue(any("代码快照" in warning for warning in state["ready"]["warnings"]))
         self.assertTrue(any("群机器人地址" in warning for warning in state["ready"]["warnings"]))
         # A bot's chat opens empty before anything was ever said in it.
@@ -662,8 +658,7 @@ class GuardTest(PanelCase):
 
     def test_a_request_that_is_not_understood_is_refused(self) -> None:
         self.assertEqual(self.panel.post("/api/chats", raw=b"not json")[0], 400)
-        self.assertEqual(self.panel.post("/api/tasks", raw=b"[1, 2, 3]")[1]["error"], "question 不能为空。")
-        self.assertEqual(self.panel.post("/api/tasks/X/launch", {})[0], 404)
+        self.assertEqual(self.panel.post("/api/chats", raw=b"[1, 2, 3]")[1]["error"], "没有这个 bot。")
         self.assertEqual(self.panel.post("/api/items/x/cancel", {})[0], 404)
         self.assertEqual(self.panel.post("/api/nothing", {})[0], 404)
 
@@ -729,7 +724,7 @@ class SecretTest(PanelCase):
         # The bot whose key is missing is named; whether this machine can query logs is not this test's to say.
         self.assertEqual((ready["ready"], ready["problems"], ready["push"]), (True, [], "auto"))
         # The ways out on the flow each say what they still need, by the name of the variable, never its value.
-        self.assertEqual([warning for warning in ready["warnings"] if "日志查询密钥" not in warning], ["没有密钥、暂时不能干活的有：采集、Qwen、DS", "没有代码快照，定位 bot 只能依据日志", "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
+        self.assertEqual([warning for warning in ready["warnings"] if "日志查询密钥" not in warning], ["没有密钥、暂时不能干活的有：采集、Qwen、DS", "没有代码快照，定位 bot 只能依据日志", "没有配置数仓连接（HLJ_DWS_HOST、HLJ_DWS_USER、HLJ_DWS_PASSWORD），定位 bot 查不了数仓副本", "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
         logs = list((self.home.home / "hlj-team" / "logs").glob("bot-*.log"))
         self.assertEqual(len(logs), 1)
         self.assertNotIn(secret, logs[0].read_text(encoding="utf-8"))
@@ -1108,8 +1103,8 @@ class OutletTest(PanelCase):
         def warnings() -> list[str]:
             return [line for line in self.panel.get("/api/state")[1]["ready"]["warnings"] if "密钥" not in line and "快照" not in line]
 
-        self.assertEqual(warnings(), ["没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
-        (self.home.home / ".env").write_text("HLJ_DEEP_WEBHOOK_URL=https://example.invalid/deep\nGITLAB_TOKEN=glpat-test-value-000\n", encoding="utf-8")
+        self.assertEqual(warnings(), ["没有配置数仓连接（HLJ_DWS_HOST、HLJ_DWS_USER、HLJ_DWS_PASSWORD），定位 bot 查不了数仓副本", "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL），出口「群消息」送不出去", "没有配置 GITLAB_TOKEN，出口「GitLab MR」建不了合并请求"])
+        (self.home.home / ".env").write_text("HLJ_DEEP_WEBHOOK_URL=https://example.invalid/deep\nGITLAB_TOKEN=glpat-test-value-000\nHLJ_DWS_HOST=db.example.invalid\nHLJ_DWS_USER=reader\nHLJ_DWS_PASSWORD=pw-not-real\n", encoding="utf-8")
         self.assertEqual(warnings(), [])
         # A way out taken off the flow is not asked for; a flow with none of them pushes the two drafts to the two groups.
         shape = self.panel.get("/api/workflow")[1]
@@ -1248,6 +1243,7 @@ class KindTest(PanelCase):
         # A group robot is configured, so the message for the group waits to be confirmed rather than failing at once.
         (self.home.home / ".env").write_text("HLJ_FEEDBACK_WEBHOOK_URL=https://example.invalid/feedback\n", encoding="utf-8")
         config, db = self.home.bot_config(), self.home.bots_db
+        config["bot_push"] = "ask"
         number = self.home.item("咨询怎么改价")["number"]
         verdict = {"decision": "采信", "summary": "改价在设置里", "drafts": {"feedback": "在设置里改。", "report": "-", "errors": []}}
         with mock.patch.object(bothost, "start", STARTED):
@@ -1277,10 +1273,13 @@ class KindTest(PanelCase):
         ask = botstore.asks(db, item_number=number)[0]
         with mock.patch.object(bothost, "start", STARTED):
             self.assertTrue(bothost.answer(config, ask["id"], 1)["ok"])
-        # Then the bug's way is walked: with no repository in the ruling there is nothing to fix and nothing to merge.
+        # Then the bug's way is walked: with no repository in the ruling there is nothing to fix and nothing to merge, and the
+        # ruling is handed back to the judge with that reason.
         after = states()
-        self.assertEqual({name: after[name] for name in ("outwebhook", "fixer", "outgitlab")}, {"outwebhook": "skipped", "fixer": "skipped", "outgitlab": "failed"})
-        self.assertEqual(botstore.item(db, number)["wait_event"], "出口「GitLab MR」 没走通：裁定没有写 repo，没有指到代码仓库，没有东西可以提合并请求。")
+        self.assertEqual({name: after.get(name) for name in ("outwebhook", "fixer", "outgitlab")}, {"outwebhook": None, "fixer": None, "outgitlab": None})
+        self.assertEqual((after["glm54"], botstore.item(db, number)["wait_event"]), ("running", None))
+        self.assertEqual([event["data"]["reason"] for event in botstore.events(db, number, kinds=["reask"])],
+                         ["裁定没有写 repo，没有指到代码仓库，没有东西可以提合并请求。"])
         self.assertEqual([line["line"] for line in self.panel.get(f"/api/items/{number}")[1]["timeline"] if line["line"].startswith("你：使用咨询")], ["你：使用咨询 → 排障（改了类型）"])
 
 
@@ -1343,505 +1342,142 @@ class SoulTest(PanelCase):
         self.assertEqual(made["soul"], level + "\n\n" + self.heading + "\n\n" + own)
 
 
-class OldPipelineTest(PanelCase):
-    """The task endpoints of the pipeline that ran before the team are kept; nothing on the page calls them."""
+class WatcherStatusTest(unittest.TestCase):
+    """What the page is told of the thread that watches: among it, when the next round is, and the rhythm of the moment."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.use_stub_worker()
-        self.panel = self.use_panel()
+    def home(self) -> dict[str, Any]:
+        """A panel's home with nothing configured: what the page is told of the watch is the defaults, read with the intake's model."""
+        made = Home()
+        self.addCleanup(made.close)
+        return made.bot_config()
 
-    def test_a_task_still_runs_and_its_detail_still_answers(self) -> None:
-        task_id = self.panel.post("/api/tasks", QUESTION)[1]["task_id"]
-        self.assertTrue(wait_until(lambda: store.get_task(self.home.config["db"], task_id)["status"] == "succeeded"))
-        (self.home.config["work_root"] / task_id / "final-result.json").write_text(json.dumps({"valid": True}), encoding="utf-8")
-        code, detail = self.panel.get(f"/api/tasks/{task_id}")
-        self.assertEqual((code, detail["status"], detail["stale"], detail["artifacts"]["final_result"]), (200, "succeeded", False, {"valid": True}))
-        with store._session(self.home.config["db"]) as conn:
-            conn.execute("UPDATE tasks SET status = 'running', worker_pid = ? WHERE id = ?", (999_999_999, task_id))
-        self.assertTrue(self.panel.get(f"/api/tasks/{task_id}")[1]["stale"])
-        code, missing = self.panel.get("/api/tasks/HLJ-没有这个任务")
-        self.assertEqual((code, missing), (404, {"error": "没有找到该任务。"}))
+    def test_the_status_says_when_the_next_round_is(self) -> None:
+        original = dashboard._WATCHER
+        self.addCleanup(setattr, dashboard, "_WATCHER", original)
+        config = self.home()
+        for next_at, told in ((time.time() + 3600, True), (0.0, False)):
+            with self.subTest(next_at=next_at), mock.patch.object(dashboard, "_config", lambda: config):
+                dashboard._WATCHER = dashboard.botmonitor.Watcher(lambda: {}, lambda news: {"ok": True})
+                dashboard._WATCHER.next_at = next_at
+                status = dashboard._watcher_status()
+                self.assertEqual(bool(status["next"]), told)
+                self.assertEqual(status["next"], time.strftime("%H:%M", time.localtime(next_at)) if told else "")
 
-    def test_a_follow_up_runs_the_worker_again_and_a_hanging_one_can_be_stopped(self) -> None:
-        task_id = self.panel.post("/api/tasks", QUESTION)[1]["task_id"]
-        self.assertTrue(wait_until(lambda: store.get_task(self.home.config["db"], task_id)["status"] == "succeeded"))
-        code, answer = self.panel.post(f"/api/tasks/{task_id}/followup", {"question": "这个订单后来补单成功了吗"})
-        self.assertEqual((code, answer["ok"], answer["task_id"]), (200, True, task_id))
-        self.assertTrue(wait_until(lambda: store.get_task(self.home.config["db"], task_id)["operation"] == "followup" and store.get_task(self.home.config["db"], task_id)["status"] == "succeeded"))
-        with mock.patch.dict(os.environ, {"STUB_MODE": "hang"}):
-            hanging = self.panel.post("/api/tasks", QUESTION)[1]["task_id"]
-            self.assertTrue(wait_until(lambda: store.get_task(self.home.config["db"], hanging)["status"] == "running"))
-            self.assertEqual(self.panel.post(f"/api/tasks/{hanging}/stop", {})[1]["ok"], True)
-        self.assertEqual((store.get_task(self.home.config["db"], hanging)["status"], store.get_task(self.home.config["db"], hanging)["failure_code"]), ("failed", "CANCELLED"))
-        self.assertEqual(self.panel.post(f"/api/tasks/{hanging}/stop", {})[1]["ok"], False)
+    def test_the_watch_reads_with_the_intake_bots_own_model(self) -> None:
+        config = self.home()
+        intake = next(bot for bot in dashboard.bothost.bots(config) if bot["id"] == dashboard._intake_bot(config))
+        with mock.patch.object(dashboard, "_config", lambda: config):
+            # Reading the screen and taking things in are one thing: the model is the intake's, whichever it is set to.
+            self.assertEqual(dashboard._intake_model(), intake)
+            self.assertEqual(dashboard._watch_config()["reader"], intake)
+            self.assertEqual({key: value for key, value in dashboard._watch_config().items() if key != "reader"}, config)
+            with mock.patch.object(dashboard.botmonitor, "hand_state", lambda config: {"grant": False, "hand": ""}):
+                self.assertEqual(dashboard.monitor_view()[0]["model"], intake["model"])
 
-    def test_a_bad_request_never_starts_a_worker(self) -> None:
-        self.assertEqual(self.panel.post("/api/tasks", {"question": ""})[1]["ok"], False)
-        self.assertEqual(self.panel.post("/api/tasks", {**QUESTION, "minutes": 0})[1]["error"], "minutes 必须在 1 到 10080（7 天）之间。")
-        self.assertEqual(self.panel.post("/api/tasks/HLJ-没有/followup", {"question": "继续"})[1]["ok"], False)
-        self.assertEqual(list((self.home.home / "hlj-team" / "logs").glob("*.pid")), [])
+    def test_where_the_flow_has_no_intake_the_watch_reads_with_the_model_it_brings(self) -> None:
+        config = self.home()
+        with mock.patch.object(dashboard, "_config", lambda: config), mock.patch.object(dashboard, "_intake_bot", lambda: ""), \
+                mock.patch.object(dashboard.botmonitor, "hand_state", lambda config: {"grant": False, "hand": ""}):
+            self.assertEqual(dashboard._intake_model(), {})
+            self.assertEqual(dashboard._watch_config()["reader"], {})
+            self.assertEqual(dashboard.monitor_view()[0]["model"], dashboard.botmonitor.READER["model"])
 
+    def test_the_monitor_view_carries_the_rhythm_of_the_moment_and_the_bands(self) -> None:
+        config = self.home()
+        with mock.patch.object(dashboard, "_config", lambda: config), \
+                mock.patch.object(dashboard.botmonitor, "hand_state", lambda config: {"grant": False, "hand": ""}), \
+                mock.patch.dict(os.environ, {dashboard.botmonitor.TEST_INTERVAL: "3"}):
+            view = dashboard.monitor_view()[0]
+        self.assertEqual((view["ok"], view["rhythm"]["every"], view["rhythm"]["rule"]), (True, 3, "测试环境"))
+        self.assertEqual([band["every"] for band in view["schedule"]], [20, 30, 60, 60])
+        self.assertEqual((view["running"], view["next"], view["interval"]), (False, "", 20))
 
-class DemoTest(PanelCase):
-    def test_the_demo_shows_a_scripted_day_of_the_team_and_claims_nothing_about_this_machine(self) -> None:
-        panel = self.use_panel(demo=True)
-        code, state = panel.get("/api/state")
-        self.assertEqual((code, state["source"], state["ready"]), (200, {"kind": "demo", "home": None}, {"ready": True, "problems": [], "warnings": [], "push": "ask"}))
-        self.assertEqual({row["number"]: row["status"] for row in state["items"]}, {1: "done", 2: "canceled", 3: "needs_you", 4: "needs_you", 5: "needs_you", 6: "working", 7: "done"})
-        self.assertEqual(state["counts"], {"needs_you": 3, "working": 1, "waiting": 0, "planned": 0, "closed": 3})
-        bots = {bot["id"]: bot for bot in state["bots"]}
-        self.assertEqual((bots["m4"]["status"], bots["m4"]["line"], bots["m4"]["place"]), ("working", "正在回复", None))
-        self.assertEqual((bots["ds"]["status"], bots["ds"]["line"], bots["ds"]["place"]), ("working", "正在回复", "#6"))
-        # GLM 5.4 ruled on #4 and the merge request is still to be confirmed: no bot waits for a person. The fixer handed in its fix.
-        self.assertEqual((bots["glm54"]["status"], bots["glm54"]["line"], bots["glm54"]["needs_you"]), ("ruled", "已裁定", 1))
-        # Qwen handed in its report on #6 and waits for the ruling; DS and GLM are at work in #6.
-        self.assertEqual((bots["qwen"]["status"], bots["qwen"]["line"], bots["glm"]["status"]), ("waiting", "等裁定", "working"))
-        self.assertEqual((bots["fixer"]["status"], bots["fixer"]["line"], bots["fixer"]["needs_you"]), ("idle", bots["fixer"]["purpose"], 0))
-        # One open question on DS's side and one push waiting for a word on GLM 5.4's.
-        self.assertEqual([(bot["id"], bot["needs_you"]) for bot in state["bots"] if bot["needs_you"]], [("ds", 1), ("glm54", 1)])
-        code, health = panel.get("/api/health")
-        self.assertEqual((code, health["ok"], health["source"], health["home"]), (200, True, "demo", None))
-
-    def test_the_demo_is_read_the_way_a_live_home_is(self) -> None:
-        panel = self.use_panel(demo=True)
-        chat = panel.get("/api/chats/item-4-glm54")[1]
-        # The judge's chat: the request, its turn, its ruling, what the ways out said there, and the card one of them left.
-        self.assertEqual([block["type"] for block in chat["blocks"]], ["message", "turn", "message", "message", "message", "message", "card"])
-        self.assertEqual([block.get("text", "")[:22] for block in chat["blocks"][3:6]], ["这件事是排障类事项，这里不接，没有参与。", "这件事是排障类事项，这里不接，没有参与。", "这件事交给了出口「GitLab MR」。"])
-        card = chat["blocks"][-1]
-        self.assertEqual((card["ask_state"], card["question"], card["options"], card["recommended"]), ("open", "在 GitLab 上建合并请求吗？limao/recommend，2 个文件，目标分支 master", ["创建 MR", "不创建"], 0))
-        item = panel.get("/api/items/4")[1]
-        self.assertEqual((item["title"], item["status"], item["reporter"], item["group_name"], item["task_label"]), ("已推荐商家群内不弹消息", "needs_you", "书瑶", "新云犀-使用反馈群", "排障"))
-        self.assertEqual([report["name"] for report in item["reports"]], ["Qwen", "DS", "GLM"])
-        self.assertTrue(item["drafts"]["feedback"].startswith("书瑶，查到了"))
-        self.assertEqual([(push["target"], push["status"]) for push in item["pushes"]], [("gitlab", "draft")])
-        self.assertEqual([(ask["kind"], ask["bot_id"]) for ask in item["asks"]], [("push_confirm", "glm54")])
-        # The fix as handed in, the copy it was made in, and how each way out stands.
-        self.assertEqual((item["fixer"]["bot"], item["fixer"]["state"], item["work"]), ("fixer", "done", {"repo": "limao/recommend", "branch": "master", "commit": "a3f5c21d9e47b8"}))
-        self.assertEqual([(outlet["id"], outlet["state"]) for outlet in item["outlets"]], [("outwebhook", "skipped"), ("outspec", "skipped"), ("outgitlab", "running")])
-        fixer = panel.get("/api/chats/item-4-fixer")[1]
-        self.assertEqual([step["name"] for block in fixer["blocks"] if block["type"] == "turn" for step in block["steps"]], ["fix_read", "fix_edit", "fix_write", "fix_diff", "submit_fix"])
-        finished = panel.get("/api/items/1")[1]
-        self.assertEqual((finished["status"], finished["verdict"]["decision"], finished["task_label"], [(push["target"], push["status"]) for push in finished["pushes"]]), ("done", "adopt", "使用咨询", [("webhook", "sent")]))
-        self.assertEqual([(outlet["way"], outlet["state"]) for outlet in finished["outlets"]], [("webhook", "done"), ("spec", "skipped"), ("gitlab", "skipped")])
-        wish = panel.get("/api/items/7")[1]
-        self.assertEqual((wish["status"], wish["task_label"], wish["close_note"], [(outlet["way"], outlet["state"]) for outlet in wish["outlets"] if outlet["state"] == "done"]), ("done", "需求", "spec.md：已写入 spec.md", [("spec", "done")]))
-        self.assertEqual(wish["verdict"]["spec"].splitlines()[0], "# 按客户标签筛选")
-        self.assertIsNotNone(panel.get("/api/chats/item-6-ds")[1]["live_turn"])
-        m4 = panel.get("/api/bots/m4")[1]
-        self.assertEqual((m4["home"]["headline"], m4["home"]["automations"][0]["label"], m4["home"]["automations"][0]["enabled"]), ("3 个需要你", "扫群", False))
-        glm54 = panel.get("/api/bots/glm54")[1]
-        # Its own chat first, then one chat per item it ruled on, the latest first.
-        self.assertEqual([chat["id"] for chat in glm54["chats"]], ["home-glm54", "item-4-glm54", "item-3-glm54", "item-1-glm54", "item-7-glm54"])
-        self.assertEqual((glm54["home"]["headline"], glm54["home"]["needs_you"]), ("2 个需要你", 2))
-
-    def test_the_demo_refuses_every_request_that_would_do_something(self) -> None:
-        panel = self.use_panel(demo=True)
-        for path, payload in (
-            ("/api/chats", {"bot_id": "m4", "text": "扫一下"}), ("/api/chats/home-m4/read", {}), ("/api/turns/x/stop", {}), ("/api/asks/x", {"choice": 0}),
-            ("/api/items/4/comment", {"text": "好"}), ("/api/items/4/cancel", {}), ("/api/items/4/done", {}), ("/api/tasks", QUESTION), ("/api/tasks/DEMO-01/stop", {}),
-        ):
-            code, answer = panel.post(path, payload)
-            self.assertEqual((code, answer["ok"]), (409, False), path)
-            self.assertIn("--demo", answer["error"])
-        body, content_type = multipart([("files", "a.png", PNG)])
-        self.assertEqual(panel.post("/api/attachments", raw=body, content_type=content_type)[0], 409)
-        self.assertFalse((self.home.home / "hlj-team" / "attachments").exists())
-        self.assertFalse(self.home.bots_db.exists())
-
-    def test_the_snapshot_holds_the_whole_demo_in_one_file(self) -> None:
-        self.use_panel(demo=True)
-        target = self.home.root / "demo.html"
-        dashboard.snapshot(target)
-        page = target.read_text(encoding="utf-8")
-        self.assertIn("window.__HLJ_ANSWERS__=", page)
-        self.assertEqual(page.count("<script"), 2)
-        for absent in ("<script src=", "<link ", "https://", "http://", "/Users/", str(Path.home())):
-            self.assertNotIn(absent, page)
-        answers = json.loads(re.search(r"window\.__HLJ_ANSWERS__=(.*?);\s*window\.fetch=", page, re.S).group(1))
-        self.assertEqual({key.split("/")[2] for key in answers}, {"state", "bots", "chats", "items", "workflow", "models"})
-        # The models to choose from travel with the page too, their marks inside the file, and nothing said about keys.
-        vendors = answers["/api/models"]["vendors"]
-        self.assertTrue(all(vendor["logo"].startswith("data:image/svg+xml;base64,") for vendor in vendors))
-        self.assertEqual({vendor["has_key"] for vendor in vendors}, {None})
-        # The flow travels with the page too: the demo shows the shipped shape, and nothing in it can be changed.
-        flow = answers["/api/workflow"]
-        self.assertEqual([node["id"] for node in flow["nodes"]], SHIPPED)
-        self.assertEqual((len(flow["edges"]), flow["library"]), (len(DRAWN_LINES), []))
-        # The demo says nothing about what this machine has: whether a way out is ready is left open.
-        self.assertEqual([outlet["configured"] for outlet in flow["outlets"]], [None, None, None])
-        self.assertEqual([node["id"] for node in answers["/api/state"]["workflow"]["nodes"]], SHIPPED)
-        self.assertEqual([key for key in answers if key.startswith("/api/state")], ["/api/state"])
-        for bot_id in TEAM:
-            self.assertIn(f"/api/bots/{bot_id}", answers)
-            for chat in answers[f"/api/bots/{bot_id}"]["chats"]:
-                self.assertIn(f"/api/chats/{chat['id']}", answers)
-                self.assertTrue(answers[f"/api/chats/{chat['id']}"]["avatar_src"].startswith("data:image/svg+xml;base64,"))
-        self.assertTrue(all(row["avatar_src"].startswith("data:image/svg+xml;base64,") for row in answers["/api/state"]["bots"]))
-        for row in answers["/api/state"]["items"]:
-            self.assertIn(f"/api/items/{row['number']}", answers)
+    def test_the_monitor_view_says_whether_conversations_are_clicked_into_and_whose_hand_there_is(self) -> None:
+        config = self.home()
+        # Whether there is a hand is the system's and the helper's word, not the test machine's.
+        for state, want in (({"grant": True, "hand": "helper"}, (True, True, "helper")), ({"grant": False, "hand": ""}, (True, False, ""))):
+            with mock.patch.object(dashboard, "_config", lambda: config), mock.patch.object(dashboard.botmonitor, "hand_state", lambda config: dict(state)):
+                view = dashboard.monitor_view()[0]
+            self.assertEqual((view["deep"], view["grant"], view["hand"]), want)
+        # Asked of this panel's home, where the helper is kept.
+        hand = mock.Mock(return_value={"grant": True, "hand": "system"})
+        with mock.patch.object(dashboard, "_config", lambda: config), mock.patch.object(dashboard.botmonitor, "hand_state", hand):
+            dashboard.monitor_view()
+        hand.assert_called_once_with(config)
 
 
-class AssistTest(PanelCase):
-    """The assistant: the page talks to it at /api/assist, and it only ever acts through the panel's own doors."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.panel = self.use_panel()
-
-    def test_the_page_says_what_the_assistant_answers_with(self) -> None:
-        status, answer = self.panel.get("/api/assist")
-        self.assertEqual(status, 200)
-        self.assertTrue(answer["ok"])
-        self.assertEqual(answer["provider"], "zhipu")
-        self.assertEqual(answer["model"], "glm-5.3-flash")
-        self.assertFalse(answer["has_key"])
-
-    def test_the_assistant_changes_its_model_and_the_page_sees_the_change(self) -> None:
-        status, answer = self.panel.post("/api/assist/settings", {"provider": "elsewhere", "model": "m"})
-        self.assertFalse(answer["ok"])
-        status, answer = self.panel.post("/api/assist/settings", {"provider": "dashscope", "model": "qwen3.8-flash"})
-        self.assertTrue(answer["ok"], answer)
-        _status, view = self.panel.get("/api/assist")
-        self.assertEqual(view["model"], "qwen3.8-flash")
-        self.assertEqual(view["provider"], "dashscope")
-
-    def test_only_the_panels_page_may_talk_to_the_assistant(self) -> None:
-        self.assertEqual(self.panel.post("/api/assist", {"text": "hi"}, marker=False)[0], 403)
-        self.assertEqual(self.panel.post("/api/assist", {"text": "hi"}, origin="https://elsewhere.example")[0], 403)
-
-    def test_an_empty_word_is_asked_back(self) -> None:
-        _status, answer = self.panel.post("/api/assist", {"text": "  "})
-        self.assertFalse(answer["ok"])
-
-    def test_the_assistant_answers_and_its_deeds_come_back(self) -> None:
-        scripted = {"role": "assistant", "content": "现在队里有谁，我念给你听。", "tool_calls": []}
-        config = dashboard._config()
-        dashboard.botassist.append(config, "user", "在吗")
-        dashboard.botassist.append(config, "assistant", "在的")
-        with mock.patch.object(dashboard.botmodel, "complete", return_value=scripted) as gate:
-            status, answer = self.panel.post("/api/assist", {"text": "现在队里有什么？", "history": [{"role": "user", "text": "页面发来的"}]})
-        self.assertEqual(status, 200)
-        self.assertTrue(answer["ok"], answer)
-        self.assertEqual(answer["reply"], "现在队里有谁，我念给你听。")
-        self.assertEqual(answer["actions"], [])
-        # The talk kept under the home came in, not the history the page sent: system, the two kept lines, the word.
-        messages = gate.call_args[0][2]
-        self.assertEqual([message["role"] for message in messages], ["system", "user", "assistant", "user"])
-        self.assertEqual([message["content"] for message in messages[1:3]], ["在吗", "在的"])
-        self.assertEqual(messages[-1]["content"], "现在队里有什么？")
-        # Both lines of this exchange are now kept under the home.
-        self.assertEqual([entry["role"] for entry in dashboard.botassist.history(config)], ["user", "assistant", "user", "assistant"])
-
-    def test_a_secret_goes_only_under_a_name_the_panel_reads(self) -> None:
-        answer, _status = dashboard.save_secret("HLJ_MY_OWN_NOTE", "x")
-        self.assertFalse(answer["ok"])
-        self.addCleanup(os.environ.pop, "GITLAB_TOKEN", None)
-        answer, _status = dashboard.save_secret("GITLAB_TOKEN", "glpat-unit")
-        self.assertTrue(answer["ok"], answer)
-        self.assertEqual(answer["name"], "GITLAB_TOKEN")
-        self.assertEqual(os.environ.get("GITLAB_TOKEN"), "glpat-unit")
-        kept = (self.home.home / ".env").read_text(encoding="utf-8")
-        self.assertIn("GITLAB_TOKEN=glpat-unit", kept)
-        self.assertNotIn("HLJ_MY_OWN_NOTE", kept)
-
-    def test_a_webhook_address_is_judged_before_it_is_kept(self) -> None:
-        answer, _status = dashboard.save_secret("HLJ_FEEDBACK_WEBHOOK_URL", "not an address")
-        self.assertFalse(answer["ok"])
-
-    def test_a_key_is_tried_without_being_kept(self) -> None:
-        answer, _status = dashboard.try_provider_key("elsewhere", "x")
-        self.assertFalse(answer["ok"])
-        scripted = {"role": "assistant", "content": "", "tool_calls": []}
-        with mock.patch.object(dashboard.botmodel, "complete", return_value=scripted):
-            answer, _status = dashboard.try_provider_key("zhipu", "k-unit")
-        self.assertTrue(answer["ok"], answer)
-        kept = (self.home.home / ".env").read_text(encoding="utf-8") if (self.home.home / ".env").exists() else ""
-        self.assertNotIn("k-unit", kept)
-
-    def test_the_assistant_sees_the_team_and_the_items_it_may_speak_of(self) -> None:
-        self.home.item("下单接口超时", "三秒就断")
-        overview = dashboard._assist_overview()
-        self.assertTrue(any(bot["id"] == "m4" for bot in overview["bots"]))
-        self.assertTrue(any(node["id"] == "outgitlab" for node in overview["outlets"]))
-        self.assertTrue(any(row["title"] == "下单接口超时" for row in overview["items"]))
-        listed = dashboard._assist_items("all")
-        self.assertTrue(any(row["number"] and row["title"] == "下单接口超时" for row in listed["items"]))
+    def test_what_the_client_read_in_full_reaches_the_team_and_the_conversation_stops_waiting(self) -> None:
+        config = self.home()
+        group = "门店新系统-反馈群"
+        dashboard.botmonitor._keep(config, {group: {"who": "方舟", "text": "之前那条", "unread": 34}},
+                                   pending=[{"group": group, "who": "方舟", "text": "之前那条", "since": 1.0}])
+        said: list[tuple[str, str]] = []
+        read = {"group": group, "who": "方舟", "text": "最后一条", "more": "点进会话读到的全文（从旧到新，共 1 条）：\n- 方舟：最后一条"}
+        with mock.patch.object(dashboard, "_config", lambda: config), \
+                mock.patch.object(dashboard.botmonitor, "hand_state", lambda config: {"grant": False, "hand": ""}), \
+                mock.patch.object(dashboard.bothost, "say", lambda config, bot_id, text: said.append((bot_id, text)) or {"ok": True, "started": True}):
+            # The page is told which conversations wait for the client to read them in full.
+            self.assertEqual([row["group"] for row in dashboard.monitor_view()[0]["pending"]], [group])
+            self.assertEqual(dashboard.monitor_read(dict(read)), ({"ok": True, "group": group}, 200))
+            self.assertEqual((dashboard.monitor_view()[0]["pending"], dashboard.botmonitor.pending(config)), ([], []))
+        # Said to the intake as the round would have said it, and the baseline stands where it was read to.
+        self.assertEqual(said, [(dashboard._intake_bot(config), "群：门店新系统-反馈群\n方舟: 最后一条\n" + read["more"])])
+        self.assertEqual(dashboard.botmonitor._seen(config)[group], {"who": "方舟", "text": "最后一条", "unread": 0})
 
 
-    def test_the_main_chat_keeps_its_talk_under_the_home(self) -> None:
-        self.assertEqual(self.panel.get("/api/assist/history"), (200, {"ok": True, "history": []}))
-        scripted = {"role": "assistant", "content": "好的。", "tool_calls": []}
-        with mock.patch.object(dashboard.botmodel, "complete", return_value=scripted):
-            self.panel.post("/api/assist", {"text": "看看队里"})
-        status, answer = self.panel.get("/api/assist/history")
-        self.assertEqual(status, 200)
-        self.assertEqual([(entry["role"], entry["text"]) for entry in answer["history"]], [("user", "看看队里"), ("assistant", "好的。")])
-        self.assertEqual(self.panel.post("/api/assist/clear", {}), (200, {"ok": True}))
-        self.assertEqual(self.panel.get("/api/assist/history"), (200, {"ok": True, "history": []}))
-
-    def test_only_the_panels_page_may_clear_the_main_chat(self) -> None:
-        self.assertEqual(self.panel.post("/api/assist/clear", {}, marker=False)[0], 403)
-        self.assertEqual(self.panel.post("/api/assist/clear", {}, origin="https://elsewhere.example")[0], 403)
-
-    def test_the_demo_refuses_the_main_chat_and_gitlab_routes(self) -> None:
-        demo = self.use_panel(demo=True)
-        for path in ("/api/assist/history", "/api/gitlab/account", "/api/gitlab/pull"):
-            code, answer = demo.get(path)
-            self.assertEqual((code, answer["ok"]), (409, False), path)
-            self.assertIn("演示模式", answer["error"])
-        for path, payload in (("/api/assist", {"text": "hi"}), ("/api/assist/clear", {}), ("/api/gitlab/account", {"token": "placeholder"}), ("/api/gitlab/pull", {})):
-            code, answer = demo.post(path, payload)
-            self.assertEqual((code, answer["ok"]), (409, False), path)
-            self.assertIn("--demo", answer["error"])
-
-    def test_every_new_tool_is_wired_to_the_panels_own_doors(self) -> None:
-        with mock.patch.object(dashboard.botassist, "run", return_value=({"ok": True, "reply": "", "actions": []}, 200)) as run:
-            status, _answer = self.panel.post("/api/assist", {"text": "看看 #1", "history": [{"role": "user", "text": "旧的"}]})
-        self.assertEqual(status, 200)
-        config, text, history, ops = run.call_args[0]
-        self.assertEqual((text, history), ("看看 #1", None))
-        expected = {
-            "item_progress", "create_item", "comment", "retry_item", "close_item", "set_type", "answer_ask", "stop_turn",
-            "gitlab_account", "gitlab_pull_start", "gitlab_pull_status",
-        }
-        self.assertTrue(expected <= set(ops), expected - set(ops))
-        self.assertTrue({"overview", "make_bot", "save_settings", "save_soul", "save_secret", "try_key", "list_items", "monitor_list", "monitor_change"} <= set(ops))
-        for key, target in (
-            ("item_progress", dashboard._assist_item_progress), ("create_item", dashboard._assist_create_item),
-            ("comment", dashboard.comment), ("retry_item", dashboard.retry_item), ("close_item", dashboard.close_item),
-            ("set_type", dashboard.set_type), ("answer_ask", dashboard._assist_answer_ask),
-        ):
-            self.assertIs(ops[key], target, key)
-
-    def test_the_stop_and_gitlab_tools_reach_bothost_and_botgit(self) -> None:
-        with mock.patch.object(dashboard.botassist, "run", return_value=({"ok": True, "reply": "", "actions": []}, 200)) as run:
-            dashboard.assist_run({"text": "停一下"})
-        ops = run.call_args[0][3]
-        with mock.patch.object(dashboard.bothost, "stop", return_value={"ok": True, "turn_id": "t-1", "status": "interrupted"}) as stop:
-            answer, status = ops["stop_turn"]("t-1")
-        self.assertEqual((status, answer["status"]), (200, "interrupted"))
-        self.assertEqual(stop.call_args[0][1], "t-1")
-        with mock.patch.object(dashboard.botgit, "account", return_value={"ok": True, "host": "git.example"}) as account:
-            answer = ops["gitlab_account"]("verify", "git.example", "placeholder-token")
-        self.assertEqual(answer, {"ok": True, "host": "git.example"})
-        self.assertEqual(account.call_args[0][1:], ("verify", "git.example", "placeholder-token", ""))
-        with mock.patch.object(dashboard.botgit, "start_pull", return_value={"ok": True, "started": True, "job": "job-1"}) as start:
-            self.assertEqual(ops["gitlab_pull_start"](), {"ok": True, "started": True, "job": "job-1"})
-        start.assert_called_once()
-        with mock.patch.object(dashboard.botgit, "pull_status", return_value={"ok": True, "running": False}) as pull:
-            self.assertEqual(ops["gitlab_pull_status"](), {"ok": True, "running": False})
-        pull.assert_called_once()
+class MonitorReadRouteTest(PanelCase):
+    def test_the_route_takes_what_the_client_read_and_only_from_the_panel_page(self) -> None:
+        panel = self.use_panel()
+        self.assertEqual(panel.post("/api/monitor/read", {"group": "狸猫", "more": "全文"}, marker=False)[0], 403)
+        # A conversation that is not waiting is refused, and nothing is said to the team.
+        with mock.patch.object(dashboard.bothost, "say", lambda *args, **kwargs: self.fail("nothing is said")):
+            self.assertEqual(panel.post("/api/monitor/read", {"group": "狸猫", "more": "全文"}),
+                             (200, {"ok": False, "error": "「狸猫」不在等读全文的会话里。"}))
+        self.assertEqual(panel.get("/api/monitor")[1].get("pending"), [])
 
 
-class AssistToolsTest(PanelCase):
-    """The tools behind the main chat: item progress, starting an item, and answering what a bot asked."""
+class WatchHandOverTest(unittest.TestCase):
+    """What the watch reads off the groups reaches the team the way the owner's own words do: said to the intake bot."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.panel = self.use_panel()
+    NEWS = [
+        {"group": "新云犀-使用反馈群", "who": "五月", "text": "13800138005这个客户怎么不能录客资呀?"},
+        {"group": "狸猫", "who": "", "text": "VnWziGf8gQkQQ2WRkbTS"},
+    ]
 
-    def test_an_item_by_number_comes_back_with_its_progress_in_short(self) -> None:
-        item = self.home.item("下单接口超时", "三秒就断")
-        number = item["number"]
-        botstore.add_event(self.home.bots_db, number, "handoff", {"kind": "flow"}, {"to": "qwen"})
-        for index in range(7):
-            botstore.add_event(self.home.bots_db, number, "commented", {"kind": "owner"}, {"text": f"评论 {index}"})
-        for index in range(9):
-            botstore.add_event(self.home.bots_db, number, "handoff", {"kind": "flow"}, {"to": "qwen"})
-        answer = dashboard._assist_item_progress(str(number))
-        self.assertTrue(answer["ok"])
-        self.assertEqual([row["number"] for row in answer["items"]], [number])
-        self.assertEqual((answer["items"][0]["title"], answer["items"][0]["status"], answer["items"][0]["stage"]), ("下单接口超时", "planned", "等采集派发"))
-        detail = answer["detail"]
-        full = dashboard.item_view(number)
-        self.assertEqual((detail["number"], detail["title"], detail["status"]), (number, "下单接口超时", "planned"))
-        self.assertEqual((detail["task_type"], detail["task_label"], detail["stage"]), ("debug", "排障", "等采集派发"))
-        self.assertEqual(detail["owner"], full["owner_name"])
-        self.assertEqual(detail["reports"], [])
-        self.assertIsNone(detail["verdict"])
-        self.assertEqual(detail["fix"], {})
-        self.assertEqual(detail["outlets"], [])
-        self.assertEqual(detail["asks"], [])
-        # The five newest comments and the eight newest steps of the timeline, nothing older.
-        self.assertEqual([entry["text"] for entry in detail["comments"]], [f"评论 {index}" for index in range(2, 7)])
-        self.assertEqual(len(detail["timeline"]), 8)
-        self.assertEqual([entry["line"] for entry in detail["timeline"]], [entry["line"] for entry in full["timeline"][-8:]])
+    def hand_over(self, intake: str, said: list[tuple[str, str]], answer: dict[str, Any]) -> dict[str, Any]:
+        say = lambda config, bot_id, text: said.append((bot_id, text)) or dict(answer)  # noqa: E731 - the one word spoken
+        with mock.patch.object(dashboard, "_config", lambda: {}), \
+                mock.patch.object(dashboard, "_intake_bot", lambda: intake), \
+                mock.patch.object(dashboard.bothost, "say", say):
+            return dashboard._watch_hand_over([dict(entry) for entry in self.NEWS])
 
-    def test_the_detail_carries_reports_ruling_fix_outlets_and_asks(self) -> None:
-        item = self.home.item("已推荐商家群内不弹消息", "书瑶反馈群里不弹消息")
-        number, db = item["number"], self.home.bots_db
-        botstore.set_item(db, number, context={
-            "flow": {"nodes": ["outwebhook", "outgitlab"], "outlets": {"outwebhook": "webhook", "outgitlab": "gitlab"}},
-            "fix": {"summary": "OfflinePushJob 补上漏推的商家", "tests": "没有跑测试", "files": [{"path": "a.java", "status": "modified"}]},
-        })
-        botstore.set_link(db, number, "qwen", "locator", f"item-{number}-qwen", "done", {"summary": "结论" * 300, "root_cause": "另一个说法"})
-        botstore.set_link(db, number, "glm54", "judge", f"item-{number}-glm54", "done", {"decision": "fix"})
-        botstore.set_link(db, number, "outwebhook", "outlet", f"item-{number}-outwebhook", "skipped", {"note": "这类事项不参与"})
-        botstore.set_link(db, number, "outgitlab", "outlet", f"item-{number}-outgitlab", "running", {"note": "等主人确认"})
-        botstore.add_event(db, number, "verdict", {"kind": "bot", "bot": "glm54"}, {"decision": "adopt", "summary": "三份一致：不是平台故障。", "insufficient": False, "missing": ["没拿到浏览器报错"]})
-        botstore.create_ask(db, number, "glm54", f"item-{number}-glm54", "在 GitLab 上建合并请求吗？", options=("创建 MR", "不创建"), kind="push_confirm")
-        detail = dashboard._assist_item_progress(str(number))["detail"]
-        self.assertEqual((detail["number"], detail["status"], detail["task_type"]), (number, "planned", "debug"))
-        self.assertEqual([(report["name"], report["state"]) for report in detail["reports"]], [("Qwen", "done")])
-        self.assertEqual((len(detail["reports"][0]["summary"]), detail["reports"][0]["summary"][:2]), (400, "结论"))
-        self.assertEqual(detail["verdict"], {"decision": "adopt", "summary": "三份一致：不是平台故障。", "insufficient": False, "missing": ["没拿到浏览器报错"]})
-        self.assertEqual(detail["fix"]["summary"], "OfflinePushJob 补上漏推的商家")
-        self.assertEqual([(outlet["name"], outlet["state"], outlet["label"]) for outlet in detail["outlets"]], [("群消息", "skipped", "未参与"), ("GitLab MR", "running", "待确认")])
-        self.assertEqual([outlet["result"]["note"] for outlet in detail["outlets"]], ["这类事项不参与", "等主人确认"])
-        self.assertEqual([(ask["kind"], ask["question"]) for ask in detail["asks"]], [("push_confirm", "在 GitLab 上建合并请求吗？")])
-        self.assertTrue(detail["timeline"])
+    def test_a_rounds_news_is_said_to_the_intake_bot_in_one_message(self) -> None:
+        said: list[tuple[str, str]] = []
+        answer = self.hand_over("m4", said, {"ok": True, "started": True})
+        # One message, because a bot answers one turn at a time; each piece in the shape the intake is used to reading.
+        self.assertEqual(said, [("m4", "群：新云犀-使用反馈群\n五月: 13800138005这个客户怎么不能录客资呀?\n\n群：狸猫\nVnWziGf8gQkQQ2WRkbTS")])
+        self.assertEqual(answer, {"ok": True, "error": ""})
 
-    def test_words_find_items_by_title_or_description_without_case(self) -> None:
-        first = self.home.item("下单接口超时", "三秒就断")
-        second = self.home.item("支付回调丢失", "订单付款后没到账")
-        flagged = self.home.item("OrderList Empty", "userId 102 没有订单")
-        by_title = dashboard._assist_item_progress("接口")
-        self.assertEqual(([row["number"] for row in by_title["items"]], by_title["detail"]["number"]), ([first["number"]], first["number"]))
-        by_description = dashboard._assist_item_progress("到账")
-        self.assertEqual((by_description["detail"]["number"], by_description["detail"]["title"]), (second["number"], "支付回调丢失"))
-        self.assertEqual(dashboard._assist_item_progress("orderlist")["detail"]["number"], flagged["number"])
+    def test_what_was_read_inside_the_conversation_follows_the_preview(self) -> None:
+        said: list[tuple[str, str]] = []
+        read = ("点进会话读到的全文（从旧到新，共 2 条）：\n- 五月：13800138005这个客户怎么不能录客资呀?\n- 方舟：我看下\n"
+                "点开图片看到的内容：\n- 第 1 张（五月）：录入客资的页面，提示「手机号格式不正确」")
+        with mock.patch.object(dashboard, "_config", lambda: {}), \
+                mock.patch.object(dashboard, "_intake_bot", lambda: "m4"), \
+                mock.patch.object(dashboard.bothost, "say", lambda config, bot_id, text: said.append((bot_id, text)) or {"ok": True}):
+            dashboard._watch_hand_over([{**self.NEWS[0], "unread": 0, "more": read}, dict(self.NEWS[1])])
+        # The full text and what the picture shows come right after the preview of the same conversation, and only there.
+        self.assertEqual(said, [("m4", "群：新云犀-使用反馈群\n五月: 13800138005这个客户怎么不能录客资呀?\n" + read + "\n\n群：狸猫\nVnWziGf8gQkQQ2WRkbTS")])
 
-    def test_several_matches_list_at_most_five_rows(self) -> None:
-        for index in range(6):
-            self.home.item(f"付款失败 {index}", "付款回调")
-        answer = dashboard._assist_item_progress("付款")
-        self.assertEqual((answer["ok"], len(answer["items"])), (True, 5))
-        self.assertIsNone(answer["detail"])
-        self.assertIn("6", answer["note"])
-        for row in answer["items"]:
-            self.assertEqual(set(row), {"number", "title", "status", "status_label", "stage"})
+    def test_an_intake_that_is_busy_has_its_refusal_passed_on_untouched(self) -> None:
+        said: list[tuple[str, str]] = []
+        busy = {"ok": False, "error": "它正在回复。等这一轮结束，或者先停止它。"}
+        self.assertEqual(self.hand_over("m4", said, busy), busy)
 
-    def test_no_match_says_so_with_no_items(self) -> None:
-        self.home.item("下单接口超时")
-        for query in ("不存在的词", "99", "  "):
-            answer = dashboard._assist_item_progress(query)
-            self.assertEqual((answer["ok"], answer["items"], answer["detail"]), (True, [], None), query)
-            self.assertTrue(answer.get("note"), query)
-
-    def test_saying_something_to_the_team_goes_to_the_intake_bot(self) -> None:
-        said = {"ok": True, "chat_id": "home-m4", "bot_id": "m4", "turn_id": "turn-1", "started": True}
-        with mock.patch.object(dashboard.bothost, "say", return_value=said) as say:
-            answer = dashboard._assist_create_item("客户说订单列表是空的")
-        intake = dashboard.catalog.INTAKE
-        self.assertEqual(answer, {"ok": True, "bot": intake, "turn_id": "turn-1", "started": True})
-        self.assertEqual(say.call_args[0][1:], (intake, "客户说订单列表是空的"))
-        with mock.patch.object(dashboard.bothost, "say", return_value={"ok": False, "error": "它正在回复。等这一轮结束，或者先停止它。"}):
-            busy = dashboard._assist_create_item("再看一眼")
-        self.assertEqual(busy["ok"], False)
-        self.assertEqual(busy["error"], "它正在回复。等这一轮结束，或者先停止它。")
-
-    def test_without_an_intake_on_the_flow_nothing_is_dispatched(self) -> None:
-        shape, problems = dashboard.botgraph.save(dashboard._config(), {"nodes": [{"id": "qwen", "x": None, "y": None}], "edges": []})
-        self.assertEqual(problems, [])
-        with mock.patch.object(dashboard.bothost, "say") as say:
-            answer = dashboard._assist_create_item("客户说订单列表是空的")
-        self.assertEqual(answer, {"ok": False, "error": "流程图上没有采集 bot。"})
-        say.assert_not_called()
-
-    def test_a_question_is_answered_straight_through(self) -> None:
-        row = botstore.create_ask(self.home.bots_db, None, "qwen", "home-qwen", "客户名是什么？", kind="question")
-        with mock.patch.object(dashboard.bothost, "answer", return_value={"ok": True, "ask_id": row["id"], "started": False}) as answer:
-            result, status = dashboard._assist_answer_ask(row["id"], None, "楼高", False)
-        self.assertEqual((status, result["ok"]), (200, True))
-        self.assertEqual(answer.call_args[0][1:], (row["id"], None, "楼高"))
-
-    def test_a_push_confirmation_waits_for_the_owners_clear_word(self) -> None:
-        db = self.home.bots_db
-        row = botstore.create_ask(db, None, "glm54", "home-glm54", "在 GitLab 上建合并请求吗？", options=("创建 MR", "不创建"), kind="push_confirm")
-        with mock.patch.object(dashboard.bothost, "answer", return_value={"ok": True}) as answer:
-            refused, status = dashboard._assist_answer_ask(row["id"], 0, "", False)
-            self.assertEqual((status, refused["ok"]), (200, False))
-            self.assertEqual(refused["error"], "这是对外动作：先把要发出去的内容告诉主人，等主人明确确认后再试。")
-            answer.assert_not_called()
-            confirmed, status = dashboard._assist_answer_ask(row["id"], 0, "确认", True)
-        self.assertEqual((status, confirmed["ok"]), (200, True))
-        self.assertEqual(answer.call_args[0][1:], (row["id"], 0, "确认"))
-        missing, status = dashboard._assist_answer_ask("no-such-ask", None, "", False)
-        self.assertEqual((status, missing["ok"]), (200, False))
-        self.assertTrue(missing["error"])
-
-
-class GitlabRouteTest(PanelCase):
-    """The GitLab account and pull routes hand the token straight to botgit and never echo it."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.panel = self.use_panel()
-
-    def test_the_account_route_checks_or_saves_with_what_the_page_sent(self) -> None:
-        listed = {"ok": True, "host": "git.example", "default_host": "git.hunliji.com", "has_token": True, "from_shell": False, "account": "tester", "repo_root": "/tmp/repos", "repos": 0}
-        with mock.patch.object(dashboard.botgit, "account", return_value=listed) as account:
-            code, answer = self.panel.get("/api/gitlab/account")
-        self.assertEqual((code, answer), (200, listed))
-        self.assertEqual(account.call_args[0][1:], ("status",))
-        saved = {"ok": True, "message": "存好了"}
-        with mock.patch.object(dashboard.botgit, "account", return_value=saved) as account:
-            code, answer = self.panel.post("/api/gitlab/account", {"host": "git.example", "token": "placeholder-token"})
-        self.assertEqual((code, answer), (200, saved))
-        self.assertEqual(account.call_args[0][1:], ("save", "git.example", "placeholder-token", ""))
-        self.assertNotIn("placeholder-token", json.dumps(answer))
-        # The page may change only where the snapshots go, with no token and no address in the request.
-        with mock.patch.object(dashboard.botgit, "account", return_value=saved) as account:
-            code, answer = self.panel.post("/api/gitlab/account", {"root": "/tmp/snapshots"})
-        self.assertEqual((code, answer), (200, saved))
-        self.assertEqual(account.call_args[0][1:], ("save", "", "", "/tmp/snapshots"))
-        verified = {"ok": True, "username": "tester", "message": "能通"}
-        with mock.patch.object(dashboard.botgit, "account", return_value=verified) as account:
-            code, answer = self.panel.post("/api/gitlab/account", {"host": "git.example", "token": "placeholder-token", "verify_only": True})
-        self.assertEqual((code, answer), (200, verified))
-        self.assertEqual(account.call_args[0][1:], ("verify", "git.example", "placeholder-token", ""))
-
-    def test_the_dirs_route_lists_the_folders_under_the_path_asked(self) -> None:
-        listed = {"ok": True, "path": "/tmp", "parent": "/", "dirs": [{"name": "repos", "path": "/tmp/repos"}], "truncated": False}
-        with mock.patch.object(dashboard.botgit, "list_dirs", return_value=listed) as dirs:
-            code, answer = self.panel.get("/api/gitlab/dirs?path=%2Ftmp")
-        self.assertEqual((code, answer), (200, listed))
-        self.assertEqual(dirs.call_args[0][1:], ("/tmp",))
-        with mock.patch.object(dashboard.botgit, "list_dirs", return_value=listed) as dirs:
-            code, answer = self.panel.get("/api/gitlab/dirs")
-        self.assertEqual((code, answer), (200, listed))
-        self.assertEqual(dirs.call_args[0][1:], ("",))
-        # A folder that cannot be read is said so, not shown as an empty one.
-        refused = {"ok": False, "error": "没有权限读这个文件夹。"}
-        with mock.patch.object(dashboard.botgit, "list_dirs", return_value=refused):
-            code, answer = self.panel.get("/api/gitlab/dirs?path=%2Fprivate")
-        self.assertEqual((code, answer), (200, refused))
-
-    def test_only_the_panels_page_may_change_the_gitlab_account(self) -> None:
-        self.assertEqual(self.panel.post("/api/gitlab/account", {"token": "x"}, marker=False)[0], 403)
-        self.assertEqual(self.panel.post("/api/gitlab/pull", {}, marker=False)[0], 403)
-        self.assertEqual(self.panel.post("/api/gitlab/account", {"token": "x"}, origin="https://elsewhere.example")[0], 403)
-
-    def test_the_pull_routes_report_and_start_the_pull(self) -> None:
-        listed = {"ok": True, "running": False, "job": "", "total": 0, "done": 0, "current": "", "cloned": 0, "updated": 0, "current_count": 0, "skipped": 0, "failed": 0, "problems": [], "started_at": "", "ended_at": "", "error": ""}
-        with mock.patch.object(dashboard.botgit, "pull_status", return_value=listed) as pull:
-            code, answer = self.panel.get("/api/gitlab/pull")
-        self.assertEqual((code, answer), (200, listed))
-        self.assertEqual(pull.call_args[0][1:], ())
-        started = {"ok": True, "started": True, "job": "job-1"}
-        with mock.patch.object(dashboard.botgit, "start_pull", return_value=started) as start:
-            code, answer = self.panel.post("/api/gitlab/pull", {})
-        self.assertEqual((code, answer), (200, started))
-        self.assertEqual(start.call_args[0][1:], ())
-
-
-class PanelScriptTest(unittest.TestCase):
-    def test_the_panel_exports_nothing_for_an_empty_line(self) -> None:
-        # A blank AGENT_SCOPE_SLS_API_KEY in the environment reads as a set key to the key helper,
-        # which then never looks at the key file: every query from a panel-started Worker would fail.
-        panel = load("scripts/run_dashboard.py")
-        with tempfile.TemporaryDirectory(prefix="hlj-panel-env-") as tmp, mock.patch.dict(os.environ):
-            home = Path(tmp).resolve()
-            (home / ".env").write_text("AGENT_SCOPE_SLS_API_KEY=\nHLJ_PANEL_PORT=9121\n", encoding="utf-8")
-            os.environ.pop("HLJ_PANEL_PORT", None)
-            with mock.patch.object(panel.launcher, "default_home", return_value=home), mock.patch.object(panel, "runpy") as run:
-                panel.main()
-            run.run_path.assert_called_once()
-            self.assertEqual(os.environ.get("HLJ_PANEL_PORT"), "9121")
-            self.assertIsNone(os.environ.get("AGENT_SCOPE_SLS_API_KEY"))
-
+    def test_a_flow_with_no_intake_says_so_without_speaking(self) -> None:
+        said: list[tuple[str, str]] = []
+        self.assertEqual(self.hand_over("", said, {"ok": True}), {"ok": False, "error": "流程图上没有采集 bot。"})
+        self.assertEqual(said, [])
 
 if __name__ == "__main__":
     unittest.main()

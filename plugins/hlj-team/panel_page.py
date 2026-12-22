@@ -189,6 +189,26 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .chip.type-pick select{border:0;background:transparent;color:inherit;font:inherit;font-weight:650;cursor:pointer;outline:none}
 .outlet-link a{color:var(--accent);font-weight:650}
 .node.no-take{border-color:var(--fail);box-shadow:0 0 0 3px color-mix(in srgb,var(--fail) 20%,transparent)}
+@keyframes blink{0%,100%{opacity:.35}50%{opacity:1}}
+.patrol{display:inline-flex;align-items:center;gap:5px;vertical-align:middle}
+.patrol.on{color:var(--accent);font-weight:650}
+.patrol.on i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);animation:blink 1.1s ease-in-out infinite}
+.patrol.bad{color:var(--fail)}
+.pipe.feed{stroke-dasharray:3 6}
+.pipe.feed.live{stroke:color-mix(in srgb,var(--accent) 64%,transparent)}
+.term{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#0e1312;--t-fg:#d9e7e2;--t-dim:#84978f;--t-accent:#4fd1b5;--t-fail:#f28b82}
+.term-bar{display:flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-bottom:1px solid rgba(255,255,255,.08);color:var(--t-dim);font-size:11.5px}
+.term-bar i{width:10px;height:10px;border-radius:50%;background:rgba(255,255,255,.14)}
+.term-bar .term-name{margin-left:6px}
+.term-bar .term-model{margin-left:auto}
+.term-body{height:264px;padding:10px 12px;overflow:auto;font:12px/1.6 var(--mono);color:var(--t-fg);white-space:pre-wrap;overflow-wrap:anywhere}
+.term-body .tstage{color:var(--t-accent);font-weight:650}
+.term-body .tthink{color:var(--t-dim)}
+.term-body .tdone{color:var(--t-accent);font-weight:650;margin-top:4px}
+.term-body .tfail{color:var(--t-fail)}
+.term-body.busy::after{content:'▍';color:var(--t-accent);animation:blink 1.1s ease-in-out infinite}
+ul.monitor-hist{list-style:none;margin:0;padding:0;font-size:12px;color:var(--muted)}
+ul.monitor-hist li{padding:3px 0;border-bottom:1px dashed var(--input)}
 .node-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .node-id{flex:1;min-width:70px;display:flex;flex-direction:column}
 .node-name{font-size:15px;font-weight:650;line-height:20px}
@@ -273,6 +293,18 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .thread-link .t{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .thread-link .mono{font-size:12px;color:var(--muted)}
 .thread-body{padding:10px 12px 12px}
+.tindex{margin:0 0 12px;border:1px solid var(--line);border-radius:16px;background:var(--card);overflow:hidden;box-shadow:var(--shadow-xs)}
+.tihead{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border:0;background:var(--raised);color:var(--ink);font:inherit;font-size:13px;font-weight:650;text-align:left;cursor:pointer}
+.tihead .tikey{font-weight:500;color:var(--muted)}
+.tihead .chev{margin-left:auto;color:var(--faint);transition:transform .15s}
+.tihead[aria-expanded="true"] .chev{transform:rotate(180deg)}
+.trows{display:flex;flex-direction:column}
+.trow{display:flex;align-items:center;gap:8px;min-height:36px;padding:6px 12px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--ink);font:inherit;text-align:left;cursor:pointer}
+.trow:hover{background:var(--raised)}
+.trow.on{background:var(--raised);box-shadow:inset 3px 0 0 var(--accent)}
+.trow .t{flex:1;min-width:0;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trow .mono{font-size:12px;color:var(--muted)}
+.trow.on .mono{color:var(--accent)}
 .say{display:grid;grid-template-columns:26px minmax(0,1fr);gap:10px;padding:7px 0}
 .say-body{min-width:0}
 .say-head{display:flex;align-items:baseline;gap:8px;margin-bottom:2px;font-size:12px;color:var(--muted)}
@@ -462,7 +494,6 @@ button:disabled{cursor:not-allowed;opacity:.45}
   <span class="spacer"></span>
   <button id="home" type="button" class="icon-button" data-act="home" aria-label="回到流程首页" title="回到流程首页（Home 键）"><svg class="icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.8L8 2.5l5.5 5.3"/><path d="M4 7v6.2h8V7"/><path d="M6.6 13.2V9.6h2.8v3.6"/></svg></button>
   <button id="tour" type="button" class="ghost" data-act="tour" title="新手引导：遮罩带你把每一块都认一遍">初次使用</button>
-  <button id="monitor" type="button" class="ghost" data-act="monitor" title="监控的群：面板自己定时读聊天列表，发现新消息就建事项">监控</button>
   <button id="theme" type="button" class="icon-button" aria-label="切换配色"></button>
 </header>
 <div id="banner" class="banner" role="alert" hidden></div>
@@ -491,7 +522,8 @@ const ICONS={
   gear:'<circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2"/>',
   retry:'<path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v3h-3"/>',
   menu:'<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>',
-  home:'<path d="M2.5 7.8L8 2.5l5.5 5.3"/><path d="M4 7v6.2h8V7"/><path d="M6.6 13.2V9.6h2.8v3.6"/>'
+  home:'<path d="M2.5 7.8L8 2.5l5.5 5.3"/><path d="M4 7v6.2h8V7"/><path d="M6.6 13.2V9.6h2.8v3.6"/>',
+  eye:'<path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'
 };
 const icon=(name,cls)=>'<svg class="icon'+(cls?' '+cls:'')+'" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(ICONS[name]||'')+'</svg>';
 const SIC={
@@ -525,9 +557,10 @@ const plain=s=>String(s??'').replace(/\*\*([^*]+)\*\*/g,'$1').replace(/`([^`]+)`
 const short=name=>{const m=String(name||'').match(/(\d+(?:\.\d+)?)\s*$/);return m?m[1]:String(name||'').slice(0,2);};
 const EVERY=m=>m%60===0?(m/60)+' 小时':m+' 分钟';
 
-const S={bots:[],pick:null,items:[],counts:{},ready:null,source:null,serverNow:null,loading:true,failures:0,pauseUntil:0,busy:false,
+const S={bots:[],pick:null,items:[],counts:{},ready:null,source:null,serverNow:null,loading:true,failures:0,pauseUntil:0,busy:false,monitor:null,
   view:'flow',split:50,mainBuilt:false,item:null,itemData:null,sheet:null,sheetAuto:null,sheetScroll:0,dialogs:{},dialogAt:{},dialogBusy:{},
   open:new Set(),comment:'',drafts:{},keyBot:null,settings:null,add:null,sideClosed:false,flowSig:'',itemSig:'',sideSig:'',sheetSig:'',mainKey:'',
+  thread:{},threadIndex:{},
   flow:{version:0,nodes:[],edges:[]},flowLib:[],editing:false,sel:null,gesture:null,suppressClick:false,flowSaving:0};
 
 function botById(id){return S.bots.find(b=>b.id===id)||null;}
@@ -608,6 +641,21 @@ function outletHtml(b,pos){
     '<span class="node-foot"><span class="mono">接：'+esc((b.types||[]).map(t=>TYPE_LABEL[t]||t).join('、')||'全部')+'</span><span class="node-more"><span class="more-text">'+(missing?needs:'设置')+'</span>'+icon('right')+'</span></span></span>'+
     '<span class="nport in" data-port="in" data-bot="'+id+'" aria-hidden="true" title="线从这里进来"></span><span class="nport out" data-port="out" data-bot="'+id+'" aria-hidden="true"></span></button>';
 }
+function watchHtml(pos){
+  if(!pos)return '';
+  const m=S.monitor||{},last=m.last||{},groups=m.groups||[],fresh=(last.new||[]).length,made=(last.made||[]).length,pace=(m.rhythm||{}).every||m.interval||20;
+  const state=m.running?{cls:'working',label:'巡检中'}:m.paused?{cls:'idle',label:'已暂停'}:last.error?{cls:'failed',label:'上一轮失败'}:groups.length?{cls:'idle',label:'盯着 '+groups.length+' 个群'}:{cls:'nokey',label:'没配群'};
+  const line=m.running
+    ?'<span class="patrol on"><i></i>巡检中… '+esc(String(m.stage||''))+'</span>'
+    :last.error?'<span class="patrol bad">上一轮巡检失败：'+esc(String(last.error))+'</span>'
+    :last.at?'上次巡检 '+esc(String(last.at))+' · 新消息 '+fresh+' · 交给采集 '+made+' 条'
+    :(groups.length?'每 '+esc(String(pace))+' 分钟看一遍聊天列表':'巡检停用：没配监控的群');
+  const names=groups.length?'<b>盯着</b>：'+esc(groups.join('、')):'还没有配置要盯的群。';
+  return '<button type="button" class="node watch '+state.cls+'" data-act="monitor" data-watch="monitor" style="left:'+pos.x+'px;top:'+pos.y+'px" aria-current="false" title="巡检：定时读反馈群的聊天列表，新消息交给采集'+(m.next?'；下一轮 '+esc(String(m.next)):'')+'">'+
+    '<span class="node-body"><span class="node-top"><span class="avatar omark">'+icon('eye')+'</span><span class="node-id"><span class="node-name">巡检</span><span class="node-role">盯反馈群</span></span><span class="node-state"><i></i>'+esc(state.label)+'</span></span>'+
+    '<span class="node-thread">'+line+'</span><span class="node-thumb">'+names+'</span>'+
+    '<span class="node-foot"><span class="mono">'+(m.paused?'定时已暂停':'每 '+esc(String(pace))+' 分钟')+'</span><span class="node-more">打开监控'+icon('right')+'</span></span></span></button>';
+}
 function layout(flow,room){
   const nodes=flow.nodes.filter(n=>cardOf(n.id));
   const up={},down={};nodes.forEach(n=>{up[n.id]=[];down[n.id]=[];});
@@ -620,7 +668,7 @@ function layout(flow,room){
   nodes.forEach(n=>part(n).ids.push(n.id));
   LANES.forEach(l=>{const band=bandOf[l[0]];band.floor=Math.min(...band.ids.filter(id=>up[id].length||down[id].length).map(id=>depth[id]),...band.ids.map(()=>Infinity));});
   nodes.forEach(n=>{const band=part(n),d=band.ids.some(id=>up[id].length||down[id].length)?Math.max(depth[n.id],band.floor):depth[n.id];(band.rows[d]=band.rows[d]||[]).push(n.id);});
-  const bands=LANES.map(l=>bandOf[l[0]]).filter(b=>b.ids.length);
+  const bands=LANES.map(l=>bandOf[l[0]]).filter(b=>b.ids.length||b===bandOf.intake);
   bands.forEach((b,i)=>b.no=String(i+1));
   const cols=Math.max(1,...bands.map(b=>Math.max(0,...Object.keys(b.rows).map(k=>b.rows[k].length))));
   const span=PAD_X*2+cols*CARD_W+(cols-1)*GAP_X;
@@ -631,7 +679,7 @@ function layout(flow,room){
   let y=LANE_TOP;
   bands.forEach(band=>{
     const top=y,rows=Object.keys(band.rows).map(Number).sort((a,b)=>a-b);
-    band.top=top;band.height=LANE_PAD*2+rows.length*CARD_H+(rows.length-1)*GAP_Y;y+=band.height+GAP_Y;
+    band.top=top;const n=Math.max(rows.length,band===bandOf.intake?1:0);band.height=LANE_PAD*2+n*CARD_H+(n-1)*GAP_Y;y+=band.height+GAP_Y;
     rows.forEach((d,i)=>band.rows[d].forEach((id,c)=>{
       if(pos[id])return;
       let x=Math.round(left+(cols-band.rows[d].length)*(CARD_W+GAP_X)/2+c*(CARD_W+GAP_X)),yy=top+LANE_PAD+i*(CARD_H+GAP_Y);
@@ -639,8 +687,14 @@ function layout(flow,room){
       pos[id]={x,y:yy};rects.push({x,y:yy});
     }));
   });
+  const first=bandOf.intake.ids.length?Math.min(...Object.keys(bandOf.intake.rows).map(Number)):0;
+  const row=(bandOf.intake.rows[first]||[]).slice().sort((a,b)=>pos[a].x-pos[b].x);
+  let px=row.length?pos[row[0]].x-CARD_W-GAP_X:left,py=row.length?pos[row[0]].y:bandOf.intake.top+LANE_PAD;
+  if(px<PAD_X||!free(px,py))px=row.length?pos[row[row.length-1]].x+CARD_W+GAP_X:left+CARD_W+GAP_X;
+  for(let guard=0;guard<400&&!free(px,py);guard++){if(free(px+CARD_W+GAP_X,py))px+=CARD_W+GAP_X;else if(free(px,py+CARD_H+GAP_Y))py+=CARD_H+GAP_Y;else px+=CARD_W+GAP_X;}
+  pos.monitor={x:px,y:py};rects.push({x:px,y:py});
   const w=Math.ceil(Math.max(room,span,...rects.map(r=>r.x+CARD_W+PAD_X))),h=Math.ceil(Math.max(y-GAP_Y,...rects.map(r=>r.y+CARD_H))+PAD_B);
-  return {pos,bands,w,h};
+  return {pos,bands,w,h,feed:(row.length&&px>=pos[row[row.length-1]].x+CARD_W?row[row.length-1]:row[0])||''};
 }
 function selTools(){
   if(!S.sel)return '';
@@ -661,7 +715,7 @@ function wave(x1,y1,x2,y2){
 function pipeLive(a,b){const A=botById(a),B=botById(b);return !!((A&&A.status==='working')||(B&&B.status==='working'));}
 function cardRects(){
   const c=$('#canvas'),out={};if(!c)return out;
-  c.querySelectorAll('.node').forEach(el=>{out[el.dataset.bot]={x:el.offsetLeft,y:el.offsetTop,w:el.offsetWidth,h:el.offsetHeight};});
+  c.querySelectorAll('.node').forEach(el=>{out[el.dataset.bot||el.dataset.watch]={x:el.offsetLeft,y:el.offsetTop,w:el.offsetWidth,h:el.offsetHeight};});
   return out;
 }
 function flowScale(){const c=$('#canvas');return c?(Number(c.dataset.scale)||1):1;}
@@ -684,6 +738,14 @@ function drawPipes(){
     if(S.editing)out+='<path class="pipe hit" data-edge="'+esc(e.from+'>'+e.to)+'" d="'+line.d+'"/>';
     else if(live)out+='<path class="pour" d="'+line.d+'"/>';
   }
+  const fed=S.flowFeed,on=S.monitor&&S.monitor.running;
+  if(!S.editing&&fed&&r.monitor&&r[fed]){
+    const a=r.monitor,b=r[fed];let d='',tip=null;
+    if(b.x>=a.x+a.w){const y=a.y+a.h/2,k=b.x-a.x-a.w;d='M'+(a.x+a.w).toFixed(1)+' '+y.toFixed(1)+' C'+(a.x+a.w+k/2).toFixed(1)+' '+y.toFixed(1)+' '+(b.x-k/2).toFixed(1)+' '+y.toFixed(1)+' '+b.x.toFixed(1)+' '+y.toFixed(1);tip={x:b.x,y};}
+    else if(b.x+b.w<=a.x){const y=a.y+a.h/2,k=a.x-b.x-b.w;d='M'+a.x.toFixed(1)+' '+y.toFixed(1)+' C'+(a.x-k/2).toFixed(1)+' '+y.toFixed(1)+' '+(b.x+b.w+k/2).toFixed(1)+' '+y.toFixed(1)+' '+(b.x+b.w).toFixed(1)+' '+y.toFixed(1);tip={x:b.x+b.w,y};}
+    else{const line=pipePath(r,'monitor',fed);d=line.d;tip=line.q;}
+    out+='<path class="pipe feed'+(on?' live':'')+'" d="'+d+'"/><circle class="port'+(on?' live':'')+'" cx="'+tip.x.toFixed(1)+'" cy="'+tip.y.toFixed(1)+'" r="3.5"/>'+(on?'<path class="pour" d="'+d+'"/>':'');
+  }
   const g=S.gesture;
   if(g&&g.kind==='wire'&&r[g.from]){
     const p={x:r[g.from].x+r[g.from].w/2,y:r[g.from].y+r[g.from].h},k=Math.max(30,Math.abs(g.x-p.x)*0.45);
@@ -691,21 +753,23 @@ function drawPipes(){
   }
   svg.innerHTML=out;
 }
+function watchKey(){const m=S.monitor||{},last=m.last||{};return [m.running?1:0,m.paused?1:0,m.stage||'',m.interval||0,(m.groups||[]).join(','),last.at||'',last.error||'',(last.new||[]).length,(last.made||[]).length,m.next||'',(m.rhythm||{}).every||0,(m.rhythm||{}).rule||''];}
 function renderFlow(force){
   const flow=$('#flow');if(!flow)return;
   if(S.gesture&&!force)return;
-  const key=JSON.stringify([S.loading,S.editing,S.sel,S.sheet,S.flow,S.bots.map(b=>[b.id,b.status,b.place,b.name,b.model,b.purpose,b.has_key]),S.bots.map(b=>thumb(b))]);
+  const key=JSON.stringify([S.loading,S.editing,S.sel,S.sheet,S.flow,S.bots.map(b=>[b.id,b.status,b.place,b.name,b.model,b.purpose,b.has_key]),S.bots.map(b=>thumb(b)),watchKey()]);
   if(!force&&key===S.flowSig)return;S.flowSig=key;
   const style=getComputedStyle(flow),room=Math.max(0,flow.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight));
   const plan=layout(S.flow,room),cards=S.flow.nodes.filter(n=>cardOf(n.id));
   const head=S.editing
     ?'<div class="flow-head stay"><div><h2>编辑流程</h2></div><div class="flow-tools">'+selTools()+'<button type="button" class="ghost" data-act="add-bot">'+icon('plus')+'加节点</button><button type="button" class="button primary" data-act="edit-done">完成</button></div></div>'
     :'<div class="flow-head"><div><h2>流程</h2></div><div class="flow-tools">'+(isDemo()?'':'<button type="button" class="ghost" data-act="edit-start">编辑流程</button>')+'<button type="button" class="ghost" data-act="add-bot">'+icon('plus')+'加一个 bot</button></div></div>';
+  S.flowFeed=plan.feed||'';
   const scale=cards.length?Math.max(0.5,Math.min(1,room/plan.w)):1;
   const canvas=cards.length
     ?'<div class="canvas-wrap" style="width:'+Math.round(plan.w*scale)+'px;height:'+Math.round(plan.h*scale)+'px"><div class="canvas'+(S.editing?' editing':'')+'" id="canvas" data-scale="'+scale.toFixed(4)+'" style="width:'+plan.w+'px;height:'+plan.h+'px;transform:scale('+scale.toFixed(4)+')"><svg class="pipes" id="pipes" aria-hidden="true"></svg>'+
       plan.bands.map(b=>'<div class="lane-band" data-lane="'+b.label+'" style="top:'+b.top+'px;height:'+b.height+'px"></div><div class="lane-tag" data-lane="'+b.label+'" style="top:'+(b.top-11)+'px"><span class="no">'+b.no+'</span>'+b.label+'</div>').join('')+
-      cards.map(n=>nodeHtml(cardOf(n.id),plan.pos[n.id])).join('')+'</div></div>'
+      cards.map(n=>nodeHtml(cardOf(n.id),plan.pos[n.id])).join('')+watchHtml(cards.length?plan.pos.monitor:null)+'</div></div>'
     :'';
   flow.innerHTML=head+(canvas||'<div class="flow-empty">'+(S.loading?'正在读取…':'流程图上还没有 bot。点「加一个 bot」放一个上去。')+'</div>');
   drawPipes();
@@ -746,20 +810,37 @@ function autoHtml(a){
     '<div class="arow"><button type="button" class="button" data-auto="run" data-id="'+esc(a.id)+'">立即运行</button><button type="button" class="button" data-auto="'+(a.enabled?'pause':'enable')+'" data-id="'+esc(a.id)+'">'+(a.enabled?'暂停':'开启定时')+'</button>'+
     '<select data-auto="every" data-id="'+esc(a.id)+'" aria-label="每隔多久读一轮">'+[60,120,240,360].map(m=>'<option value="'+m+'"'+(m===a.every_minutes?' selected':'')+'>'+EVERY(m)+'</option>').join('')+'</select></div></div>';
 }
+function threadPick(threads,kept){
+  if(kept!=null&&threads.some(t=>String(t.item)===String(kept)))return kept;
+  const cur=threads.find(t=>t.group==='working')||threads.find(t=>t.group==='needs_you')||threads[0];
+  return cur?cur.item:null;
+}
+function threadRowHtml(t,on){
+  return '<button type="button" class="trow'+(on?' on':'')+'" role="tab" aria-selected="'+on+'" data-thread="'+esc(t.item)+'">'+sic(t.status,t.group==='working')+'<span class="mono">#'+esc(t.item)+'</span><span class="t">'+esc(t.title)+'</span><span class="chip '+esc(t.group)+'">'+esc(t.reason||t.label)+'</span></button>';
+}
+function threadIndexHtml(threads,picked,open){
+  const chosen=threads.find(t=>String(t.item)===String(picked))||threads[0];
+  return '<div class="tindex"><button type="button" class="tihead" data-thread-index="1" aria-expanded="'+open+'"><span>对话</span><span class="mono tikey">'+threads.length+' 个事项，各占一段</span><span class="chev">'+icon('down')+'</span></button>'+
+    (open?'<div class="trows">'+threads.map(t=>threadRowHtml(t,String(t.item)===String(picked))).join('')+'</div>':'<div class="tinow">'+threadRowHtml(chosen,true)+'</div>')+'</div>';
+}
 function renderSheet(force){
   const el=$('#sheet');
   document.body.classList.toggle('sheet-open',!!S.sheet);
   if(!S.sheet){el.classList.remove('open');el.innerHTML='';S.sheetSig='';$('#scrim').classList.remove('show');return;}
   const bot=botById(S.sheet)||{},d=S.dialogs[S.sheet];
   const autos=(S.sheetAuto&&S.sheetAuto.home&&S.sheetAuto.home.automations)||[];
-  const key=JSON.stringify([S.sheet,d&&d.threads,autos,[...S.open],bot.model,bot.name,bot.purpose]);
+  const threads=d&&d.threads?d.threads:[];
+  const picked=threadPick(threads,S.thread[S.sheet]);S.thread[S.sheet]=picked;
+  const listed=threads.length>1,wide=S.threadIndex[S.sheet]!==false;
+  const shown=listed?threads.filter(t=>String(t.item)===String(picked)):threads;
+  const key=JSON.stringify([S.sheet,d&&d.threads,autos,[...S.open],bot.model,bot.name,bot.purpose,picked,wide]);
   if(!force&&key===S.sheetSig)return;S.sheetSig=key;
   const open=[...el.querySelectorAll('details[open][data-key]')].map(x=>x.dataset.key);
-  const threads=d&&d.threads?d.threads:[];
   const typing=keepTyping(el);
   el.innerHTML='<header class="sheet-head"><button type="button" class="icon-button" data-act="close-sheet" aria-label="关闭">'+icon('x')+'</button><div class="who">'+avatar(bot,'')+'<div style="min-width:0"><div class="name">'+esc(bot.name)+'<span class="tag">'+esc(ROLE[bot.role]||bot.role)+'</span></div><div class="sub">'+esc(bot.model)+' · '+esc(bot.purpose)+'</div></div></div><button type="button" class="icon-button" data-act="settings" aria-label="这个 bot 的设置">'+icon('gear')+'</button></header>'+
     '<div class="sheet-body" id="sheet-body">'+autos.map(autoHtml).join('')+(d?'':'<div class="empty"><p>正在读取…</p></div>')+
-    (threads.length?threads.map(threadHtml).join(''):(d?'<div class="empty"><h2>它还没有和别的 bot 说过话</h2></div>':''))+'</div>'+
+    (listed?threadIndexHtml(threads,picked,wide):'')+
+    (shown.length?shown.map(threadHtml).join(''):(d?'<div class="empty"><h2>它还没有和别的 bot 说过话</h2></div>':''))+'</div>'+
     '<div class="composer"><textarea id="say-text" rows="1" maxlength="4000" aria-label="跟 '+esc(bot.name)+' 说的话">'+esc(S.drafts[S.sheet]||'')+'</textarea><button type="button" class="button primary" data-act="say">发送</button></div>';
   el.querySelectorAll('details[data-key]').forEach(x=>{if(open.includes(x.dataset.key))x.open=true;});
   const body=$('#sheet-body');if(body)body.scrollTop=S.sheetScroll||0;
@@ -776,7 +857,7 @@ async function refreshDialogue(id,force){
   finally{S.dialogBusy[id]=false;}
 }
 async function refreshAuto(id){const r=await api('/api/bots/'+encodeURIComponent(id));if(r&&r.bot&&S.sheet===id){S.sheetAuto=r;renderSheet(false);}}
-function openSheet(id){if(!botById(id))return;S.sheet=id;S.sheetAuto=null;S.sheetScroll=0;S.sheetSig='';closePanes();renderSheet(true);renderFlow(false);refreshDialogue(id,true);refreshAuto(id);}
+function openSheet(id){if(!botById(id))return;S.sheet=id;S.sheetAuto=null;S.sheetScroll=0;S.sheetSig='';S.threadIndex[id]=true;closePanes();renderSheet(true);renderFlow(false);refreshDialogue(id,true);refreshAuto(id);}
 function closeSheet(){S.sheet=null;S.sheetAuto=null;S.sheetSig='';renderSheet(true);renderFlow(false);}
 
 function keepTyping(root){
@@ -860,7 +941,7 @@ async function act(fn){
   try{const out=await fn();if(out&&out.ok===false)status(out.error||'操作没有生效',true);else status('');await refreshItem();for(const b of S.bots)refreshDialogue(b.id,true);}
   catch(e){status(e.message||'操作没有生效',true);}
 }
-async function doAct(name){
+async function doAct(name,el){
   if(name==='edit-start'){S.editing=true;S.sel=null;if(S.sheet)closeSheet();S.flowSig='';renderFlow();return;}
   if(name==='edit-done'){S.editing=false;S.sel=null;S.flowSig='';renderFlow();return;}
   if(name==='edit-settings'){if(S.sel&&S.sel.startsWith('node:'))showSettings(S.sel.slice(5));return;}
@@ -870,7 +951,9 @@ async function doAct(name){
   if(name==='settings'||name==='edit-bot'){showSettings();return;}
   if(name==='monitor'){showMonitor();return;}
   if(name==='monitor-add'){await monitorAdd();return;}
-  if(name==='monitor-del'){await monitorDel(b.dataset.group||'');return;}
+  if(name==='monitor-del'){await monitorDel((el&&el.dataset.group)||'');return;}
+  if(name==='monitor-pause'){await monitorPause(!(S.monitor&&S.monitor.paused));return;}
+  if(name==='monitor-round'){await monitorRoundNow();return;}
   if(name==='say'){await sendSay();return;}
   if(name==='key-check'){await keyCheck();return;}
   if(name==='key-save'){await keySave();return;}
@@ -1137,7 +1220,7 @@ async function gitlabBrowse(){
   gitlab.draft={token:form.token,root:form.root};
   await dirsOpen(form.root||String((gitlab.status&&gitlab.status.repo_root)||''));
 }
-function closeOverlay(){stopPullPoll();gitlab.draft=null;gitlab.here='';$('#overlay').hidden=true;$('#overlay').innerHTML='';S.keyBot=null;S.settings=null;S.add=null;S.pick=null;S.outlet=null;}
+function closeOverlay(){stopPullPoll();if(S.monitorPoll)clearTimeout(S.monitorPoll);gitlab.draft=null;gitlab.here='';$('#overlay').hidden=true;$('#overlay').innerHTML='';S.keyBot=null;S.settings=null;S.add=null;S.pick=null;S.outlet=null;}
 function askCancel(){
   $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="cancel-title"><header><h2 id="cancel-title">取消这件事？</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody"><p>正在为它干活的 bot 会停下来，稿子也不会再推送。这件事会记为已取消。</p><div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="button" data-act="close">先不取消</button><button type="button" class="button danger" data-act="cancel-yes">取消这件事</button></div></div></div>';
   $('#overlay').hidden=false;$('[data-act="cancel-yes"]').focus();
@@ -1266,13 +1349,77 @@ function followVendor(prefix,vendor){
 async function showMonitor(){
   const d=await api('/api/monitor');
   if(!d||!d.ok){status((d&&d.error)||'没有读到监控配置。',true);return;}
+  S.monitor=d;
   const rows=(d.groups||[]).map(g=>'<span class="chip on" style="display:inline-flex;align-items:center;gap:6px">'+esc(g)+'<button type="button" class="icon-button" data-act="monitor-del" data-group="'+esc(g)+'" aria-label="删掉 '+esc(g)+'" style="width:18px;height:18px">'+icon('x')+'</button></span>').join(' ');
-  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="monitor-title"><header><h2 id="monitor-title">监控的群</h2><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+  $('#overlay').innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-labelledby="monitor-title"><header><h2 id="monitor-title">巡检</h2><button type="button" class="button" data-act="monitor-pause">'+(d.paused?'恢复定时巡检':'暂停定时巡检')+'</button><button type="button" class="button" data-act="monitor-round">立即巡检</button><button type="button" class="icon-button" data-act="close" aria-label="关闭">'+icon('x')+'</button></header><div class="mbody">'+
+    '<div id="monitor-live" style="margin:0 0 12px"></div>'+
     '<div style="display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px">'+(rows||'<span class="note">还没有配置群。</span>')+'</div>'+
-    '<div style="display:flex;gap:8px"><input class="text" id="monitor-name" style="flex:1" maxlength="60" aria-label="群名"><button type="button" class="button primary" data-act="monitor-add">加一个群</button></div>'+
-    (d.last&&d.last.error?'<p class="note" style="color:var(--fail)">上一轮巡检：'+esc(d.last.error)+'</p>':(d.last&&d.last.made?'<p class="note">上一轮巡检建了 '+esc(String(d.last.made.length))+' 件事。</p>':''))+
+    '<div style="display:flex;gap:8px;margin:0 0 12px"><input class="text" id="monitor-name" style="flex:1" maxlength="60" aria-label="群名"><button type="button" class="button primary" data-act="monitor-add">加一个群</button></div>'+
+    '<label style="display:flex;align-items:center;gap:8px;margin:0 0 12px;cursor:pointer"><input type="checkbox" id="monitor-deep"'+(d.deep===false?'':' checked')+'><span>点进会话读全文、点开图片（读过的会话在云手机上会变成已读；点的时候云电脑窗口会被提到前面）</span></label>'+
+    (d.deep!==false&&d.grant===false?'<p class="note" style="margin:0 0 12px">还没有控制权限：巡检只读列表里的预览，点不进会话。在「系统设置 → 隐私与安全 → 设备控制和数据访问」里把「HLJ Computer Use」打开（系统弹框时点「打开系统设置」）。</p>':'')+
+    '<div id="monitor-history"></div>'+
     '</div></div>';
+  renderMonitorLive(d);
+  S.monitorPoll=setTimeout(monitorPoll,MONITOR_POLL_MS);
   $('#overlay').hidden=false;const box=$('#monitor-name');if(box)box.focus();
+}
+const MONITOR_POLL_MS=30000,MONITOR_LIVE_MS=2000;
+const TERM_MARK={stage:'▸',line:'·',think:'…',say:'›',done:'■',fail:'×'};
+const clockText=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
+function termText(e){const kind=String(e.kind||'line');return (e.t?String(e.t)+' ':'')+(TERM_MARK[kind]||'·')+' '+String(e.text||'');}
+function monitorLiveHtml(d){
+  const pace=(d.rhythm||{}).every||d.interval||20,rule=(d.rhythm||{}).rule||'',testing=rule==='测试环境';
+  const live=d.running
+    ?'<p class="note" style="color:var(--accent);font-weight:650"><span class="patrol on"><i></i></span>巡检中… '+esc(String(d.stage||''))+'</p>'
+    :d.paused?'<p class="note">定时巡检已暂停：不会自动跑；点「立即巡检」仍然可以跑一轮。</p>'
+    :'<p class="note">巡检空闲'+(d.next?'，下一轮 '+esc(String(d.next)):'')+'，每 '+esc(String(pace))+' 分钟自动跑一轮'+(rule?'（'+esc(rule)+'）':'')+'。</p>';
+  const waiting=(d.pending||[]).map(w=>esc(String(w.group||''))).join('、');
+  const wait=waiting?'<p class="note" style="margin:0 0 6px">等客户端点进去读全文：'+waiting+'</p>':'';
+  const mc=d.mcode||{};
+  const mcode=mc.state==='running'
+    ?'<p class="note" style="margin:0 0 6px">mcode 会话：已起'+(mc.mine?'（面板自己开的）':'（复用已有的）')+' <span class="mono">'+esc(String(mc.tty||''))+'</span>'+(mc.window?' · '+esc(String(mc.window)):'')+'</p>'
+    :'<p class="note" style="margin:0 0 6px">mcode 会话：还没起，下一轮会弹一个 Terminal 窗口。</p>';
+  const hist=(d.history||[]).map(h=>'<li>'+(h.ok?'':'<span style="color:var(--fail)">失败</span> ')+'<span class="mono">'+esc(String(h.at||''))+'</span> · 新消息 '+esc(String(h.new||0))+' · 交给采集 '+esc(String(h.made||0))+' 条'+(h.seconds?' · '+esc(String(h.seconds))+' 秒':'')+(h.error?' · '+esc(String(h.error)):'')+'</li>').join('');
+  const bands=!testing&&d.schedule?d.schedule.map(b=>'<li'+(b.name===rule?' style="color:var(--accent);font-weight:650"':'')+'><span class="mono">'+esc(String(b.days||''))+(b.from?' '+clockText(b.from)+'–'+clockText(b.to):'')+'</span> · 每 '+esc(String(b.every))+' 分钟'+(b.name&&b.name!==rule?' · '+esc(String(b.name)):'')+'</li>').join(''):'';
+  return live+wait+mcode+'<div class="term"><div class="term-bar"><i></i><i></i><i></i><span class="mono term-name">monitor</span><span class="mono term-model">'+esc(String(d.model||''))+'</span></div><div class="term-body'+(d.running?' busy':'')+'" id="monitor-term-body"></div></div>'+
+    '<p class="note" style="margin:12px 0 6px">最近几轮</p><ul class="monitor-hist">'+(hist||'<li class="note">还没有记录。</li>')+'</ul>'+
+    (bands?'<p class="note" style="margin:12px 0 6px">节奏</p><ul class="monitor-hist">'+bands+'</ul>':'');
+}
+function renderMonitorLive(d){
+  const box=$('#monitor-live');if(!box)return;
+  const sig=JSON.stringify([d.running,d.paused,d.stage,d.interval,d.model,d.history,d.next,d.rhythm,d.schedule,d.pending,d.mcode]);
+  const fresh=sig!==S.monitorSig||!$('#monitor-term-body');
+  if(fresh){box.innerHTML=monitorLiveHtml(d);S.monitorSig=sig;}
+  fillTerm($('#monitor-term-body'),d.log||[],fresh,!!d.running);
+}
+function fillTerm(term,log,fresh,running){
+  if(!term)return;
+  const rows=log.length?log:[{kind:'line',t:'',text:'还没有跑过一轮。'}],have=Array.from(term.children);
+  rows.forEach((e,i)=>{const kind='trow t'+String(e.kind||'line'),text=termText(e);let el=have[i];
+    if(!el){el=document.createElement('div');term.appendChild(el);}
+    if(el.className!==kind)el.className=kind;
+    if(el.dataset.v!==text){el.textContent=text;el.dataset.v=text;}});
+  have.slice(rows.length).forEach(el=>el.remove());
+  term.classList.toggle('busy',!!running);
+  if(fresh||term.scrollHeight-term.scrollTop-term.clientHeight<48)term.scrollTop=term.scrollHeight;
+}
+async function monitorPoll(){
+  if($('#overlay').hidden||!$('#monitor-live'))return;
+  let running=false;
+  try{
+    const d=await api('/api/monitor');
+    running=!!(d&&d.ok&&d.running);
+    if(d&&d.ok&&$('#monitor-live')){renderMonitorLive(d);S.monitor=d;}
+  }catch(_){ }
+  if(!$('#overlay').hidden&&$('#monitor-live'))S.monitorPoll=setTimeout(monitorPoll,running?MONITOR_LIVE_MS:MONITOR_POLL_MS);
+}
+async function monitorRoundNow(){
+  status('巡检跑起来了…');
+  try{
+    const d=await api('/api/monitor/round',{method:'POST'});
+    status(d&&d.ok?('本轮结束：新消息 '+((d.new||[]).length)+' 条，交给采集 '+((d.made||[]).length)+' 条'):(d&&d.error||'巡检失败'),!(d&&d.ok));
+  }catch(e){status('巡检失败：'+(e&&e.message||e),true);}
+  if(!$('#overlay').hidden&&$('#monitor-live')){clearTimeout(S.monitorPoll);await monitorPoll();}
 }
 async function monitorAdd(){
   const box=$('#monitor-name'),name=String((box&&box.value)||'').trim();
@@ -1284,6 +1431,26 @@ async function monitorAdd(){
     status('监控群「'+name+'」加上了。');
     await showMonitor();
   }catch(e){status((e.message||'没有加上')+'。',true);}
+  finally{S.busy=false;}
+}
+async function monitorDeep(on){
+  if(S.busy)return;S.busy=true;
+  try{
+    const r=await api('/api/monitor',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({deep:!!on})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没有存下');
+    status(on?'巡检会点进有新消息的会话读全文。':'巡检只读列表里的预览，不点进会话。');
+    S.monitor=r;
+  }catch(e){status((e.message||'没有存下')+'。',true);await showMonitor();}
+  finally{S.busy=false;}
+}
+async function monitorPause(on){
+  if(S.busy)return;S.busy=true;
+  try{
+    const r=await api('/api/monitor',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:on})});
+    if(!r||!r.ok)throw new Error((r&&r.error)||'没有存下');
+    status(on?'定时巡检已暂停：不会再自动跑，点「立即巡检」仍然可以跑一轮。':'定时巡检恢复了。');
+    await showMonitor();
+  }catch(e){status((e.message||'没有存下')+'。',true);}
   finally{S.busy=false;}
 }
 async function monitorDel(group){
@@ -1611,7 +1778,7 @@ function moveWire(e){
 }
 document.addEventListener('pointerdown',e=>{
   if(!S.editing||S.gesture||e.button!==0)return;
-  const card=e.target.closest('#canvas .node');if(!card)return;
+  const card=e.target.closest('#canvas .node');if(!card||card.dataset.watch)return;
   const canvas=$('#canvas');if(!canvas)return;
   const box=canvas.getBoundingClientRect(),k=flowScale();
   if(e.target.closest('.nport')){
@@ -1686,10 +1853,11 @@ async function tick(){
   if(document.hidden||Date.now()<(S.pauseUntil||0)||S.busy)return;
   try{
     const data=await api('/api/state');
-    S.bots=data.bots||[];S.items=data.items||[];S.counts=data.counts||{};S.ready=data.ready;S.source=data.source;S.serverNow=data.now;S.loading=false;
+    S.bots=data.bots||[];S.items=data.items||[];S.counts=data.counts||{};S.ready=data.ready;S.source=data.source;S.serverNow=data.now;S.loading=false;S.monitor=data.monitor||null;
     if(!S.flowSaving&&data.workflow)takeFlow(data.workflow);
     if(S.failures){S.failures=0;$('#banner').hidden=true;}
     renderTop();renderSide(false);renderMain();
+    {const open=$('#overlay')&&!$('#overlay').hidden&&$('#monitor-live');if(open&&S.monitor)renderMonitorLive(S.monitor);}
     if(!localStorage.getItem('hlj-tour'))tourStart();
     for(const b of S.bots)refreshDialogue(b.id,false);
     if(S.view==='item')await refreshItem();
@@ -1702,7 +1870,7 @@ async function tick(){
 }
 
 const LANE_TEXT={
-  intake:'这一带是入口：把同事反馈里的问题切成事项，派给下游。群里的消息由面板外的巡检用 computer use 读回来、贴进入口 bot 的聊天；你自己也可以直接在它的聊天里贴。',
+  intake:'这一带是入口：左边的「巡检」定时读反馈群的聊天列表，有新消息就交给右边的采集；采集把它切成事项派给下游。你自己也可以直接在采集的聊天里贴。',
   locator:'这一带是定位员：各自独立查日志、查数仓、读代码，互不通气地交自己的报告。',
   judge:'这一带是裁定：对照上面的报告定结论，按事项的类型把事情交给出口，并写好给同事和研发的稿子。',
   fixer:'这一带是修复：在为事项开好的工作副本里改代码，交出修复；建 MR 时会带上这些改动。',
@@ -1800,14 +1968,17 @@ document.addEventListener('click',async e=>{
   if(b.dataset.bot){const bot=botById(b.dataset.bot);if(b.classList.contains('node')&&(S.editing||S.suppressClick))return;if(b.classList.contains('node')&&outletOf(b.dataset.bot))showOutlet(b.dataset.bot);else if(b.classList.contains('node')&&bot&&bot.has_key===false&&!isDemo())showKey(bot.id);else openSheet(b.dataset.bot);return;}
   if(b.dataset.item){openItem(Number(b.dataset.item));return;}
   if(b.dataset.turnToggle){const id=b.dataset.turnToggle;if(S.open.has(id))S.open.delete(id);else S.open.add(id);renderSheet(true);return;}
+  if(b.hasAttribute('data-thread-index')&&S.sheet){S.threadIndex[S.sheet]=b.getAttribute('aria-expanded')!=='true';S.sheetSig='';renderSheet(true);return;}
+  if(b.dataset.thread&&S.sheet){S.thread[S.sheet]=b.dataset.thread;S.threadIndex[S.sheet]=false;S.sheetScroll=0;S.sheetSig='';renderSheet(true);return;}
   if(b.dataset.immediate!==undefined&&b.dataset.ask!==undefined){await answerAsk(b.dataset.ask,Number(b.dataset.choice),'');return;}
   if(b.dataset.auto&&b.tagName==='BUTTON'){await act(async()=>{const out=await api('/api/automations/'+encodeURIComponent(b.dataset.id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:b.dataset.auto})});if(out&&out.ok&&S.sheet)await refreshAuto(S.sheet);return out;});return;}
-  if(b.dataset.act){await doAct(b.dataset.act);return;}
+  if(b.dataset.act){await doAct(b.dataset.act,b);return;}
   if(b.id==='theme'){const order=['system','light','dark'];theme.mode=order[(order.indexOf(theme.mode)+1)%order.length];try{localStorage.setItem('hlj-theme',theme.mode);}catch(_){ }applyTheme();return;}
   if(b.id==='side-toggle'){togglePane('sidebar',b);return;}
 });
 document.addEventListener('change',async e=>{
   const sel=e.target.closest('select[data-auto]');
+  if(e.target.id==='monitor-deep'){await monitorDeep(!!e.target.checked);return;}
   if(e.target.id==='item-type'){const want=e.target.value;await act(async()=>{const out=await api('/api/items/'+S.item+'/type',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task_type:want})});if(out&&out.ok){S.itemSig='';S.flowSig='';renderFlow();status('类型改了，流程按新的类型接着走。');}return out;});return;}
   if(!sel)return;
   await act(async()=>{const out=await api('/api/automations/'+encodeURIComponent(sel.dataset.id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'every',every_minutes:Number(sel.value)})});if(out&&out.ok&&S.sheet)await refreshAuto(S.sheet);return out;});

@@ -47,10 +47,10 @@ class RegistrationTests(unittest.TestCase):
                 self.assertIn(name, bottools._HANDLERS, (role, name))
                 self.assertEqual(bottools.TOOL_SPECS[name]["function"]["name"], name)
 
-    def test_capture_screen_says_it_drives_the_tui_and_reads_result_json(self):
+    def test_capture_screen_says_it_looks_at_the_cloud_computers_window_and_never_the_whole_screen(self):
         spec = bottools.TOOL_SPECS["capture_screen"]["function"]
         description = spec["description"]
-        for word in ("电脑操控", "伪终端", "mcode TUI", "result.json", "允许", "不允许"):
+        for word in ("无影云", "企业微信", "云电脑的窗口", "不截整块屏幕", "mcode", "读图的模型", "只能看"):
             self.assertIn(word, description)
         parameters = spec["parameters"]
         self.assertEqual(parameters["required"], ["task"])
@@ -73,7 +73,7 @@ class RegistrationTests(unittest.TestCase):
 
 
 class CaptureTests(unittest.TestCase):
-    """capture_screen: one pseudo-terminal turn whose pictures land in the home's upload directory."""
+    """capture_screen where mcode is: one pseudo-terminal turn whose pictures land in the home's upload directory."""
 
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory()
@@ -83,6 +83,10 @@ class CaptureTests(unittest.TestCase):
             "data_dir": self.tmp / "data", "values": {}, "bots_db": self.tmp / "bots.sqlite3", "mcode_bin": "/fake/mcode",
         }
         self.box = toolbox(self.config)
+        # These runs are the ones a machine with mcode makes.
+        present = mock.patch.object(bottools.botcli, "has_mcode", lambda mcode_bin="": True)
+        present.start()
+        self.addCleanup(present.stop)
         self.elsewhere = self.tmp / "elsewhere"
         self.elsewhere.mkdir()
         self.listed = self.elsewhere / "listed.png"
@@ -164,6 +168,68 @@ class CaptureTests(unittest.TestCase):
             for name in ("capture_screen", "run_command"):
                 refused = locator.call(name, {"task": "看"})
                 self.assertEqual((refused["ok"], refused["error"]), (False, f"没有这个工具：{name}"))
+
+
+class LookThroughWindowTests(unittest.TestCase):
+    """capture_screen where there is no mcode: the cloud computer's window is looked at, and that is all."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.tmp = Path(scratch.name)
+        self.config = {"data_dir": self.tmp / "data", "values": {}, "bots_db": self.tmp / "bots.sqlite3"}
+        self.box = toolbox(self.config)
+        absent = mock.patch.object(bottools.botcli, "has_mcode", lambda mcode_bin="": False)
+        absent.start()
+        self.addCleanup(absent.stop)
+        asked: list[tuple[bytes, str]] = []
+        readers: list[dict] = []
+
+        def look(config: dict, question: str) -> dict:
+            asked.append((config["data_dir"], question))
+            readers.append(config.get("reader"))
+            if "找不到窗口" in question:
+                return {"ok": False, "error": "没找到「云电脑」在屏幕上的窗口。"}
+            return {"ok": True, "shots": [{"number": 1680, "name": "cloudPhone-004", "data": PNG + b"window"}],
+                    "text": "最上面是「新云犀-使用反馈群」，最新一条是五月说的。"}
+
+        self.asked = asked
+        self.readers = readers
+        patcher = mock.patch.object(bottools.botmonitor, "look", look)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_picture_is_read_with_this_bots_own_model(self) -> None:
+        self.box.call("capture_screen", {"task": "聊天列表最上面是哪个群？"})
+        # What asks to see is what reads: the bot itself goes along as the reader, the rest of the configuration as it was.
+        self.assertEqual(self.readers, [{"id": "m4", "name": "采集"}])
+        self.assertEqual(self.asked[0][0], self.config["data_dir"])
+
+    def test_a_look_shows_the_window_and_hands_back_what_was_read_from_it(self) -> None:
+        with mock.patch.object(bottools.botcli, "run_tui", lambda *args, **kwargs: self.fail("没有 mcode，不开界面")):
+            looked = self.box.call("capture_screen", {"task": "聊天列表最上面是哪个群？"})
+        self.assertTrue(looked["ok"], looked)
+        # The task is the question put to the picture, and the answer says it was a look, not a hand.
+        self.assertEqual(self.asked[0][1], "聊天列表最上面是哪个群？")
+        self.assertTrue(looked["text"].startswith("最上面是「新云犀-使用反馈群」，最新一条是五月说的。"))
+        self.assertIn("只看了云电脑窗口的截图", looked["text"])
+        self.assertIn("看云电脑窗口", looked["detail"])
+        # The picture of the window is kept with the item, like any the owner pasted.
+        self.assertEqual(len(self.box.screenshots), 1)
+        kept = Path(self.box.screenshots[0]["path"])
+        self.assertEqual(kept.read_bytes(), PNG + b"window")
+        self.assertIn("window-1-1680", self.box.screenshots[0]["url"] + str(kept))
+
+    def test_a_window_that_is_not_there_is_said_and_nothing_is_kept(self) -> None:
+        looked = self.box.call("capture_screen", {"task": "找不到窗口"})
+        self.assertEqual((looked["ok"], looked["error"]), (False, "没找到「云电脑」在屏幕上的窗口。"))
+        self.assertEqual(self.box.screenshots, [])
+
+    def test_a_look_without_a_task_does_not_even_look(self) -> None:
+        looked = self.box.call("capture_screen", {})
+        self.assertFalse(looked["ok"])
+        self.assertIn("task", looked["error"])
+        self.assertEqual(self.asked, [])
 
 
 class CommandTests(unittest.TestCase):

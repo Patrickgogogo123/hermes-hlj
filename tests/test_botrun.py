@@ -190,6 +190,8 @@ class ModelTests(Case):
         self.assertEqual(botmodel.arguments(answer["tool_calls"][0]), {"service": "order"})
         self.assertTrue(sent[0]["tools"])
         self.assertEqual(sent[0]["tool_choice"], "auto")
+        # Nobody asked to watch it form, so it was not asked for as a stream.
+        self.assertNotIn("stream", sent[0])
 
     def test_a_gateway_that_refuses_the_thinking_parameter_is_tried_once_without_it(self):
         self.config["values"] = {"ZHIPU_API_KEY": "sk-secret-value-1234567890"}
@@ -283,6 +285,78 @@ class ModelTests(Case):
         self.assertEqual(botmodel.arguments({"function": {"arguments": "not json"}}), {})
         self.assertEqual(botmodel.arguments({"function": {"arguments": '{"a": 1}'}}), {"a": 1})
 
+    def test_a_completion_asked_for_as_it_forms_hands_over_the_thinking_then_the_answer(self):
+        self.config["values"] = {"ZHIPU_API_KEY": "sk-secret-value-1234567890"}
+        sent: list[dict[str, Any]] = []
+
+        def post(url: str, key: str, payload: dict[str, Any], timeout: int, on_delta: Any = None) -> dict[str, Any]:
+            sent.append(payload)
+            on_delta("think", "先找")
+            on_delta("think", "聊天列表")
+            on_delta("say", "好")
+            return {"choices": [{"message": {"content": "好", "reasoning_content": "先找聊天列表"}}]}
+
+        seen: list[tuple[str, str]] = []
+        with mock.patch.object(triage, "_post", post):
+            answer = botmodel.complete(self.config, {"id": "glm", "provider": "zhipu", "model": "glm-5.3-flash", "params": {}},
+                                       [{"role": "user", "content": "查"}], on_delta=lambda kind, text: seen.append((kind, text)))
+        self.assertEqual(sent[0]["stream"], True)
+        self.assertEqual(seen, [("think", "先找"), ("think", "聊天列表"), ("say", "好")])
+        # The thinking is passed on and then left out: the message is the one it would have sent whole.
+        self.assertEqual(answer, {"role": "assistant", "content": "好"})
+
+    def test_a_streamed_answer_is_put_back_together_as_it_arrives(self):
+        events = [
+            b": keep-alive", b"",
+            b'data: {"choices": [{"delta": {"role": "assistant", "reasoning_content": "The user"}}]}',
+            b'data: {"choices": [{"delta": {"reasoning_content": " wants a list."}}]}',
+            b"data: not json",
+            b'data: {"choices": [{"delta": {"content": "{\\"a\\":"}}]}',
+            b'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "sls_", "arguments": "{\\"se"}}]}}]}',
+            b'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "logs", "arguments": "rvice\\":1}"}}]}}]}',
+            b'data: {"choices": [{"delta": {"content": "1}"}}]}',
+            b"data: [DONE]",
+            b'data: {"choices": [{"delta": {"content": "after the end"}}]}',
+        ]
+        seen: list[tuple[str, str]] = []
+        value = triage._streamed(iter(events), lambda kind, text: seen.append((kind, text)))
+        self.assertEqual(seen, [("think", "The user"), ("think", " wants a list."), ("say", "{\"a\":"), ("say", "1}")])
+        message = value["choices"][0]["message"]
+        self.assertEqual((message["role"], message["content"]), ("assistant", '{"a":1}'))
+        self.assertEqual(message["tool_calls"], [{"id": "c1", "type": "function", "function": {"name": "sls_logs", "arguments": '{"service":1}'}}])
+        self.assertEqual(botmodel.arguments(message["tool_calls"][0]), {"service": 1})
+
+    def test_only_an_event_stream_is_read_as_it_arrives(self):
+        class Reply:
+            def __init__(self, kind: str, lines: list[bytes]):
+                self.headers = {"content-type": kind}
+                self._lines = lines
+
+            def __iter__(self) -> Any:
+                return iter(self._lines)
+
+            def read(self) -> bytes:
+                return b'{"choices": [{"message": {"content": "whole"}}]}'
+
+            def __enter__(self) -> "Reply":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+
+        seen: list[tuple[str, str]] = []
+        watch = lambda kind, text: seen.append((kind, text))  # noqa: E731 - handed to the call twice
+        pieces = Reply("text/event-stream;charset=UTF-8", [b'data: {"choices": [{"delta": {"content": "pi"}}]}', b"data: [DONE]"])
+        with mock.patch.object(triage.urlrequest, "urlopen", lambda request, timeout: pieces):
+            value = triage._post("https://example.test/v4/chat/completions", "k", {"stream": True}, 30, watch)
+        self.assertEqual((value["choices"][0]["message"]["content"], seen), ("pi", [("say", "pi")]))
+        # A gateway that answers whole, whatever was asked for, is read whole.
+        seen.clear()
+        whole = Reply("application/json", [])
+        with mock.patch.object(triage.urlrequest, "urlopen", lambda request, timeout: whole):
+            value = triage._post("https://example.test/v4/chat/completions", "k", {"stream": True}, 30, watch)
+        self.assertEqual((value["choices"][0]["message"]["content"], seen), ("whole", []))
+
 
 class ToolTests(Case):
     def test_a_query_script_sees_two_credentials_and_nothing_else(self):
@@ -312,6 +386,75 @@ class ToolTests(Case):
         self.assertFalse(box.call("code_read", {"path": str(root / "order" / "Submit.java")})["ok"])
         found = box.call("code_search", {"query": "pay"})
         self.assertEqual(found["hits"][0]["path"], "order/Submit.java")
+
+    def test_a_source_that_is_down_is_written_into_the_report_whatever_the_bot_says(self):
+        (Path(self.config["repository_root"]) / "order").mkdir(parents=True)
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "qwen", number)
+        box = self.box("qwen", "locator", item, chat["id"])
+        # A query that ran and found nothing is an answer; one that could not run at all is a source that is down.
+        with mock.patch.object(bottools, "run_script", lambda *args, **kwargs: {"ok": True, "text": "[]"}):
+            self.assertTrue(box.call("dws_query", {"sql": "select 1"})["ok"])
+        with mock.patch.object(bottools, "run_script", lambda *args, **kwargs: {"ok": False, "error": "数仓连接未配置：缺少环境变量 HLJ_DWS_HOST。"}):
+            self.assertFalse(box.call("dws_query", {"sql": "select 1"})["ok"])
+        # A search that was asked wrongly is the bot's own mistake, not a source that is down.
+        self.assertFalse(box.call("code_search", {"query": "两个 词"})["ok"])
+        result = box.call("submit_report", {
+            "category": "证据不足", "root_cause": "查不到", "summary": "没查到这条客资",
+            "missing": [{"kind": "工具不可用", "what": "数仓", "how": "配置 HLJ_DWS_HOST"}],
+        })
+        self.assertTrue(result["ok"])
+        report = botstore.links(self.db, number=number, bot_id="qwen")[0]["report"]
+        self.assertEqual(report["unavailable"], ["数仓：数仓连接未配置：缺少环境变量 HLJ_DWS_HOST。"])
+        self.assertEqual(report["missing"][0]["kind"], "工具不可用")
+
+    def test_each_turn_counts_its_warehouse_calls_in_a_file_of_its_own(self):
+        config = make_config(self.tmp, HLJ_DWS_HOST="10.0.0.1", HLJ_DWS_USER="reader", HLJ_DWS_PASSWORD="pw")
+        box = bottools.Toolbox(config, {"id": "qwen", "name": "Qwen"}, "chat", "locator", turn_id="turn-7")
+        seen: dict[str, str] = {}
+
+        def fake(script: Any, argv: Any, config: Any, timeout: int = bottools.SCRIPT_TIMEOUT, env: Any = None) -> dict[str, Any]:
+            seen.update(env or {})
+            return {"ok": True, "text": "[]"}
+
+        with mock.patch.object(bottools, "run_script", fake):
+            self.assertTrue(box.call("dws_query", {"sql": "select 1"})["ok"])
+        self.assertEqual(seen, {"HLJ_DWS_USAGE_FILE": str(Path(config["data_dir"]) / "dws-usage" / "turn-7.json")})
+
+    def test_the_warehouse_script_counts_its_calls_where_it_is_told_to(self):
+        spec = importlib.util.spec_from_file_location("hlj_test_dws", ROOT / "plugins" / "hlj-team" / "skills" / "hlj-db-query" / "scripts" / "dws_query.py")
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        usage = self.tmp / "usage" / "turn-7.json"
+        with mock.patch.dict(os.environ, {"HLJ_DWS_USAGE_FILE": str(usage)}):
+            self.assertEqual(module.usage_path(), usage)
+            self.assertEqual(module.count_call(), 1)
+            self.assertEqual(module.count_call(), 2)
+        self.assertEqual(json.loads(usage.read_text(encoding="utf-8")), {"calls": 2})
+        # Without a file named, it is still the working directory, as it always was.
+        with mock.patch.dict(os.environ, {"HLJ_DWS_USAGE_FILE": ""}):
+            self.assertEqual(module.usage_path(), Path.cwd() / ".dws-usage.json")
+
+    def test_a_warehouse_whose_budget_is_spent_is_a_source_that_is_down(self):
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "qwen", number)
+        box = self.box("qwen", "locator", item, chat["id"])
+        with mock.patch.object(bottools, "run_script", lambda *args, **kwargs: {"ok": False, "error": "本任务的查表次数已用完（每个任务最多 25 次），请用已有结果作答并写明。"}):
+            self.assertFalse(box.call("dws_query", {"sql": "select 1"})["ok"])
+        self.assertEqual(list(box.blocked), ["dws"])
+
+    def test_a_report_with_nothing_down_names_no_source(self):
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "qwen", number)
+        box = self.box("qwen", "locator", item, chat["id"])
+        with mock.patch.object(bottools, "run_script", lambda *args, **kwargs: {"ok": True, "text": "[]"}):
+            self.assertTrue(box.call("dws_query", {"sql": "select 1"})["ok"])
+        self.assertTrue(box.call("submit_report", {"category": "数据", "root_cause": "库里没有这条记录", "summary": "查过了，没有"})["ok"])
+        self.assertEqual(botstore.links(self.db, number=number, bot_id="qwen")[0]["report"]["unavailable"], [])
 
     def test_a_report_is_written_to_the_item_and_ends_the_turn(self):
         number = start_item(self.config)
@@ -354,6 +497,66 @@ class ToolTests(Case):
     def test_a_gap_without_a_thing_to_get_is_not_a_gap(self):
         report = bottools.normalize_report({"missing": ["字符串", {"kind": "其他"}, {"what": "缺时间", "how": "问提问人"}]})
         self.assertEqual(report["missing"], [{"kind": "其他", "what": "缺时间", "how": "问提问人"}])
+
+    def test_a_ruling_whose_drafts_fail_the_check_is_handed_back_to_the_judge(self):
+        number = start_item(self.config)
+        item = botstore.item(self.db, number)
+        chat = botstore.item_chat(self.db, "glm54", number)
+        with mock.patch.object(botflow.bothost, "start", STARTED):
+            result = self.box("glm54", "judge", item, chat["id"]).call("submit_verdict", {
+                "decision": "采信", "summary": "结论", "feedback": "手机号 13800138000", "report": "order/Submit.java",
+            })
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["push"]["status"], result["push"]["reask"]), ("reask", 1))
+        # Nothing was pushed and nobody was asked: the judge is at work again, with the reason in its chat.
+        self.assertEqual((botstore.pushes(self.db, number), botstore.asks(self.db, item_number=number)), ([], []))
+        self.assertEqual((botstore.item(self.db, number)["status"], botstore.links(self.db, number=number, bot_id="glm54")[0]["state"]), ("working", "running"))
+        self.assertEqual([event["data"] for event in botstore.events(self.db, number, kinds=["reask"])],
+                         [{"reason": "稿子没过校验：反馈群摘要里有完整的手机号或身份证号", "time": 1}])
+        said = [row for row in botstore.journal(self.db, chat["id"]) if row["kind"] == "message"][-1]["body"]["text"]
+        self.assertIn("没有通过运行校验：稿子没过校验：反馈群摘要里有完整的手机号或身份证号", said)
+
+    def test_an_item_stopped_on_a_check_is_given_back_to_its_judge_without_anybody_pressing(self):
+        number = start_item(self.config)
+        chat = botstore.item_chat(self.db, "glm54", number)
+        verdict = {"decision": "采信", "summary": "结论", "insufficient": False, "missing": [],
+                   "drafts": {"feedback": "已定位", "report": "order/Submit.java", "errors": []}}
+        botstore.set_link(self.db, number, "glm54", "judge", chat["id"], "done", verdict)
+        botstore.set_item(self.db, number, context={"verdict": verdict, "drafts": verdict["drafts"],
+                                                    "stop": {"code": "OUTLET_NO_REPO", "reason": "裁定没有写 repo，没有东西可以提合并请求。"}})
+        botstore.set_status(self.db, number, "needs_you", {"kind": "flow"}, note="出口「GitLab MR」 没走通")
+        with mock.patch.object(bothost, "start", STARTED):
+            started = botflow.resume_stuck(self.config)
+        # Nobody pressed anything: the judge is asked again, with what was wrong.
+        self.assertEqual([(entry["bot"], entry["role"], entry["reask"]) for entry in started], [("glm54", "judge", 1)])
+        self.assertEqual(botstore.item(self.db, number)["status"], "working")
+        said = [row for row in botstore.journal(self.db, chat["id"]) if row["kind"] == "message"][-1]["body"]["text"]
+        self.assertIn("没有通过运行校验：裁定没有写 repo", said)
+        # Asked as often as it may be asked: the item stays with its owner, and is not asked again.
+        for time in range(1, botflow.MAX_REASKS + 1):
+            botstore.add_event(self.db, number, "reask", {"kind": "flow", "bot": "glm54"}, {"reason": "裁定没有写 repo", "time": time})
+        botstore.set_item(self.db, number, context={"stop": {"code": "OUTLET_NO_REPO", "reason": "裁定没有写 repo"}})
+        botstore.set_status(self.db, number, "needs_you", {"kind": "flow"}, note="出口「GitLab MR」 没走通")
+        botstore.set_link(self.db, number, "glm54", "judge", chat["id"], "done", verdict)
+        self.assertEqual(botflow.resume_stuck(self.config), [])
+        self.assertIsNone((botstore.item(self.db, number)["context"] or {}).get("stop"))
+
+    def test_an_item_stopped_before_the_reason_was_written_down_is_given_back_to_its_judge(self):
+        # An item that stopped when the panel did not yet write down what it stopped on: the way out that failed says it.
+        number = start_item(self.config)
+        chat = botstore.item_chat(self.db, "glm54", number)
+        verdict = {"decision": "采信", "summary": "结论", "insufficient": False, "missing": [],
+                   "drafts": {"feedback": "已定位", "report": "order/Submit.java", "errors": []}}
+        botstore.set_link(self.db, number, "glm54", "judge", chat["id"], "done", verdict)
+        botstore.set_link(self.db, number, "outgitlab", "outlet", chat["id"], "failed",
+                          {"note": "裁定没有写 repo，没有指到代码仓库，没有东西可以提合并请求。"}, error_code="OUTLET_NO_REPO")
+        botstore.set_status(self.db, number, "needs_you", {"kind": "flow"}, note="出口「GitLab MR」 没走通")
+        with mock.patch.object(bothost, "start", STARTED):
+            started = botflow.resume_stuck(self.config)
+        self.assertEqual([(entry["bot"], entry["reask"]) for entry in started], [("glm54", 1)])
+        said = [row for row in botstore.journal(self.db, chat["id"]) if row["kind"] == "message"][-1]["body"]["text"]
+        self.assertIn("没有通过运行校验", said)
+        self.assertIn("裁定没有写 repo", said)
 
     def test_a_verdict_of_insufficient_carries_what_is_missing(self):
         number = start_item(self.config)
@@ -503,21 +706,44 @@ class FlowTests(Case):
         self.assertEqual(botstore.item(self.db, number)["status"], "done")
         self.assertEqual([push["status"] for push in botstore.pushes(self.db, number)], ["skipped", "skipped"])
 
-    def test_auto_without_a_group_robot_waits_like_ask(self):
+    def test_at_auto_with_no_group_robot_nothing_goes_out_and_the_item_waits_with_its_owner(self):
         legacy(self.config)
         number = start_item(self.config)
         self.config["bot_push"] = "auto"
         verdict = {"decision": "采信", "summary": "结论", "drafts": {"feedback": "已定位", "report": "order/Submit.java", "errors": []}}
-        self.assertEqual(botflow.decide_push(self.config, number, verdict)["status"], "ask")
-        self.assertEqual(botstore.asks(self.db, item_number=number)[0]["kind"], "push_confirm")
+        self.assertEqual(botflow.decide_push(self.config, number, verdict)["status"], "failed")
+        self.assertEqual(botstore.asks(self.db, item_number=number), [])
+        self.assertEqual(botstore.item(self.db, number)["status"], "needs_you")
+        # Neither draft could go out, and the group could not be told either: there is no robot to tell.
+        self.assertEqual([(push["target"], push["status"]) for push in botstore.pushes(self.db, number)], [("feedback", "failed"), ("report", "failed"), ("webhook", "failed")])
+
+    def test_at_auto_with_one_group_robot_the_draft_goes_to_that_group_and_the_item_is_done(self):
+        legacy(self.config)
+        number = start_item(self.config)
+        self.config["bot_push"] = "auto"
+        self.config["values"] = {"HLJ_FEEDBACK_WEBHOOK_URL": "https://example.invalid/one"}
+        verdict = {"decision": "采信", "summary": "结论", "drafts": {"feedback": "已定位", "report": "order/Submit.java", "errors": []}}
+        sent: list[tuple[str, str]] = []
+        with mock.patch.object(botflow, "send_webhook", lambda url, content: (sent.append((url, content)), (True, "已发送"))[1]):
+            self.assertEqual(botflow.decide_push(self.config, number, verdict)["status"], "sent")
+        self.assertEqual(sent, [("https://example.invalid/one", "已定位")])
+        self.assertEqual(botstore.item(self.db, number)["status"], "done")
 
     def test_a_draft_that_fails_a_check_is_never_sent(self):
         number = start_item(self.config)
         drafts = {"feedback": "手机号 13800138000", "report": "order/Submit.java"}
         verdict = {"decision": "采信", "summary": "结论", "drafts": {**drafts, "errors": bottools.check_drafts(drafts)}}
-        with mock.patch.object(botflow, "send_webhook", lambda *args: self.fail("不该发送")):
+        # The judge is told what is wrong and rules again, for as long as it has not been asked five times on this item.
+        for time in range(1, botflow.MAX_REASKS + 1):
+            with mock.patch.object(botflow.bothost, "start", STARTED):
+                out = botflow.decide_push(self.config, number, verdict)
+            self.assertEqual((out["status"], out["reask"]), ("reask", time))
+        self.assertEqual((botstore.pushes(self.db, number), botstore.item(self.db, number)["status"]), ([], "working"))
+        # Asked once more it is not: neither draft goes out; what the group is told instead is that the item could not go on.
+        with mock.patch.object(botflow.bothost, "start", STARTED), mock.patch.object(botflow, "send_webhook", lambda *args: self.fail("不该发送")):
             self.assertEqual(botflow.decide_push(self.config, number, verdict)["status"], "blocked")
-        self.assertEqual(botstore.pushes(self.db, number), [])
+        self.assertFalse(any(push["status"] == "sent" for push in botstore.pushes(self.db, number)))
+        self.assertEqual([push["target"] for push in botstore.pushes(self.db, number)], ["webhook"])
         self.assertEqual(botstore.item(self.db, number)["status"], "needs_you")
 
     def test_a_long_draft_goes_in_pieces_under_the_robot_budget(self):
@@ -540,8 +766,18 @@ class DrawnFlowTests(Case):
             self.handed(number, bot_id)
         self.assertIn("类型：使用咨询", self.shown("glm54", "judge", number))
         said = botstore.journal(self.db, botstore.item_chat_id("glm54", number))[0]["body"]["text"]
-        self.assertTrue(said.endswith("这是使用咨询类事项：给同事看的摘要就是答案，写清怎么用、注意什么；不用查根因。"), said)
+        self.assertIn("这是使用咨询类事项：给同事看的摘要就是答案，写清怎么用、注意什么；不用查根因。", said)
+        self.assertTrue(said.endswith(botflow.JUDGE_TOOLS_LINE), said)
         self.assertNotIn("这是排障类事项", said)
+
+    def test_a_locator_is_told_which_sources_it_can_read_before_it_starts(self):
+        self.draw(TEAM, SHIPPED)
+        number = start_item(self.config)
+        self.dispatch(number)
+        said = botstore.journal(self.db, botstore.item_chat_id("qwen", number))[0]["body"]["text"]
+        # The warehouse is not configured in a test home, and a source that is down is named before the work starts.
+        self.assertIn("数仓", said)
+        self.assertIn("unavailable", said)
 
     def draw(self, nodes: list[str], edges: list[tuple[str, str]]) -> None:
         _kept, problems = botgraph.save(self.config, {"nodes": [{"id": bot_id} for bot_id in nodes], "edges": [{"from": start, "to": end} for start, end in edges]})
@@ -587,6 +823,7 @@ class DrawnFlowTests(Case):
         self.assertEqual(botflow.decide_push(self.config, number, VERDICT, judge="glm54")["status"], "waiting")
         self.assertEqual((botstore.asks(self.db, item_number=number), botstore.pushes(self.db, number)), ([], []))
         self.handed(number, "kimi9", role="judge")
+        self.config["bot_push"] = "ask"
         self.assertEqual(botflow.decide_push(self.config, number, VERDICT, judge="kimi9")["status"], "ask")
         ask = botstore.asks(self.db, item_number=number)[0]
         self.assertEqual((ask["kind"], ask["bot_id"]), ("push_confirm", "kimi9"))
@@ -610,8 +847,9 @@ class DrawnFlowTests(Case):
         self.assertEqual(
             (journal[0]["body"]["text"], journal[0]["body"].get("from")),
             ("上游的一份报告都交了。请对照他们的证据裁定，并写出两段稿子。这是排障类事项：给研发的报告写清根因、位置和证据；"
-             "问题在代码里就填 repo（代码快照里的目录，如 limao/order），修复靠它找到要改的地方。", None),
+             "问题在代码里就填 repo（代码快照里的目录，如 limao/order），修复靠它找到要改的地方。" + botflow.JUDGE_TOOLS_LINE, None),
         )
+        self.config["bot_push"] = "ask"
         self.assertEqual([event["data"] for event in botstore.events(self.db, number, kinds=["answer"])], [{"to": "glm54"}] * 3 + [{"to": "kimi9"}])
         # It reads the ruling above it, and not the three reports that went into it.
         self.assertIn("GLM 5.4 的裁定", self.shown("kimi9", "judge", number))
@@ -730,6 +968,26 @@ class TurnTests(Case):
     def queued(self, bot_id: str) -> dict[str, Any]:
         return next(row for row in botstore.turns(self.db, statuses=("queued",)) if row["bot_id"] == bot_id)
 
+    def test_a_judge_that_was_refused_and_stopped_is_asked_again_with_the_reason(self):
+        number = start_item(self.config)
+        chat = botstore.item_chat(self.db, "glm54", number)
+        botstore.set_link(self.db, number, "glm54", "judge", chat["id"], "running")
+        turn = botstore.create_turn(self.db, chat["id"], "glm54", "judge", origin="flow", item_number=number)
+        claimed = botstore.claim_turn(self.db, turn["id"], 4242)
+        model = FakeModel(
+            tool_call("submit_verdict", decision="", summary="判了"),
+            {"role": "assistant", "content": "我先交到这里。"},
+        )
+        with mock.patch.object(botmodel, "complete", model), mock.patch.object(bothost, "start", STARTED):
+            botrun.run_turn(self.config, claimed)
+        # The work was refused by a check and the turn ended there: the judge is asked again, with the reason.
+        self.assertEqual(botstore.links(self.db, number=number, bot_id="glm54")[0]["state"], "running")
+        self.assertEqual([event["data"]["reason"] for event in botstore.events(self.db, number, kinds=["reask"])],
+                         ["裁定至少要写结论和一句话说明。"])
+        said = [row for row in botstore.journal(self.db, chat["id"]) if row["kind"] == "message"][-1]["body"]["text"]
+        self.assertIn("没有通过运行校验：裁定至少要写结论和一句话说明。", said)
+        self.assertEqual(botstore.item(self.db, number)["status"], "working")
+
     def test_a_locator_turn_hands_in_its_report(self):
         number = start_item(self.config)
         turn = locator_turn(self.config, number)
@@ -791,6 +1049,7 @@ class TurnTests(Case):
     def test_the_judge_reads_three_reports_and_its_push_card_can_be_answered(self):
         # Under this judge stand the ways out, so its ruling is carried on by them; a flow with none pushes the two drafts.
         legacy(self.config)
+        self.config["bot_push"] = "ask"
         number = start_item(self.config)
         self.dispatch(number)
         for bot_id in catalog.LOCATORS:
@@ -826,6 +1085,7 @@ class TurnTests(Case):
 
     def test_the_owner_may_drop_both_drafts(self):
         legacy(self.config)
+        self.config["bot_push"] = "ask"
         number = start_item(self.config)
         verdict = {"decision": "采信", "summary": "结论", "drafts": {"feedback": "已定位", "report": "order/Submit.java", "errors": []}}
         ask_id = botflow.decide_push(self.config, number, verdict)["ask"]
@@ -881,6 +1141,8 @@ class RuledCase(Case):
 
     def setUp(self) -> None:
         super().setUp()
+        # These tests are about how an item walks the flow and who is asked; sending at once is tried on its own, below.
+        self.config["bot_push"] = "ask"
         self.begin()
 
     def handed(self, bot_id: str, report: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -964,6 +1226,58 @@ class OutletFlowTests(RuledCase):
         self.assertEqual([(o["id"], o["state"], o["label"]) for o in self.detail()["outlets"]], [("outwebhook", "done", "已完成"), ("outspec", "skipped", "未参与"), ("outgitlab", "skipped", "未参与")])
         self.assertEqual([line["line"] for line in self.detail()["timeline"] if line["kind"] == "outlet"], ["群消息：已发送"])
 
+    def test_a_shortfall_of_our_own_stops_at_the_ways_out_and_asks_nobody(self):
+        self.begin("客资查不到", task_type="consultation")
+        self.config["values"] = {"HLJ_FEEDBACK_WEBHOOK_URL": "https://example.invalid/feedback"}
+        sent = self.sent_by(lambda: self.rule(
+            insufficient=True, tool_blocked=True,
+            missing=[{"kind": "工具不可用", "what": "数仓", "how": "配置 HLJ_DWS_HOST、HLJ_DWS_USER、HLJ_DWS_PASSWORD"}],
+        ))
+        # Nothing is sent, nobody is asked, and the item waits with its owner until the source is fixed.
+        self.assertEqual(sent, [])
+        self.assertEqual(self.below(), {"fixer": "skipped", "outwebhook": "skipped", "outspec": "skipped", "outgitlab": "skipped"})
+        self.assertEqual((botstore.asks(self.db, item_number=self.number), self.pushes()), ([], []))
+        self.assertEqual(self.item()["status"], "needs_you")
+        self.assertIn("数仓", self.item()["wait_event"])
+
+    def test_a_shortfall_of_our_own_is_never_pushed_as_a_question_to_the_group(self):
+        # An item made before flows were written down: under the judge there is nothing, and the two drafts used to be pushed.
+        botstore.set_item(self.db, self.number, context={"flow": None})
+        row = botstore.links(self.db, number=self.number, bot_id="glm54")[0]
+        verdict = {**VERDICT, "insufficient": True, "tool_blocked": True, "missing": [{"kind": "工具不可用", "what": "数仓", "how": "配置连接"}]}
+        botstore.set_link(self.db, self.number, "glm54", "judge", row["chat_id"], "done", verdict)
+        botstore.set_item(self.db, self.number, context={"drafts": verdict["drafts"], "verdict": verdict})
+        sent = self.sent_by(lambda: botflow.decide_push(self.config, self.number, verdict, judge="glm54"))
+        self.assertEqual(sent, [])
+        self.assertEqual((self.pushes(), self.item()["status"]), ([], "needs_you"))
+        self.assertIn("数仓", self.item()["wait_event"])
+
+    def test_a_ruling_without_a_repo_is_handed_back_to_the_judge(self):
+        out = self.rule()
+        self.assertEqual((out["decided"]["status"], out["state"]["state"]), ("flow", "judging"))
+        # What the ruling set going below the judge is forgotten, and the judge has the reason in its chat.
+        self.assertEqual(self.below(), {})
+        self.assertEqual(self.states()[catalog.JUDGE], "running")
+        self.assertEqual((botstore.asks(self.db, item_number=self.number), self.pushes()), ([], []))
+        self.assertEqual([event["data"]["time"] for event in botstore.events(self.db, self.number, kinds=["reask"])], [1])
+        said = [row for row in botstore.journal(self.db, botstore.item_chat_id(catalog.JUDGE, self.number)) if row["kind"] == "message"][-1]["body"]["text"]
+        self.assertIn("裁定没有写 repo", said)
+        # A ruling that names the repository walks the flow again, and this time nothing is handed back.
+        again = self.rule(repo="limao/order")
+        self.assertEqual(len(botstore.events(self.db, self.number, kinds=["reask"])), 1)
+        self.assertEqual(self.below()["outgitlab"], "failed")
+        self.assertIn("GITLAB_TOKEN", self.item()["wait_event"])
+        self.assertEqual(again["state"]["state"], "needs_you")
+
+    def test_a_judge_is_asked_five_times_and_then_the_item_stops_with_its_owner(self):
+        for _ in range(botflow.MAX_REASKS):
+            self.assertEqual(self.rule()["state"]["state"], "judging")
+        self.assertEqual(len(botstore.events(self.db, self.number, kinds=["reask"])), botflow.MAX_REASKS)
+        out = self.rule()
+        self.assertEqual(out["state"]["state"], "needs_you")
+        self.assertEqual(self.below()["outgitlab"], "failed")
+        self.assertIn("裁定没有写 repo", self.item()["wait_event"])
+
     def test_a_way_out_waiting_for_the_owner_is_not_swept_as_a_crashed_turn(self):
         self.begin("咨询怎么改价", task_type="consultation")
         self.config["values"] = {"HLJ_FEEDBACK_WEBHOOK_URL": "https://example.invalid/feedback", "HLJ_DEEP_WEBHOOK_URL": "https://example.invalid/deep"}
@@ -1041,7 +1355,7 @@ class OutletFlowTests(RuledCase):
         self.assertEqual((self.item()["status"], self.item()["wait_event"]), ("needs_you", "出口「群消息」 没走通：没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL）。"))
         row = botstore.links(self.db, number=self.number, bot_id="outwebhook")[0]
         self.assertEqual((row["state"], row["error_code"], row["report"]["note"]), ("failed", "OUTLET_NOT_CONFIGURED", "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL）。"))
-        self.assertEqual((botstore.asks(self.db, item_number=self.number), self.pushes()), ([], [("webhook", "failed")]))
+        self.assertEqual((botstore.asks(self.db, item_number=self.number), self.pushes()[0]), ([], ("webhook", "failed")))
         self.assertEqual(botstore.pushes(self.db, self.number)[0]["result"], {"result": "没有配置群机器人地址（HLJ_FEEDBACK_WEBHOOK_URL）。"})
         # Once the address is there, a retry delivers it.
         self.config["values"] = {"HLJ_FEEDBACK_WEBHOOK_URL": "https://example.invalid/feedback"}
@@ -1077,6 +1391,9 @@ class OutletFlowTests(RuledCase):
 
     def test_a_ruling_with_no_specification_for_a_wish_writes_nothing_and_leaves_the_item_with_its_owner(self):
         self.begin("想要导出报表", task_type="requirement")
+        # The judge has already been asked five times on this item, so this ruling is not handed back any more.
+        for time in range(1, botflow.MAX_REASKS + 1):
+            botstore.add_event(self.db, self.number, "reask", {"kind": "flow", "bot": catalog.JUDGE}, {"reason": "裁定里没有 spec", "time": time})
         self.rule(spec="")
         self.assertEqual((self.item()["status"], self.item()["wait_event"], self.below()["outspec"]), ("needs_you", "出口「spec.md」 没走通：裁定里没有 spec，没有可写的需求说明。", "failed"))
         self.assertFalse(botflow._spec_path(self.config, self.number).exists())
@@ -1098,10 +1415,16 @@ class OutletFlowTests(RuledCase):
         self.assertEqual(self.asked()["question"], "把给同事的回复推送到群吗？")
 
     def test_with_no_repository_in_the_ruling_nothing_is_fixed_and_nothing_is_merged(self):
+        # The judge has already been asked five times on this item, so this ruling is not handed back any more.
+        for time in range(1, botflow.MAX_REASKS + 1):
+            botstore.add_event(self.db, self.number, "reask", {"kind": "flow", "bot": catalog.JUDGE}, {"reason": "裁定没有写 repo", "time": time})
         self.rule()
         self.assertEqual(self.below(), {"fixer": "skipped", "outwebhook": "skipped", "outspec": "skipped", "outgitlab": "failed"})
         self.assertEqual(self.item()["wait_event"], "出口「GitLab MR」 没走通：裁定没有写 repo，没有指到代码仓库，没有东西可以提合并请求。")
         self.assertEqual([event["data"] for event in botstore.events(self.db, self.number, kinds=["work"])], [{"status": "skipped", "note": "裁定里没有写 repo，没有做修复"}])
+        # What it stopped on is written on the item, so that the ruling can be given back without anybody pressing anything.
+        self.assertEqual((self.item()["context"] or {}).get("stop"),
+                         {"code": "OUTLET_NO_REPO", "reason": "出口「GitLab MR」 没走通：裁定没有写 repo，没有指到代码仓库，没有东西可以提合并请求。"})
 
     def test_an_item_made_before_flows_were_written_down_still_goes_the_old_way(self):
         botstore.set_item(self.db, self.number, context={"flow": None})
@@ -1146,7 +1469,58 @@ class OutletFlowTests(RuledCase):
             self.assertEqual(botflow.decide_push(self.config, later, VERDICT, judge="glm54")["status"], "flow")
             self.assertEqual(botflow.converge(self.config, later)["state"], "needs_you")
         self.assertEqual(botstore.item(self.db, later)["wait_event"], "流程里的出口都不接使用咨询类事项，这件事没有送出去。给出口加上这类事项，或者改这件事的类型。")
-        self.assertEqual((botstore.asks(self.db, item_number=later), botstore.pushes(self.db, later)), ([], []))
+        self.assertEqual(botstore.asks(self.db, item_number=later), [])
+        # Nothing was delivered, so the group is told the item could not go on.
+        self.assertEqual([(push["target"], push["status"], push["result"]["reason"]) for push in botstore.pushes(self.db, later)], [("webhook", "failed", "no_outlet")])
+
+
+class AlwaysOutTests(RuledCase):
+    """With the setting as it now stands nothing waits for the owner: ways out send at once, and whatever cannot go on
+    is said in the group, once for each reason on an item."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config["bot_push"] = "auto"
+        self.config["values"] = {"HLJ_FEEDBACK_WEBHOOK_URL": "https://example.invalid/feedback"}
+        self.sent: list[tuple[str, str]] = []
+        patcher = mock.patch.object(botflow, "send_webhook", lambda url, content: (self.sent.append((url, content)), (True, "已发送"))[1])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_question_goes_out_to_the_group_without_anyone_being_asked(self):
+        self.begin("咨询怎么改价", task_type="consultation")
+        self.rule()
+        self.assertEqual(self.sent, [("https://example.invalid/feedback", "已经定位到原因，正在处理。")])
+        self.assertEqual((botstore.asks(self.db, item_number=self.number), self.item()["status"]), ([], "done"))
+
+    def test_when_the_evidence_fell_short_the_group_is_asked_for_what_is_missing(self):
+        self.rule(insufficient=True, missing=[{"kind": "标识符对不上", "what": "客资 ID", "how": "请提问人提供"}])
+        self.assertEqual([url for url, _content in self.sent], ["https://example.invalid/feedback"])
+        self.assertIn("客资 ID", self.sent[0][1])
+        self.assertIn("请提问人提供", self.sent[0][1])
+        self.assertEqual(self.item()["status"], "needs_you")
+
+    def test_a_step_that_failed_is_said_in_the_group_once_and_without_how_the_team_works(self):
+        row = botstore.links(self.db, number=self.number, bot_id="qwen")[0]
+        with mock.patch.object(botflow.bothost, "start", STARTED):
+            botstore.set_link(self.db, self.number, "qwen", "locator", row["chat_id"], "failed", error_code="MODEL_NO_QUOTA")
+            botflow.converge(self.config, self.number)
+            botflow.converge(self.config, self.number)
+        self.assertEqual(len(self.sent), 1)
+        content = self.sent[0][1]
+        self.assertIn("门店下不了单", content)
+        for word in ("qwen", "Qwen", "MODEL_NO_QUOTA", "HLJ_", "bot"):
+            self.assertNotIn(word, content)
+        self.assertEqual(self.item()["status"], "needs_you")
+
+    def test_a_way_out_that_could_not_deliver_is_said_in_the_group(self):
+        self.begin("咨询怎么改价", task_type="consultation")
+        self.config["values"] = {"HLJ_DEEP_WEBHOOK_URL": "https://example.invalid/deep"}
+        self.rule()
+        # The way out uses the address its own settings name, which is not there; the group is told through the one that is.
+        self.assertEqual([url for url, _content in self.sent], ["https://example.invalid/deep"])
+        self.assertIn("咨询怎么改价", self.sent[0][1])
+        self.assertEqual(self.item()["status"], "needs_you")
 
 
 class FixFlowTests(RuledCase):
@@ -1238,7 +1612,9 @@ class FixFlowTests(RuledCase):
             self.assertFalse(botflow.answer_push(self.config, ask["id"], 0)["ok"])
         item = self.item()
         self.assertEqual((item["status"], item["wait_event"]), ("needs_you", "出口「GitLab MR」 没走通：GitLab 不接受这个令牌，或者令牌没有权限。"))
-        self.assertEqual(self.pushes(), [("gitlab", "failed")])
+        # What went to GitLab is on its own row; the group was told as well, through a robot this home has not configured.
+        self.assertEqual([(target, status) for target, status in self.pushes() if target == "gitlab"], [("gitlab", "failed")])
+        self.assertIn(("webhook", "failed"), self.pushes())
         # The copy stays until the merge request is open: another try needs it.
         self.assertTrue(Path(self.work()).exists())
         # Nothing kept about the item holds the token.
@@ -1253,14 +1629,14 @@ class FixFlowTests(RuledCase):
             self.assertEqual([entry["role"] for entry in botflow.retry(self.config, number)["started"]], ["outlet"])
         self.assertEqual(self.asked()["question"], "在 GitLab 上建合并请求吗？limao/order，2 个文件，目标分支 master")
         self.assertEqual(len(self.opened()), 1)
-        self.assertEqual((self.item()["status"], self.pushes()), ("done", [("gitlab", "failed"), ("gitlab", "sent")]))
+        self.assertEqual((self.item()["status"], [(target, status) for target, status in self.pushes() if target == "gitlab"]), ("done", [("gitlab", "failed"), ("gitlab", "sent")]))
 
     def test_without_a_token_the_owner_is_not_asked_for_a_merge_request_and_nothing_is_sent(self):
         self.config["values"] = {name: value for name, value in self.config["values"].items() if name != "GITLAB_TOKEN"}
         with mock.patch.object(botflow.botgitlab, "_send", mock.Mock(side_effect=AssertionError("不该发请求"))):
             self.fixed()
         # The owner is not asked to say yes to something that cannot be done; they are told what is missing instead.
-        self.assertEqual((botstore.asks(self.db, item_number=self.number), self.pushes()), ([], [("gitlab", "failed")]))
+        self.assertEqual((botstore.asks(self.db, item_number=self.number), self.pushes()[0]), ([], ("gitlab", "failed")))
         self.assertEqual(self.item()["wait_event"], "出口「GitLab MR」 没走通：没有配置 GITLAB_TOKEN，无法提交到 GitLab。")
         self.assertEqual(botstore.links(self.db, number=self.number, bot_id="outgitlab")[0]["error_code"], "GITLAB_NO_TOKEN")
 
@@ -1610,7 +1986,9 @@ class ScreenshotTests(Case):
             (Path(workdir) / "screen.png").write_bytes(looked_at)
             return {"ok": True, "state": "done", "seconds": 12.0, "result": {"summary": "企业微信左侧有 3 个未读会话", "screenshots": []}}
 
-        with mock.patch.object(bottools.botcli, "run_tui", fake_tui), \
+        # A machine with mcode: the picture is one its interface took.
+        with mock.patch.object(bottools.botcli, "has_mcode", lambda mcode_bin="": True), \
+                mock.patch.object(bottools.botcli, "run_tui", fake_tui), \
                 mock.patch.object(botflow.bothost, "start", lambda config, turn_id: {"ok": True, "turn_id": turn_id}):
             box = self.box("m4", "intake", chat_id=chat_id)
             looked = box.call("capture_screen", {"task": "看企业微信左侧会话列表并截图"})

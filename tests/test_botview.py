@@ -186,6 +186,12 @@ class ItemListTests(TeamCase):
         closed = botview.groups(self.rows(), include_closed=True)[-1]
         self.assertEqual((closed["key"], closed["folded"], [row["number"] for row in closed["items"]]), ("closed", True, [6, 5]))
 
+    def test_what_the_owner_closed_by_hand_sinks_below_what_the_flow_closed(self):
+        self.build()
+        rows = self.rows(closers=botstore.closers(self.db))
+        self.assertEqual([(row["number"], row["by_hand"]) for row in rows if row["group"] == "closed"], [(5, False), (6, True)])
+        self.assertEqual([row["number"] for row in rows if row["group"] != "closed"], [4, 3, 2, 1])
+
     def test_each_row_says_where_the_item_stands(self):
         self.build()
         stage = {row["number"]: row["stage"] for row in self.rows()}

@@ -36,6 +36,7 @@ MAX_CELL_CHARS = 80
 MAX_CALLS_PER_TASK = 25
 MAX_TABLE_NAMES = 120
 USAGE_FILE = ".dws-usage.json"
+USAGE_ENV = "HLJ_DWS_USAGE_FILE"
 FRESHNESS_FILE = ".dws-freshness.json"
 
 # Business database -> the prefix the warehouse puts on its copied tables.
@@ -365,9 +366,19 @@ def connect():
     return pymysql.connect(**settings)
 
 
+def usage_path() -> Path:
+    """Where the calls of this task are counted: the file the caller names, else one in the working directory.
+
+    A caller that runs many tasks from one directory names a file of its own for each, so that the budget of one
+    task is never spent by another.
+    """
+    named = os.environ.get(USAGE_ENV, "").strip()
+    return Path(named) if named else Path.cwd() / USAGE_FILE
+
+
 def count_call() -> int:
-    """One call per invocation, kept per task directory; a task gets MAX_CALLS_PER_TASK."""
-    path = Path.cwd() / USAGE_FILE
+    """One call per invocation, kept in this task's own file; a task gets MAX_CALLS_PER_TASK."""
+    path = usage_path()
     calls = 0
     try:
         calls = int(json.loads(path.read_text(encoding="utf-8")).get("calls", 0))
@@ -377,6 +388,7 @@ def count_call() -> int:
     if calls > MAX_CALLS_PER_TASK:
         fail(f"本任务的查表次数已用完（每个任务最多 {MAX_CALLS_PER_TASK} 次），请用已有结果作答并写明。", 4)
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"calls": calls}), encoding="utf-8")
     except OSError:
         pass

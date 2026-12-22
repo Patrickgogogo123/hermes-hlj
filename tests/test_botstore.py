@@ -211,6 +211,16 @@ class ItemTests(StoreCase):
             botstore.set_link(self.db, item["number"], "qwen", "locator", "c", "finished")
 
 
+    def test_the_closer_is_whoever_moved_an_item_into_a_closed_status(self):
+        by_flow, by_hand, still_open = self.make(), self.make("图片打不开"), self.make("还没派")
+        botstore.set_status(self.db, by_flow["number"], "working", {"kind": "flow"})
+        botstore.set_status(self.db, by_flow["number"], "done", {"kind": "flow"}, "合并请求已创建")
+        botstore.set_status(self.db, by_hand["number"], "done", {"kind": "owner"}, "你标记为已完成")
+        closers = botstore.closers(self.db)
+        self.assertEqual((closers[by_flow["number"]], closers[by_hand["number"]]), ({"kind": "flow"}, {"kind": "owner"}))
+        self.assertNotIn(still_open["number"], closers)
+
+
 class AskTests(StoreCase):
     def test_an_open_question_is_answered_once(self):
         botstore.ensure_home_chats(self.db, ["qwen"])

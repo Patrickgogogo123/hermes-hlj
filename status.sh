@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Show the task counts of the home and whether the panel is running.
+# Show the item counts of the home and whether the panel is running.
 set -euo pipefail
 HLJ_HOME="${HLJ_HOME:-$HOME/.hlj}"
 
@@ -18,16 +18,16 @@ if os.path.isfile(env_path):
                 port = int(value.strip().strip('"').strip("'"))
             except ValueError:
                 pass
-db = os.path.join(home, "hlj-team", "tasks.sqlite3")
+db = os.path.join(home, "hlj-team", "bots.sqlite3")
 if os.path.isfile(db):
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
-        counts = conn.execute("select status, count(*) from tasks group by status order by status").fetchall()
+        counts = conn.execute("select status, count(*) from items group by status order by status").fetchall()
     for status, count in counts:
         print(f"  {status}: {count}")
     if not counts:
-        print("  tasks: none yet")
+        print("  items: none yet")
 else:
-    print("  tasks: no task database yet")
+    print("  items: no team database yet")
 try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:
         print(f"panel: running at http://127.0.0.1:{port} ({response.status})")

@@ -10,7 +10,7 @@ comes back from a refusal is a code that means the same across providers.
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import triage
 
@@ -18,6 +18,8 @@ import triage
 # the answer; too small a budget reads as "the model said nothing" instead of
 # "the model ran out of room".
 ANSWER_TOKENS = 4000
+# 回答被思考占满、一个字没说时，再问一次给的余地——裁定和出口出厂就带着这么多。
+ROOMIER_TOKENS = 16000
 MAX_TOOL_CALLS = 6
 MAX_TOOL_RESULT = 24000
 
@@ -45,9 +47,13 @@ def endpoint(config: Mapping[str, Any], bot: Mapping[str, Any]) -> tuple[str, st
     return str(provider.get("base_url") or ""), key
 
 
-def _post(url: str, key: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+def _post(url: str, key: str, payload: dict[str, Any], timeout: int,
+          on_delta: Callable[[str, str], None] | None = None) -> dict[str, Any]:
     try:
-        return triage._post(url, key, payload, timeout)
+        # Asked whole, the call is made exactly as it always was.
+        if on_delta is None:
+            return triage._post(url, key, payload, timeout)
+        return triage._post(url, key, payload, timeout, on_delta)
     except triage.TriageError as exc:
         raise ModelError(exc.code, str(exc)) from None
 
@@ -71,11 +77,14 @@ def _payload(model: str, messages: Sequence[Mapping[str, Any]], tools: Sequence[
 
 def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequence[Mapping[str, Any]],
              tools: Sequence[Mapping[str, Any]] | None = None, timeout: int = 120,
-             force: str | None = None) -> dict[str, Any]:
+             force: str | None = None, on_delta: Callable[[str, str], None] | None = None) -> dict[str, Any]:
     """One completion, as the assistant message the gateway sent.
 
     What a gateway adds for its own use (a reasoning trace, a refusal) is left
-    out: it is not part of the conversation and some gateways refuse it back.
+    out of the message: it is not part of the conversation and some gateways
+    refuse it back. With `on_delta` the answer is asked for as it forms, and
+    each piece is handed over as it arrives — "think" for the model's
+    reasoning, "say" for its answer — while what comes back is the same message.
     """
     base_url, key = endpoint(config, bot)
     try:
@@ -86,8 +95,16 @@ def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequen
     if not model:
         raise ModelError("MODEL_NOT_CONFIGURED", "这个 bot 没有指定模型。")
     params = bot.get("params") or {}
+
+    def ask(kept_params: Mapping[str, Any] | None, kept_force: str | None,
+            budget: str = "max_tokens") -> dict[str, Any]:
+        body = _payload(model, messages, tools, kept_params, kept_force, budget)
+        if on_delta is not None:
+            body["stream"] = True
+        return _post(url, key, body, timeout, on_delta)
+
     try:
-        value = _post(url, key, _payload(model, messages, tools, params, force), timeout)
+        value = ask(params, force)
     except ModelError as exc:
         if exc.code != "HTTP_400":
             raise
@@ -99,7 +116,7 @@ def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequen
         tries += [(None, None)] if params and force else []
         for kept_params, kept_force in tries:
             try:
-                value = _post(url, key, _payload(model, messages, tools, kept_params, kept_force), timeout)
+                value = ask(kept_params, kept_force)
                 break
             except ModelError as retry_exc:
                 if retry_exc.code != "HTTP_400":
@@ -108,20 +125,26 @@ def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequen
             # Nothing the model has to say was the trouble: the newest reasoning models count the room to answer
             # under another name, and refuse the one everyone else takes.
             try:
-                value = _post(url, key, _payload(model, messages, tools, params, force, "max_completion_tokens"), timeout)
+                value = ask(params, force, "max_completion_tokens")
             except ModelError as retry_exc:
                 if retry_exc.code != "HTTP_400":
                     raise
                 raise exc from None
-    choices = value.get("choices")
-    message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
-    if not isinstance(message, dict):
+    if _said_nothing(value) and _room(params) < ROOMIER_TOKENS:
+        # The newest reasoning models count their thinking inside the room to answer, and on a long matter spend all
+        # of it there: finished "length", not a word said (seen with the intake on glm-5.4, where a hand-over of a
+        # conversation read in full came to nothing). Asked again with more room it answers — up to what the judge and
+        # the outlets are shipped with. A gateway that will not give that much room keeps the first answer; anything
+        # else that goes wrong is the model's own trouble and is said as such.
+        try:
+            value = ask({**params, "max_tokens": ROOMIER_TOKENS}, force)
+        except ModelError as exc:
+            if exc.code != "HTTP_400":
+                raise
+    message = _message(value)
+    if message is None:
         raise ModelError("MODEL_BAD_RESPONSE", "模型没有返回消息。")
-    content = message.get("content")
-    if isinstance(content, list):
-        # Some gateways answer in parts; only the words are kept.
-        content = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
-    answer: dict[str, Any] = {"role": "assistant", "content": content if isinstance(content, str) else ""}
+    answer: dict[str, Any] = {"role": "assistant", "content": _words(message.get("content"))}
     calls = message.get("tool_calls")
     if isinstance(calls, list):
         parsed: list[dict[str, Any]] = []
@@ -138,6 +161,37 @@ def complete(config: Mapping[str, Any], bot: Mapping[str, Any], messages: Sequen
         if parsed:
             answer["tool_calls"] = parsed
     return answer
+
+
+def _message(value: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The assistant message in what the gateway sent, or None where it sent none."""
+    choices = value.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message") if isinstance(choice, dict) else None
+    return dict(message) if isinstance(message, dict) else None
+
+
+def _words(content: Any) -> str:
+    """What the message says, as one string: some gateways answer in parts, and only the words are kept."""
+    if isinstance(content, list):
+        return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return content if isinstance(content, str) else ""
+
+
+def _said_nothing(value: Mapping[str, Any]) -> bool:
+    """Whether the model came back with neither a word nor a call: it spent its whole room to answer on thinking."""
+    message = _message(value)
+    if message is None:
+        return False
+    return not _words(message.get("content")).strip() and not message.get("tool_calls")
+
+
+def _room(params: Mapping[str, Any] | None) -> int:
+    """The room to answer that the bot's parameters ask for; the module's own where they ask for none."""
+    try:
+        return int((params or {}).get("max_tokens") or ANSWER_TOKENS)
+    except (TypeError, ValueError):
+        return ANSWER_TOKENS
 
 
 def arguments(call: Mapping[str, Any]) -> dict[str, Any]:

@@ -7,7 +7,7 @@ the same reasoning, and the reasoning can be tested without a database.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 BEIJING = timezone(timedelta(hours=8))
 
@@ -278,6 +278,7 @@ def stage(item: dict[str, Any], item_links: list[dict[str, Any]], open_asks: lis
 def item_rows(
     item_list: list[dict[str, Any]], link_rows: list[dict[str, Any]], ask_rows: list[dict[str, Any]],
     turn_rows: list[dict[str, Any]], bots: list[dict[str, Any]], now: Any = None, alive: Callable[[Any], bool] | None = None,
+    closers: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     names = {bot["id"]: bot["name"] for bot in bots}
     live = [turn for turn in turn_rows if _live(turn, alive) and turn.get("item_number")]
@@ -307,7 +308,11 @@ def item_rows(
             "created_at": item.get("created_at"), "created_clock": clock(item.get("created_at"), now), "updated_at": item.get("updated_at"),
             "stage": stage(item, item_links, open_asks, names), "progress": progress,
             "ask": {"id": open_asks[0]["id"], "kind": open_asks[0].get("kind"), "bot": open_asks[0].get("bot_id")} if open_asks else None,
+            # Closed by the owner's own hand, as against closed by the flow with something to show for it.
+            "by_hand": bool(group_of(str(item.get("status"))) == CLOSED_GROUP and ((closers or {}).get(int(number or 0)) or {}).get("kind") == "owner"),
         })
+    # What the owner closed by hand sinks below what the flow closed; everything else keeps the order it came in.
+    rows.sort(key=lambda row: 1 if row["by_hand"] else 0)
     return rows
 
 

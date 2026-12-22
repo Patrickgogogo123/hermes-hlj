@@ -1,26 +1,39 @@
 #!/usr/bin/env python3
-"""Run one MCode turn for a bot: headless on the command line, or inside a pseudo terminal.
+"""Run one turn of a vendor's agent program for a bot: headless on the command line, or inside a pseudo terminal.
 
-Two ways a bot hands work to MCode. ``run_cli`` runs ``mcode exec`` with no
+Whose program a bot hands work to follows the vendor of the model it thinks
+with (``VENDORS``): Zhipu's GLM goes to ZCode, MiniMax goes to MCode.
+
+For MCode there are two ways. ``run_cli`` runs ``mcode exec`` with no
 interface and reads the one JSON line it prints; that is for reading files,
 running scripts and answering in words. ``run_tui`` starts the interactive
 ``mcode --computer-use`` interface in a pseudo terminal of its own, because
 computer use is only offered there, and reads the result the interface was
-asked to write into ``result.json``. Neither function raises: what went wrong
-comes back as a Chinese sentence a bot can act on.
+asked to write into ``result.json``.
+
+ZCode offers computer use in a plain prompt as well, so ``run_zcode`` runs one
+headless turn and needs no interface to be driven. The turn thinks with the
+bot's own model: ``zcode_model_config`` puts the bot's provider, model and key
+in the shape of ZCode's provider settings, and the run reads them from a
+private file that lives exactly as long as the turn.
+
+None of the functions raises: what went wrong comes back as a Chinese
+sentence a bot can act on.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import select
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Mapping, Sequence
 
 try:  # A pseudo terminal exists on POSIX only; elsewhere run_tui says it cannot be used.
     import fcntl
@@ -70,6 +83,11 @@ def _resolve_mcode(mcode_bin: str = "") -> str:
         if found:
             return found
     return shutil.which("mcode") or ""
+
+
+def has_mcode(mcode_bin: str = "") -> bool:
+    """Whether this machine has the mcode program a computer-use turn is run through."""
+    return bool(_resolve_mcode(mcode_bin))
 
 
 def _parse_result(text: str) -> dict[str, Any] | None:
@@ -130,6 +148,285 @@ def run_cli(task: str, workdir: str | Path, timeout: int = DEFAULT_CLI_TIMEOUT, 
     if stderr:
         result["stderr"] = stderr
     return result
+
+
+# ------------------------------------------------------------ whose program does the looking, by the vendor of the model
+
+# 一个 bot 用哪家的模型，看屏幕、点窗口就交给那家的程序：智谱 GLM 交给 ZCode，MiniMax 交给 mcode。
+# providers 是这家模型在本仓库里的名字；hosts 是它的接口地址里认得出的域名——自己起过别的名字的别名也认得出来。
+VENDORS: tuple[dict[str, Any], ...] = (
+    {"id": "zcode", "program": "zcode", "providers": ("zhipu", "bigmodel", "bigmodel-api", "zai"), "hosts": ("bigmodel.cn", "z.ai")},
+    {"id": "mcode", "program": "mcode", "providers": ("minimax",), "hosts": ("minimaxi.com", "minimax.io", "minimax.chat")},
+)
+VENDOR_IDS = frozenset(str(vendor["id"]) for vendor in VENDORS)
+VENDOR_OFF = "面板里把 HLJ_COMPUTER_USE_VENDOR 设成了 off：这个 bot 不交给任何程序去看屏幕、点窗口。"
+# 桌面版 ZCode 自带的命令行：没有单独装 zcode 命令时，找一个能启动它的 Node 直接跑它；机器上一个 Node 都没有时，
+# 桌面版自己的程序就是那个 Node——带上 ELECTRON_RUN_AS_NODE=1 它就按 Node 跑，ZCode 自己找不到 Node 时也是这么退的。
+ZCODE_CJS = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"
+ZCODE_BINARY = "/Applications/ZCode.app/Contents/MacOS/ZCode"
+ZCODE_SCRIPTS = (".cjs", ".js", ".mjs")
+ZCODE_MISSING = ("这个 bot 用的是智谱 GLM，看屏幕、点窗口要交给 ZCode，可这台机器上没找到 ZCode 命令："
+                 "装 ZCode 桌面版（/Applications/ZCode.app），或把 zcode 命令加进 PATH，或在面板里把 HLJ_ZCODE_BIN 指到它。")
+# ZCode 的 computer use 不只在它的终端界面里才有：一条无界面的 prompt 同样带着它。所以没有界面要驱动——
+# 任务就是一条 prompt，程序退出这一轮就结束，它最后回答的那句就是答复；结果照旧写进 result.json，截图跟着它回来。
+ZCODE_CLOSING = (
+    "\n\n【收尾要求】事情做完后，把结果写成一个 JSON 对象存到 {result}，例如 "
+    "{{\"summary\": \"看到了什么\", \"screenshots\": [\"截图文件的绝对路径\"]}}；写完之后只回复 DONE。"
+)
+# 交给 ZCode 的那一轮用的是 bot 自己的模型：它的服务商、模型、密钥按 ZCode 服务商配置的写法现写成一份文件，
+# 由 ZCODE_PERSONAL_PROVIDER_CONFIG_FILE 指给这一轮，跑完就删。不沿用 ZCode 自己那一份，那里面是别的模型。
+ZCODE_PROVIDER = "hlj-bot"
+ZCODE_CONFIG_ENV = "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"
+# 不经包装脚本、直接跑桌面版自带的命令行时，ZCode 自己找不到内置服务商配置，会立刻退出：把这个位置补给它。
+ZCODE_BUILTIN_ENV = "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"
+ZCODE_BUILTIN_CONFIG = "/Applications/ZCode.app/Contents/Resources/config/provider/zcode-builtin.json"
+_zcode_probed: dict[tuple[str, ...], bool] = {}
+
+
+def vendor_for(provider: str = "", providers: Mapping[str, Any] | None = None) -> str:
+    """Whose program looks at the screen for a model's provider: "zcode" for Zhipu's GLM, "mcode" for MiniMax's;
+    "" for any other — no program is registered for it, so there is nothing to drive."""
+    name = str(provider or "").strip().lower()
+    spec = providers.get(name) if isinstance(providers, dict) else None
+    url = str(spec.get("base_url") or "").lower() if isinstance(spec, dict) else ""
+    for vendor in VENDORS:
+        if name in vendor["providers"] or any(host in url for host in vendor["hosts"]):
+            return str(vendor["id"])
+    return ""
+
+
+def _zcode_argv(program: str, node_bin: str = "") -> list[str]:
+    """How the ZCode command line is started: the program itself, or — when it is a script — that script run by a Node."""
+    program = str(program or "").strip()
+    if not program:
+        return []
+    if not program.lower().endswith(ZCODE_SCRIPTS):
+        return [program]
+    for node in (str(node_bin or "").strip(), shutil.which("node") or ""):
+        if node and Path(node).expanduser().is_file():
+            return [node, program]
+    return []
+
+
+def _zcode_nodes(node_bin: str) -> list[str]:
+    """Every Node that might start the ZCode CLI, the one named first: then the one on PATH, then where a Node is usually installed."""
+    roots = (Path.home() / ".local" / "share" / "zcode-node", Path("/opt/homebrew"), Path("/usr/local"))
+    return [str(node_bin or "").strip(), shutil.which("node") or "", *(str(root / "bin" / "node") for root in roots)]
+
+
+def _zcode_starts(how: Sequence[str]) -> bool:
+    """Whether this way of running a script can start the ZCode CLI, asked of each way once: zcode.cjs uses built-ins of its
+    own era (node:sqlite). `how` is a Node, or the desktop app's program with what makes it a Node in front of it."""
+    known = _zcode_probed.get(tuple(how))
+    if known is None:
+        try:
+            known = subprocess.run([*how, ZCODE_CJS, "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            known = False
+        _zcode_probed[tuple(how)] = known
+    return known
+
+
+def _zcode_ways(node_bin: str) -> list[list[str]]:
+    """Every way the command line inside the desktop app may be run, the one named first: by a Node on this machine, then by
+    the desktop app's own program."""
+    return [[node] for node in _zcode_nodes(node_bin)] + [["/usr/bin/env", "ELECTRON_RUN_AS_NODE=1", ZCODE_BINARY]]
+
+
+def _zcode_pinned(program: str) -> bool:
+    """Whether a launcher script brings its own provider settings and would set aside the ones a run is started with:
+    a shell wrapper that assigns ZCODE_PERSONAL_PROVIDER_CONFIG_FILE does. A turn that is to think with a bot's own
+    model must not go through it."""
+    try:
+        with Path(program).open("rb") as handle:
+            head = handle.read(65536)
+    except OSError:
+        return False
+    first = head.split(b"\n", 1)[0]
+    if not (first.startswith(b"#!") and b"sh" in first):
+        return False
+    return f"{ZCODE_CONFIG_ENV}=".encode() in head
+
+
+def zcode_command(zcode_bin: str = "", node_bin: str = "", bound: bool = False) -> list[str]:
+    """The command that starts the ZCode CLI: what was named (HLJ_ZCODE_BIN), then PATH, then the command line inside the
+    desktop app, run by the first way that can start it. Empty when there is none on this machine. With `bound` — the
+    run is given a model of its own — a launcher that pins its own provider settings is passed over."""
+    named = str(zcode_bin or "").strip() or str(os.environ.get("HLJ_ZCODE_BIN") or "").strip()
+    if named:
+        place = Path(named).expanduser()
+        program = str(place) if place.is_file() else shutil.which(named) or ""
+        if not program or not (bound and _zcode_pinned(program)):
+            return _zcode_argv(program, node_bin)
+    found = shutil.which("zcode")
+    if found and not (bound and _zcode_pinned(found)):
+        return [found]
+    if not Path(ZCODE_CJS).is_file():
+        return []
+    for how in _zcode_ways(node_bin):
+        # What is not an assignment ("NAME=value") is a program, and has to be there.
+        if all(part and Path(part).expanduser().is_file() for part in how if "=" not in part) and _zcode_starts(how):
+            return [*how, ZCODE_CJS]
+    return []
+
+
+def _end(process: "subprocess.Popen[str]") -> None:
+    """End a run that has run out of time, with everything it started: its process group first, then the process itself."""
+    try:
+        if _posix() and hasattr(os, "killpg"):
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except OSError:
+        pass
+    try:
+        process.communicate(timeout=10)
+    except Exception:  # noqa: BLE001 - a run being ended must not take the turn down with it whatever it leaves behind
+        pass
+
+
+def zcode_model_config(model: str, base_url: str, key: str, name: str = "HLJ bot model") -> dict[str, Any]:
+    """ZCode's provider settings for a turn that thinks with a bot's own `model`: answering as an OpenAI-compatible chat
+    completion at `base_url`, with the bot's `key`, selected by default. The model is declared able to take pictures:
+    ZCode's own rules take them from every glm-5 model, and would drop each screenshot before it reached the model."""
+    return {
+        "schemaVersion": 1,
+        "config": {
+            "providerConfigRules": {"providerRules": [{
+                "providerId": ZCODE_PROVIDER, "providerName": name,
+                "config": {
+                    "group": "standard-personal",
+                    "access": {"type": "api-key", "apiKey": key},
+                    "api": {"type": "openai-chat-completions", "baseUrl": base_url},
+                    "personalModelIds": [model],
+                },
+            }]},
+            "modelConfigRules": {
+                "providerModelRules": [{
+                    "providerId": ZCODE_PROVIDER, "modelId": model,
+                    "config": {"enabled": True, "properties": {"inputFormat": {"supportsImage": True}}},
+                }],
+                "manualProviderModelRules": [],
+            },
+            "defaultModelSelection": {"providerId": ZCODE_PROVIDER, "modelId": model},
+        },
+    }
+
+
+@contextlib.contextmanager
+def _zcode_config_file(config: Mapping[str, Any] | None) -> Iterator[str | None]:
+    """The file a run reads ZCode's provider settings from: `config` as written for this run alone, in a private place
+    — it holds a key. The path; "" when no model is bound; None when the file could not be written. The file is gone
+    when the run is over, however it ended."""
+    if not config:
+        yield ""
+        return
+    path = ""
+    try:
+        handle, path = tempfile.mkstemp(prefix="hlj-zcode-", suffix=".json")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(config, stream, ensure_ascii=False)
+    except (OSError, TypeError, ValueError):
+        # A file that was made but not filled is not left behind either.
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        yield None
+        return
+    try:
+        yield path
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _zcode_start_env(env: Mapping[str, str] | None, config_file: str) -> dict[str, str] | None:
+    """What the ZCode CLI is started with: `env` as given — the parent's own settings when None — and, for a run bound
+    to a model, that model's provider settings in place of whatever the CLI would otherwise read, beside the desktop
+    app's built-in providers, which it cannot find by itself when it is run without its wrapper."""
+    if not config_file:
+        return dict(env) if env is not None else None
+    start = dict(os.environ if env is None else env)
+    start[ZCODE_CONFIG_ENV] = config_file
+    if not str(start.get(ZCODE_BUILTIN_ENV) or "").strip() and Path(ZCODE_BUILTIN_CONFIG).is_file():
+        start[ZCODE_BUILTIN_ENV] = ZCODE_BUILTIN_CONFIG
+    return start
+
+
+def _zcode_turn(argv: Sequence[str], env: Mapping[str, str] | None, seconds: int, result_file: Path,
+                closing: bool) -> dict[str, Any]:
+    """The run itself: the ZCode CLI started with `argv` and `env`, waited on for `seconds`, and what it left behind."""
+    try:
+        process = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=dict(env) if env is not None else None, start_new_session=_posix(),
+        )
+    except OSError as exc:
+        return {"ok": False, "error": f"ZCode 没能启动：{type(exc).__name__}。", "state": ""}
+    start = _clock()
+    try:
+        out, err = process.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        _end(process)
+        return {"ok": False, "error": f"ZCode 超过 {seconds} 秒没有返回。", "state": "timeout", "seconds": round(_clock() - start, 1)}
+    except Exception as exc:  # a run that breaks must not take the turn down with it
+        _end(process)
+        return {"ok": False, "error": f"ZCode 运行出错：{type(exc).__name__}。", "state": ""}
+    elapsed = round(_clock() - start, 1)
+    answer = str(out or "").strip()
+    if process.returncode != 0:
+        failed: dict[str, Any] = {"ok": False, "error": f"ZCode 退出码为 {process.returncode}，没有跑出结果。", "state": "exited", "seconds": elapsed}
+        if str(err or "").strip():
+            failed["stderr"] = _tail(err)
+        return failed
+    value: Any = None
+    if closing and result_file.exists():
+        try:
+            value = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return {"ok": False, "error": "result.json 写出来了，但读不出有效的 JSON。", "state": "done", "seconds": elapsed}
+    elif not answer:
+        return {"ok": False, "error": "ZCode 没有写出 result.json，也没有回答。" if closing else "ZCode 没有回答。", "state": "exited", "seconds": elapsed}
+    return {"ok": True, "state": "done", "result": value, "text": answer, "seconds": elapsed}
+
+
+def run_zcode(task: str, workdir: str | Path, timeout: int = DEFAULT_TUI_TIMEOUT, command: Sequence[str] = (),
+              env: Mapping[str, str] | None = None, closing: bool = True,
+              model_config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Run one headless ZCode turn in workdir and bring back what it wrote to result.json, and its last words.
+
+    The turn is one prompt with computer use at its disposal; the run is over when the program exits, or when time
+    runs out — then it is ended with everything it started, so no helper of its own is left behind. What comes
+    back is the content of result.json (`result`, None when it wrote none) beside the answer it printed (`text`).
+    With `closing` off — a task that is answered in words — nothing is asked of the end of the turn, and only the
+    answer comes back. A run that exits with anything but zero, or writes a result.json that is not JSON, comes
+    back as ok False with the reason in Chinese. `env`, when given, is the whole of what the program is started with.
+    `model_config`, when given, is ZCode's provider settings for this turn alone (see `zcode_model_config`): they
+    are written to a private file and named to the CLI in place of whatever provider settings it would otherwise read.
+    """
+    argv = [str(part) for part in command if str(part).strip()]
+    if not argv:
+        return {"ok": False, "error": ZCODE_MISSING, "state": "missing"}
+    seconds = _clamp(timeout, DEFAULT_TUI_TIMEOUT)
+    work = Path(workdir).expanduser()
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        result_file = work / "result.json"
+        # A result left from an earlier run in the same folder must not be read as this run's answer.
+        if result_file.exists():
+            result_file.unlink()
+    except OSError as exc:
+        return {"ok": False, "error": f"工作目录建不了：{type(exc).__name__}。", "state": "error"}
+    prompt = str(task or "") + (ZCODE_CLOSING.format(result=str(result_file)) if closing else "")
+    argv += ["--cwd", str(work), "--mode", "yolo", "--prompt", prompt]
+    with _zcode_config_file(model_config) as config_file:
+        if config_file is None:
+            return {"ok": False, "error": "ZCode 的模型配置写不出来，这一轮没有跑。", "state": "error"}
+        return _zcode_turn(argv, _zcode_start_env(env, config_file), seconds, result_file, closing)
 
 
 # ------------------------------------------------------------ the computer-use interface in a pseudo terminal

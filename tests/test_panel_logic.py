@@ -14,6 +14,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugins" / "hlj-team"))
 
+# The page is one script; the tests that run it need an engine, wherever this machine keeps it.
+try:
+    from .page_check import node_binary  # type: ignore[no-redef]
+except ImportError:  # the tests run as loose modules: `python3 -m unittest discover -s tests`
+    from page_check import node_binary
+
 from panel_page import PAGE  # noqa: E402
 
 # The team as it stood before there were ways out, and the team as it ships: the judge over the fixer and the three ways out.
@@ -95,7 +101,8 @@ LIST = {
 
 class LayoutTests(unittest.TestCase):
     def run_logic(self, flow: dict, extra: str) -> dict:
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
         roles = {**ROLES, **{node["id"]: node["role"] for node in flow["nodes"] if node.get("role")}}
         check = (
@@ -106,7 +113,7 @@ class LayoutTests(unittest.TestCase):
             + "\nconst out=(" + extra + ");"
             "process.stdout.write(JSON.stringify(out));\n"
         )
-        done = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -148,6 +155,32 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(plan["w"], 960)
         self.assertEqual(plan["h"], plan["bands"][2]["top"] + plan["bands"][2]["height"] + 24)
         self.assertFalse(any(card.get("placed") for card in pos.values()))
+
+    def test_the_watch_card_hangs_beside_the_intake_and_moves_no_bot(self) -> None:
+        plan = self.places(shipped())
+        pos = plan["pos"]
+        # The watch is a card of the intake's band, a card's gap to the left of the first intake and on its row: nothing moves to make room for it.
+        self.assertEqual((pos["monitor"]["x"] + 236 + 28, pos["monitor"]["y"]), (pos["m4"]["x"], pos["m4"]["y"]))
+        self.assertEqual((pos["m4"]["x"], pos["glm54"]["x"]), (pos["ds"]["x"], pos["ds"]["x"]))
+        self.assertEqual(plan["feed"], "m4")
+        self.assertGreaterEqual(pos["monitor"]["x"], 16)
+        self.assertEqual(plan["bands"][0]["height"], 14 * 2 + 184)
+        # An intake the owner put somewhere keeps its watch beside it.
+        moved = self.places(shipped(), placed={"m4": (600, 60)})
+        self.assertEqual((moved["pos"]["monitor"]["x"], moved["pos"]["monitor"]["y"]), (moved["pos"]["m4"]["x"] - 236 - 28, moved["pos"]["m4"]["y"]))
+        self.assertEqual((moved["pos"]["m4"]["x"], moved["pos"]["m4"]["y"]), (600, 60))
+        # With no room on the left of a full row, the watch stands on the right of the intakes, on the canvas, and feeds the one next to it.
+        full = self.places({"version": 0, "nodes": [{"id": "a", "role": "intake"}, {"id": "b", "role": "intake"}], "edges": []}, room=700)
+        self.assertEqual((full["pos"]["a"]["x"], full["pos"]["b"]["x"]), (100, 364))
+        self.assertEqual((full["pos"]["monitor"]["x"], full["pos"]["monitor"]["y"]), (364 + 236 + 28, 18 + 14))
+        self.assertEqual(full["feed"], "b")
+        self.assertEqual(full["w"], 880)
+        # With no intake at all the band is still there for the watch alone, centred like a single card, and the band below starts under it.
+        alone = self.places({"version": 0, "nodes": [{"id": "qwen", "role": "locator"}], "edges": []}, room=700)
+        self.assertEqual([band["label"] for band in alone["bands"]], ["采集 · 分发", "定位"])
+        self.assertEqual(alone["bands"][1]["top"], 18 + 14 * 2 + 184 + 58)
+        self.assertEqual((alone["pos"]["monitor"]["x"], alone["pos"]["monitor"]["y"]), (alone["pos"]["qwen"]["x"], 18 + 14))
+        self.assertEqual(alone["feed"], "")
 
     def test_no_two_cards_overlap_whatever_is_drawn(self) -> None:
         flows = [
@@ -201,7 +234,8 @@ class LayoutTests(unittest.TestCase):
 
 class LinkRuleTests(unittest.TestCase):
     def why(self, edges: list[tuple[str, str]], start: str, end: str, nodes: list[str] = TEAM) -> str:
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
         roles = {**ROLES, "m42": "intake", "kimi": "judge"}
         cards = [{"id": bot_id, **({"role": "outlet", "outlet": OUTLETS[bot_id]} if bot_id in OUTLETS else {})} for bot_id in nodes]
@@ -212,7 +246,7 @@ class LinkRuleTests(unittest.TestCase):
             + page_logic()
             + "\nprocess.stdout.write(canLink(" + json.dumps(start) + "," + json.dumps(end) + "));\n"
         )
-        done = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
@@ -244,7 +278,8 @@ class OutletCardTests(unittest.TestCase):
     """What the page says of a way out, from what the panel answers: its card, and how work goes down a flow that has ways out."""
 
     def run_page(self, flow: dict, extra: str, outlets: list[dict] | None = None, bots: list[dict] | None = None) -> dict:
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
         check = (
             "const S={flow:" + json.dumps(flow) + ",flowLib:[],flowOutlets:" + json.dumps(outlets or []) + ",bots:" + json.dumps(bots or []) + ",sel:null,editing:false};"
@@ -255,7 +290,7 @@ class OutletCardTests(unittest.TestCase):
             + "\nconst out=(" + extra + ");"
             "process.stdout.write(JSON.stringify(out));\n"
         )
-        done = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -355,7 +390,8 @@ class PickTests(unittest.TestCase):
     """The picker as the settings dialog uses it: GLM 5.4's dialog, with glm-5.3-flash in the box and the zhipu provider chosen."""
 
     def pick(self, steps: str, current: str = "glm-5.3-flash", editable: bool = True, answer: dict = LIST, maker: str = "zhipu") -> dict:
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
         check = (
             "const S={settings:{id:'glm54'}};"
@@ -367,7 +403,7 @@ class PickTests(unittest.TestCase):
             + steps + "\n"
             "process.stdout.write(JSON.stringify({vendor:S.pick.vendor,model:S.pick.model,params:S.pick.params,provider:els['set-provider'].value,box:els['set-model'].value,html:els['set-pick'].innerHTML}));\n"
         )
-        done = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -465,7 +501,8 @@ class ChatAndGitlabTests(unittest.TestCase):
                      "account": "zhangsan", "repo_root": "/srv/hlj/repos", "default_root": "/home/hlj/.hlj/repos", "repos": 12}
 
     def run_chat(self, answers: dict, steps: str, demo: bool = False) -> dict:
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
         harness = "\n".join([
             "let demo=" + json.dumps(demo) + ";",
@@ -505,16 +542,17 @@ class ChatAndGitlabTests(unittest.TestCase):
             steps,
             "})().catch(e=>{process.stdout.write(JSON.stringify({error:String((e&&e.stack)||e)}));});",
         ])
-        done = subprocess.run(["node", "-"], input=harness, text=True, capture_output=True)
+        done = subprocess.run([engine, "-"], input=harness, text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         out = json.loads(done.stdout)
         self.assertNotIn("error", out, out.get("error"))
         return out
 
     def test_the_page_opens_on_the_main_chat_and_shows_the_panel_s_record(self) -> None:
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
-        done = subprocess.run(["node", "-"], input=state_view() + "\nprocess.stdout.write(JSON.stringify([S.view,Object.keys(S).includes('focus')]));\n", text=True, capture_output=True)
+        done = subprocess.run([engine, "-"], input=state_view() + "\nprocess.stdout.write(JSON.stringify([S.view,Object.keys(S).includes('focus')]));\n", text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         # 两栏并排是出厂的样子：左边主聊天，右边流程图；没有别的排法可选。
         self.assertEqual(json.loads(done.stdout), ["flow", False])
@@ -616,7 +654,8 @@ class ChatAndGitlabTests(unittest.TestCase):
         self.assertEqual((out["c"]["split"], out["c"]["saved"]), (28, "28"))
 
     def test_the_colours_follow_the_system_until_the_owner_picks_one(self) -> None:
-        if not shutil.which("node"):
+        engine = node_binary()
+        if not engine:
             self.skipTest("node is not installed")
         check = "\n".join([
             "const els={};const $=s=>els[String(s).slice(1)]||(els[String(s).slice(1)]={innerHTML:'',attrs:{},setAttribute(k,v){this.attrs[k]=v;}});",
@@ -630,7 +669,7 @@ class ChatAndGitlabTests(unittest.TestCase):
             "theme.mode='dark';applyTheme();const d={theme:document.documentElement.dataset.theme};",
             "process.stdout.write(JSON.stringify({a,b,c,d}));",
         ])
-        done = subprocess.run(["node", "-"], input=check, text=True, capture_output=True)
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         out = json.loads(done.stdout)
         # 跟系统：系统是浅色就是浅色，系统换成深色，页面跟着换；自己挑了哪一档，就不再跟系统变。
@@ -989,6 +1028,358 @@ class ChatAndGitlabTests(unittest.TestCase):
         self.assertEqual(out["after"], 0)
         self.assertEqual(out["before"], 2)
         self.assertEqual(out["afterGets"], 2)
+
+
+class IntakePatrolTests(unittest.TestCase):
+    """The watch on the feedback groups as the flow shows it: a card of its own beside the intake, a dotted line from it to the intake, and the dialog behind it."""
+
+    BOTS = [
+        {"id": "m4", "name": "采集", "role": "intake", "model": "glm-5.3-flash", "status": "idle", "has_key": True},
+        {"id": "glm", "name": "GLM", "role": "locator", "model": "glm-5.3-flash", "status": "idle", "has_key": True},
+    ]
+    SCRIPT = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+
+    def run_in_node(self, check: str) -> str:
+        engine = node_binary()
+        if not engine:
+            self.skipTest("node is not installed")
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def run_cards(self, monitor: object) -> dict:
+        check = (
+            "const S={bots:" + json.dumps(self.BOTS) + ",dialogs:{},sel:null,editing:false,flow:{nodes:[],edges:[]},flowLib:[],flowOutlets:[],monitor:" + json.dumps(monitor) + "};"
+            "const botById=id=>S.bots.find(b=>b.id===id)||null;"
+            "const api=async()=>({ok:false}),status=()=>{},$=()=>null,tick=async()=>{},plain=s=>s,icon=name=>'<i class=\"i-'+name+'\"></i>',avatar=()=>'',thumb=()=>'',flowNode=()=>null;" + ESC
+            + "const ROLE={intake:'采集',locator:'定位'},TYPE_LABEL={debug:'排障'},STATE={working:'正在回复',waiting:'等裁定',ruled:'已裁定',idle:'空闲',failed:'上一轮没完成'};"
+            + card_logic()
+            + "\nconst out={watch:watchHtml({x:10,y:20}),none:watchHtml(null),intake:nodeHtml(S.bots[0],{x:1,y:1}),locator:nodeHtml(S.bots[1],{x:1,y:1}),"
+              "state:nodeState(S.bots[0]),busy:nodeState(Object.assign({},S.bots[0],{status:'working'})),nokey:nodeState(Object.assign({},S.bots[0],{has_key:false}))};"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        return json.loads(self.run_in_node(check))
+
+    def run_wires(self, monitor: object, rects: dict, editing: bool = False, feed: str = "m4") -> str:
+        script = self.SCRIPT
+        a, b = script.index("function wave(x1,y1,x2,y2){"), script.index("function stepHtml(s){")
+        check = (
+            "const S={flow:{nodes:[],edges:[]},flowLib:[],editing:" + json.dumps(editing) + ",flowFeed:" + json.dumps(feed) + ",monitor:" + json.dumps(monitor) + "};"
+            "const botById=id=>({id,role:'locator',status:'idle'});"
+            "const api=async()=>({ok:false}),status=()=>{},tick=async()=>{},nameOf=id=>id;"
+            + ESC + page_logic() + "\n" + script[a:b]
+            + "\nconst nodes=" + json.dumps([{"dataset": {"watch": "monitor"}, **rects["monitor"]}, {"dataset": {"bot": "m4"}, **rects["m4"]}]) + ";"
+            "const svg={setAttribute(){},innerHTML:''};"
+            "const $=sel=>sel==='#canvas'?{offsetWidth:960,offsetHeight:600,querySelectorAll:()=>nodes}:sel==='#pipes'?svg:null;"
+            "drawPipes();process.stdout.write(svg.innerHTML);\n"
+        )
+        return self.run_in_node(check)
+
+    BESIDE = {"monitor": {"offsetLeft": 16, "offsetTop": 32, "offsetWidth": 236, "offsetHeight": 184}, "m4": {"offsetLeft": 280, "offsetTop": 32, "offsetWidth": 236, "offsetHeight": 184}}
+
+    def test_the_watch_is_a_card_beside_the_intake_and_the_intake_no_longer_speaks_for_it(self) -> None:
+        out = self.run_cards({"groups": ["狸猫"], "interval": 20, "running": False, "last": {"ok": True, "at": "16:47", "new": [], "made": []}})
+        card = out["watch"]
+        self.assertTrue(card.startswith('<button type="button" class="node watch idle" data-act="monitor" data-watch="monitor" style="left:10px;top:20px"'))
+        self.assertNotIn("data-bot=", card)
+        self.assertIn('<span class="node-name">巡检</span><span class="node-role">盯反馈群</span>', card)
+        self.assertIn("盯着 1 个群", card)
+        self.assertIn("上次巡检 16:47 · 新消息 0 · 交给采集 0 条", card)
+        self.assertIn("<b>盯着</b>：狸猫", card)
+        self.assertIn('<span class="mono">每 20 分钟</span><span class="node-more">打开监控', card)
+        self.assertEqual(out["none"], "")
+        # The intake's card is about the intake again: its state is its own, whoever is watching the groups.
+        self.assertNotIn("巡检", out["intake"])
+        self.assertNotIn("node-patrol", out["intake"])
+        self.assertEqual(out["state"], {"cls": "idle", "label": "空闲"})
+        self.assertEqual(out["busy"]["label"], "正在回复")
+        self.assertEqual(out["nokey"]["label"], "缺密钥")
+
+    def test_while_a_round_is_on_the_watch_says_which_step_it_is_at(self) -> None:
+        card = self.run_cards({"groups": ["狸猫", "门店新系统-反馈群"], "interval": 20, "running": True, "stage": "让模型读聊天列表…", "last": {}})["watch"]
+        self.assertIn('class="node watch working"', card)
+        self.assertIn('<span class="patrol on"><i></i>巡检中… 让模型读聊天列表…</span>', card)
+        self.assertIn("<i></i>巡检中</span>", card)
+        self.assertIn("<b>盯着</b>：狸猫、门店新系统-反馈群", card)
+
+    def test_a_failed_round_and_no_groups_at_all_are_said_in_words(self) -> None:
+        failed = self.run_cards({"groups": ["狸猫"], "interval": 20, "running": False, "last": {"ok": False, "error": "截屏没有成功。"}})["watch"]
+        self.assertIn('class="node watch failed"', failed)
+        self.assertIn('<span class="patrol bad">上一轮巡检失败：截屏没有成功。</span>', failed)
+        self.assertIn("<i></i>上一轮失败</span>", failed)
+        # Nothing watched yet: the rhythm it would keep, and that it is off until a group is named.
+        fresh = self.run_cards({"groups": ["狸猫"], "interval": 20, "running": False, "last": {}})["watch"]
+        self.assertIn("每 20 分钟看一遍聊天列表", fresh)
+        none = self.run_cards({"groups": [], "interval": 20, "running": False, "last": {}})["watch"]
+        self.assertIn('class="node watch nokey"', none)
+        self.assertIn("巡检停用：没配监控的群", none)
+        self.assertIn("还没有配置要盯的群。", none)
+        self.assertIn("<i></i>没配群</span>", none)
+
+    def test_a_group_is_kept_as_it_is_named_not_as_markup(self) -> None:
+        card = self.run_cards({"groups": ["<b>群</b>"], "interval": 20, "running": False, "last": {"ok": True, "at": "09:05", "new": [{"group": "<b>群</b>"}], "made": [3]}})["watch"]
+        self.assertIn("<b>盯着</b>：&lt;b&gt;群&lt;/b&gt;", card)
+        self.assertNotIn("<b>群</b>", card)
+        self.assertIn("上次巡检 09:05 · 新消息 1 · 交给采集 1 条", card)
+
+    def test_a_dotted_line_runs_from_the_watch_to_the_intake_and_lights_up_while_a_round_is_on(self) -> None:
+        idle = self.run_wires({"running": False, "stage": "", "groups": ["狸猫"]}, self.BESIDE)
+        self.assertEqual(idle, '<path class="pipe feed" d="M252.0 124.0 C266.0 124.0 266.0 124.0 280.0 124.0"/><circle class="port" cx="280.0" cy="124.0" r="3.5"/>')
+        live = self.run_wires({"running": True, "stage": "截屏…", "groups": ["狸猫"]}, self.BESIDE)
+        self.assertEqual(live, '<path class="pipe feed live" d="M252.0 124.0 C266.0 124.0 266.0 124.0 280.0 124.0"/><circle class="port live" cx="280.0" cy="124.0" r="3.5"/><path class="pour" d="M252.0 124.0 C266.0 124.0 266.0 124.0 280.0 124.0"/>')
+        # From whichever side the intake stands, and the long way round when it is not beside it.
+        other = self.run_wires({"running": False}, {"monitor": self.BESIDE["m4"], "m4": self.BESIDE["monitor"]})
+        self.assertEqual(other, '<path class="pipe feed" d="M280.0 124.0 C266.0 124.0 266.0 124.0 252.0 124.0"/><circle class="port" cx="252.0" cy="124.0" r="3.5"/>')
+        apart = self.run_wires({"running": False}, {"monitor": self.BESIDE["monitor"], "m4": {"offsetLeft": 100, "offsetTop": 400, "offsetWidth": 236, "offsetHeight": 184}})
+        self.assertTrue(apart.startswith('<path class="pipe feed" d="M134.0 216.0 '), apart)
+        # Not while the flow is being edited, and not when there is no intake to feed.
+        self.assertEqual(self.run_wires({"running": True}, self.BESIDE, editing=True), "")
+        self.assertEqual(self.run_wires({"running": True}, self.BESIDE, feed=""), "")
+
+    def test_the_watch_opens_its_dialog_and_cannot_be_dragged_like_a_bot(self) -> None:
+        script = self.SCRIPT
+        self.assertNotIn('<button id="monitor"', PAGE)
+        self.assertIn('data-act="monitor" data-watch="monitor"', script)
+        self.assertIn("if(!card||card.dataset.watch)return;", script)
+        self.assertIn("out[el.dataset.bot||el.dataset.watch]", script)
+        self.assertIn("watchKey()]);", script)
+        self.assertIn("S.flowFeed=plan.feed||'';", script)
+        self.assertIn("<h2 id=\"monitor-title\">巡检</h2>", script)
+        self.assertIn("左边的「巡检」", script)
+        self.assertNotIn("patrolHtml", script)
+        self.assertNotIn("node-patrol", PAGE)
+        self.assertIn("eye:'<path", script)
+        style = re.search(r"<style>(.*?)</style>", PAGE, re.S).group(1)
+        self.assertIn(".pipe.feed{stroke-dasharray:3 6}", style)
+        self.assertIn(".patrol.on i{display:inline-block;width:7px;height:7px;", style)
+
+    def test_the_watch_dialog_looks_every_thirty_seconds_and_quickens_only_while_a_round_is_on(self) -> None:
+        script = self.SCRIPT
+        self.assertIn("const MONITOR_POLL_MS=30000,MONITOR_LIVE_MS=2000;", script)
+        self.assertIn("S.monitorPoll=setTimeout(monitorPoll,MONITOR_POLL_MS);", script)
+        self.assertIn("setTimeout(monitorPoll,running?MONITOR_LIVE_MS:MONITOR_POLL_MS)", script)
+        # Open, the dialog follows the page's own every-second look at the panel: a round is seen as it happens, for no extra asking.
+        self.assertIn("if(open&&S.monitor)renderMonitorLive(S.monitor);", script)
+        # A round by hand is looked at again the moment it ends, and closing the dialog ends the looking.
+        self.assertIn("clearTimeout(S.monitorPoll);await monitorPoll();", script)
+        self.assertIn("if(S.monitorPoll)clearTimeout(S.monitorPoll);", script)
+
+    def test_the_watch_dialog_shows_the_round_as_a_terminal_and_never_a_picture(self) -> None:
+        script = self.SCRIPT
+        # The screen is looked at and let go: no picture is asked for, and none is kept to ask for.
+        for absent in ("monitor-shot", "/api/monitor/shot", "d.shot", '<img class="monitor'):
+            self.assertNotIn(absent, PAGE)
+        self.assertIn('<button type="button" class="button" data-act="monitor-round">立即巡检</button><button type="button" class="icon-button" data-act="close" aria-label="关闭">', script)
+        style = re.search(r"<style>(.*?)</style>", PAGE, re.S).group(1)
+        self.assertIn(".term-body.busy::after{content:'▍';", style)
+        a, b = script.index("const TERM_MARK="), script.index("async function monitorPoll(){")
+        check = (
+            ESC
+            + "const out=(()=>{"
+            "const make=()=>({children:[],className:'',dataset:{},textContent:'',scrollTop:0,scrollHeight:600,clientHeight:200,innerHTML:'',flags:null,"
+            "classList:{toggle(k,v){const f=this.owner.flags=this.owner.flags||{};if(v)f[k]=1;else delete f[k];},owner:null},"
+            "appendChild(c){this.children.push(c);c.parent=this;},remove(){this.parent.children=this.parent.children.filter(x=>x!==this);}});"
+            "const live=make(),body=make(),overlay={hidden:false,innerHTML:''};body.classList.owner=body;"
+            "const els={'#monitor-live':live,'#monitor-term-body':body,'#overlay':overlay};"
+            "const $=sel=>els[sel]||null;const S={},document={createElement:()=>make()};\n" + script[a:b] + "\n"
+            "const base={interval:20,model:'glm-5.3-flash',history:[]};"
+            "renderMonitorLive(Object.assign({running:false,log:[]},base));"
+            "const idle={rows:body.children.map(c=>c.className+'|'+c.textContent),html:live.innerHTML,busy:!!(body.flags&&body.flags.busy)};"
+            "const log=[{t:'18:04:03',kind:'stage',text:'截屏…'},{t:'18:04:04',kind:'line',text:'截到屏幕 3024×1964'},{t:'18:04:04',kind:'think',text:'Looking'}];"
+            "const on={running:true,stage:'让模型读聊天列表…'};"
+            "body.scrollTop=0;"
+            "renderMonitorLive(Object.assign({log:log.slice()},base,on));"
+            "const first=body.children[0],think=body.children[2],liveHtml=live.innerHTML;"
+            "log[2].text+=' for the list.';body.scrollTop=0;"
+            "renderMonitorLive(Object.assign({log:log.slice()},base,on));"
+            "const kept=body.children[0]===first&&body.children[2]===think,firstText=first.textContent,grown=think.textContent,unmoved=body.scrollTop,busy=!!(body.flags&&body.flags.busy);"
+            "body.scrollTop=body.scrollHeight-body.clientHeight-10;"
+            "renderMonitorLive(Object.assign({log:log.slice()},base,on));"
+            "const followed=body.scrollTop===body.scrollHeight;"
+            "renderMonitorLive(Object.assign({running:false,log:[{t:'18:04:20',kind:'done',text:'本轮结束：新消息 0 · 交给采集 0 条 · 17.3 秒'}]},base,{history:[{at:'18:04',ok:true,new:0,made:0,seconds:17.3}]}));"
+            "return {idle,kept,firstText,grown,unmoved,followed,busy,liveHtml,rows:body.children.map(c=>c.className+'|'+c.textContent),ended:live.innerHTML,endedBusy:!!(body.flags&&body.flags.busy)};})();"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        out = json.loads(self.run_in_node(check))
+        # Nothing has run yet: one line says so, and the list of rounds says it too.
+        self.assertEqual(out["idle"]["rows"], ["trow tline|· 还没有跑过一轮。"])
+        self.assertIn('<div class="term-body" id="monitor-term-body"></div>', out["idle"]["html"])
+        self.assertIn('<span class="mono term-model">glm-5.3-flash</span>', out["idle"]["html"])
+        self.assertIn('<li class="note">还没有记录。</li>', out["idle"]["html"])
+        self.assertFalse(out["idle"]["busy"])
+        # While a round is on, each line keeps its own element and only the one that grew is written again.
+        self.assertTrue(out["kept"])
+        self.assertEqual(out["firstText"], "18:04:03 ▸ 截屏…")
+        self.assertEqual(out["grown"], "18:04:04 … Looking for the list.")
+        self.assertTrue(out["busy"])
+        self.assertIn("巡检中… 让模型读聊天列表…", out["liveHtml"])
+        # It stays at the bottom unless the owner has scrolled up to read.
+        self.assertEqual((out["unmoved"], out["followed"]), (0, True))
+        # A new round starts its own lines, and the cursor goes out with it.
+        self.assertEqual(out["rows"], ["trow tdone|18:04:20 ■ 本轮结束：新消息 0 · 交给采集 0 条 · 17.3 秒"])
+        self.assertFalse(out["endedBusy"])
+        self.assertIn(" · 17.3 秒", out["ended"])
+
+    def test_the_watch_dialog_says_when_the_next_round_is_and_the_rhythm_by_band(self) -> None:
+        script = self.SCRIPT
+        a, b = script.index("const TERM_MARK="), script.index("async function monitorPoll(){")
+        bands = [{"name": "工作时间", "days": "周一到周五", "on": [1, 2, 3, 4, 5], "from": 540, "to": 1140, "every": 20},
+                 {"name": "夜里", "days": "周一到周五", "on": [1, 2, 3, 4, 5], "from": 1380, "to": 540, "every": 60},
+                 {"name": "周末", "days": "周六、周日", "on": [6, 7], "from": None, "to": None, "every": 60}]
+        check = (
+            ESC + "const $=()=>null;const out=(()=>{\n" + script[a:b] + "\n"
+            "return [monitorLiveHtml({interval:20,model:'m',history:[],log:[]}),"
+            "monitorLiveHtml({interval:20,model:'m',history:[],log:[],next:'21:48',rhythm:{every:60,rule:'周末'},schedule:" + json.dumps(bands, ensure_ascii=False) + "}),"
+            "monitorLiveHtml({interval:20,model:'m',history:[],log:[],next:'20:52',rhythm:{every:3,rule:'测试环境'},schedule:" + json.dumps(bands, ensure_ascii=False) + "})];})();"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        plain, weekend, testing = json.loads(self.run_in_node(check))
+        # Without a rhythm of the moment the page falls back on the minutes it has always been told.
+        self.assertIn("巡检空闲，每 20 分钟自动跑一轮。</p>", plain)
+        self.assertNotIn("节奏", plain)
+        self.assertIn("巡检空闲，下一轮 21:48，每 60 分钟自动跑一轮（周末）。</p>", weekend)
+        self.assertIn('<p class="note" style="margin:12px 0 6px">节奏</p><ul class="monitor-hist">'
+                      '<li><span class="mono">周一到周五 09:00–19:00</span> · 每 20 分钟 · 工作时间</li>'
+                      '<li><span class="mono">周一到周五 23:00–09:00</span> · 每 60 分钟 · 夜里</li>'
+                      '<li style="color:var(--accent);font-weight:650"><span class="mono">周六、周日</span> · 每 60 分钟</li></ul>', weekend)
+        # A test environment runs at its one rhythm; the bands are not what is kept, so they are not shown.
+        self.assertIn("巡检空闲，下一轮 20:52，每 3 分钟自动跑一轮（测试环境）。</p>", testing)
+        self.assertNotIn("节奏", testing)
+
+    def test_the_watch_dialog_switches_reading_inside_conversations_and_says_when_there_is_no_grant(self) -> None:
+        script = self.SCRIPT
+        # On unless the configuration says otherwise; the owner is told what it costs — a conversation opened is read.
+        self.assertIn('<input type="checkbox" id="monitor-deep"\'+(d.deep===false?\'\':\' checked\')+\'><span>点进会话读全文、点开图片（读过的会话在云手机上会变成已读；点的时候云电脑窗口会被提到前面）</span>', script)
+        self.assertIn("(d.deep!==false&&d.grant===false?'<p class=\"note\" style=\"margin:0 0 12px\">还没有控制权限：巡检只读列表里的预览，点不进会话。在「系统设置 → 隐私与安全 → 设备控制和数据访问」里把「HLJ Computer Use」打开（系统弹框时点「打开系统设置」）。</p>':'')", script)
+        # Ticking it is saved at once, as the only thing changed; nothing else of the watch is sent.
+        self.assertIn("if(e.target.id==='monitor-deep'){await monitorDeep(!!e.target.checked);return;}", script)
+        self.assertIn("body:JSON.stringify({deep:!!on})", script)
+        self.assertIn("status(on?'巡检会点进有新消息的会话读全文。':'巡检只读列表里的预览，不点进会话。');", script)
+
+    def test_the_watch_card_shows_the_rhythm_of_the_moment_and_the_next_round_on_hover(self) -> None:
+        base = {"groups": ["狸猫"], "interval": 20, "running": False, "last": {}}
+        plain = self.run_cards(dict(base))["watch"]
+        self.assertIn('<span class="mono">每 20 分钟</span><span class="node-more">打开监控', plain)
+        self.assertIn('title="巡检：定时读反馈群的聊天列表，新消息交给采集">', plain)
+        paced = self.run_cards({**base, "rhythm": {"every": 60, "rule": "周末"}, "next": "21:48"})["watch"]
+        self.assertIn("每 60 分钟看一遍聊天列表", paced)
+        self.assertIn('<span class="mono">每 60 分钟</span><span class="node-more">打开监控', paced)
+        self.assertIn('title="巡检：定时读反馈群的聊天列表，新消息交给采集；下一轮 21:48">', paced)
+        self.assertIn("m.next||'',(m.rhythm||{}).every||0,(m.rhythm||{}).rule||''];}", self.SCRIPT)
+
+
+
+
+class SheetThreadTests(unittest.TestCase):
+    """bot 卡片里的对话按事项分开：顶部是目录，一行一个事项；点哪段只展开哪段。"""
+
+    THREADS = [
+        {"item": 17, "title": "客户 13800138001 推荐过酒店", "status": "needs_you", "group": "needs_you", "label": "需要你", "reason": "", "blocks": []},
+        {"item": 6, "title": "近期进入大量「无法服务」的客资", "status": "working", "group": "working", "label": "进行中", "reason": "", "blocks": []},
+        {"item": 2, "title": "商家退款申请长期无人处理", "status": "done", "group": "closed", "label": "已交报告", "reason": "", "blocks": []},
+    ]
+    STUBS = r"const icon=()=>'',sic=()=>'';"
+
+    def run_threads(self, threads: list, kept: object, picked: object, wide: bool) -> dict:
+        engine = node_binary()
+        if not engine:
+            self.skipTest("node is not installed")
+        script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+        a, b = script.index("function threadPick("), script.index("function renderSheet(")
+        check = (
+            ESC + self.STUBS + "\n" + script[a:b] + "\nconst threads=" + json.dumps(threads) + ";"
+            "process.stdout.write(JSON.stringify({pick:threadPick(threads," + json.dumps(kept) + "),"
+            "rows:threadIndexHtml(threads," + json.dumps(picked) + "," + json.dumps(wide) + ")}));\n"
+        )
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_the_thread_shown_is_the_one_kept_then_the_working_one_then_the_one_waiting_for_the_owner_then_the_newest(self) -> None:
+        threads = self.THREADS
+        self.assertEqual(self.run_threads(threads, 2, 2, True)["pick"], 2)  # still there: kept
+        self.assertEqual(self.run_threads(threads, 99, 2, True)["pick"], 6)  # gone: the one working
+        self.assertEqual(self.run_threads([threads[0], threads[2]], None, 2, True)["pick"], 17)  # none working: the one waiting for the owner
+        self.assertEqual(self.run_threads([threads[2]], None, 2, True)["pick"], 2)  # nothing else: the newest
+        self.assertEqual(self.run_threads([threads[2]], "2", 2, True)["pick"], "2")  # kept as it came, by digits too
+        self.assertIsNone(self.run_threads([], None, None, True)["pick"])
+
+    def test_the_index_lists_one_row_per_item_and_marks_the_one_shown(self) -> None:
+        rows = self.run_threads(self.THREADS, 2, 2, True)["rows"]
+        self.assertEqual((rows.count('data-thread="'), rows.count('aria-selected="true"'), rows.count('class="trow on"')), (3, 1, 1))
+        self.assertIn('aria-selected="true" data-thread="2"', rows)
+        self.assertEqual(rows.count('aria-expanded="true"'), 1)
+        self.assertIn("3 个事项，各占一段", rows)
+        # One row says its number, its title and its state; text that could be markup is shown as it is.
+        self.assertIn("#17", rows)
+        self.assertIn("商家退款申请长期无人处理", rows)
+        self.assertIn("需要你", rows)
+        marked = self.run_threads([{"item": 3, "title": "<b>报错</b>", "status": "working", "group": "working", "label": "进行中", "reason": "", "blocks": []}], None, 3, True)["rows"]
+        self.assertIn("&lt;b&gt;报错&lt;/b&gt;", marked)
+        self.assertNotIn("<b>报错</b>", marked)
+        # Folded: the list is gone; only the one shown stays under the head line.
+        rows = self.run_threads(self.THREADS, 2, 2, False)["rows"]
+        self.assertEqual((rows.count('data-thread="'), rows.count('aria-expanded="false"')), (1, 1))
+        self.assertIn('aria-selected="true" data-thread="2"', rows)
+        self.assertNotIn("#17", rows)
+
+    FAKE_PAGE = r"""
+const element=()=>({classList:{toggle(){},add(){},remove(){},contains(){return false}},innerHTML:'',style:{},dataset:{},value:'',hidden:false,setAttribute(){},getAttribute(){return null},
+  querySelectorAll(){return []},focus(){},scrollTop:0,addEventListener(){}});
+const cache={};
+const document={body:element(),addEventListener(){},querySelectorAll(){return []},querySelector:s=>cache[s]||(cache[s]=element()),
+  getElementById:s=>cache['#'+s]||(cache['#'+s]=element()),createElement(){return element()},readyState:'loading',documentElement:element(),hidden:false,fonts:null};
+const window={addEventListener(){},innerWidth:1440,matchMedia:()=>({matches:false,addEventListener(){}}),location:{hash:''},requestAnimationFrame(){},setTimeout,clearTimeout,setInterval,clearInterval,
+  localStorage:{getItem(){return null},setItem(){}}};
+const fetch=async()=>({ok:false});
+"""
+
+    def draw(self, steps: str) -> str:
+        """The card as the page draws it, with the page's own script and a page that is no page: what stands in `#sheet` after `steps` is run."""
+        engine = node_binary()
+        if not engine:
+            self.skipTest("node is not installed")
+        script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+        script = script[: script.rindex("init();")]  # the page is not started: only its ways of drawing are asked for
+        check = (
+            self.FAKE_PAGE + script + "\nS.bots=" + json.dumps([{"id": "m4", "name": "采集", "role": "intake", "model": "glm-5.4", "purpose": "", "status": "idle"}]) + ";"
+            "S.dialogs={m4:{threads:" + json.dumps([dict(t, blocks=[{"type": "message", "who": "glm", "text": "第 %s 件事的话" % t["item"], "at": "2026-12-20T00:00:00+00:00"}]) for t in self.THREADS]) + "}};"
+            "S.sheet='m4';" + steps + "process.stdout.write(document.querySelector('#sheet').innerHTML);\n"
+        )
+        done = subprocess.run([engine, "-"], input=check, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_the_card_as_drawn_opens_on_one_conversation_under_an_index_of_them_all(self) -> None:
+        drawn = self.draw("renderSheet(true);")
+        # The index, open, with all three; under it one conversation only — the one working, none being kept.
+        self.assertEqual((drawn.count('data-thread="'), drawn.count('<section class="thread">')), (3, 1))
+        self.assertIn("3 个事项，各占一段", drawn)
+        self.assertIn('aria-selected="true" data-thread="6"', drawn)
+        self.assertIn("第 6 件事的话", drawn)
+        self.assertNotIn("第 17 件事的话", drawn)
+        self.assertNotIn("第 2 件事的话", drawn)
+        # Another one picked from the index: it is the one shown, and the index folds to a line.
+        drawn = self.draw("renderSheet(true);S.thread['m4']='2';S.threadIndex['m4']=false;renderSheet(true);")
+        self.assertEqual((drawn.count('data-thread="'), drawn.count('<section class="thread">'), drawn.count('aria-expanded="false"')), (1, 1, 1))
+        self.assertIn("第 2 件事的话", drawn)
+        self.assertNotIn("第 6 件事的话", drawn)
+        # One conversation only: no index, just it.
+        drawn = self.draw("S.dialogs.m4.threads=[S.dialogs.m4.threads[0]];renderSheet(true);")
+        self.assertEqual((drawn.count('class="tindex"'), drawn.count('<section class="thread">')), (0, 1))
+        self.assertIn("第 17 件事的话", drawn)
+
+    def test_the_card_shows_the_index_only_where_there_is_more_than_one_conversation_and_only_the_one_picked(self) -> None:
+        script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+        self.assertIn("const listed=threads.length>1,wide=S.threadIndex[S.sheet]!==false;", script)
+        self.assertIn("const shown=listed?threads.filter(t=>String(t.item)===String(picked)):threads;", script)
+        self.assertIn("(listed?threadIndexHtml(threads,picked,wide):'')+", script)
+        self.assertIn("shown.map(threadHtml).join('')", script)
+        self.assertIn("thread:{},threadIndex:{},", script)
+        # Picking a row folds the index and starts that conversation at its top; the head line opens the index again; a card opens with it open.
+        self.assertIn("if(b.dataset.thread&&S.sheet){S.thread[S.sheet]=b.dataset.thread;S.threadIndex[S.sheet]=false;S.sheetScroll=0;S.sheetSig='';renderSheet(true);return;}", script)
+        self.assertIn("if(b.hasAttribute('data-thread-index')&&S.sheet){S.threadIndex[S.sheet]=b.getAttribute('aria-expanded')!=='true';S.sheetSig='';renderSheet(true);return;}", script)
+        self.assertIn("S.sheetScroll=0;S.sheetSig='';S.threadIndex[id]=true;closePanes();", script)
 
 
 if __name__ == "__main__":

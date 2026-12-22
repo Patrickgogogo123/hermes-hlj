@@ -65,7 +65,7 @@ Debian / Ubuntu：`sudo apt-get install -y git`。
 
 ## MCode CLI（可选）
 
-复核置信度低于阈值时，Worker 会调用 MCode 做一次独立重分析（见 [docs/PIPELINE.md](PIPELINE.md) 的「复核置信度低时：MCode 独立重分析」）。不装也能跑：
+旧流水线的「置信度低于阈值时调用 MCode 独立重分析」已随流水线拆除（2026-12-18）；现役小队不调用 MCode。以下安装说明仅在这台机器仍需 MCode CLI 本身时适用。不装也能跑：
 默认的 `HLJ_MCODE_ESCALATION=auto` 只在找得到 `mcode` 时才介入。
 
 - 在这台机器上装好 MiniMax Code CLI，并执行一次 `mcode login`。登录态保存在 MCode 自己的数据目录

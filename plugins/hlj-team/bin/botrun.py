@@ -64,12 +64,14 @@ RULES: dict[str, str] = {
         "上面有上游交来的报告时，先读它们，再接着查，并在报告里说明你和上游哪里不一样。"
         "事项写了发生时间时，查日志用 from 和 to 指到那段时间（相隔不超过 7 天），不要只看最近半小时。"
         "报告里的订单号、traceId、代码位置只能来自你查到的内容。"
+        "派活时会告诉你此刻哪些数据源能用：用不了的不去查，也不写成「查不到记录」，写进报告的 unavailable，缺口 kind 写「工具不可用」。"
     ),
     "judge": (
         "你在一个事项的聊天里，上游交来的报告在下面。逐条对照它们的证据，一致的采信，不一致的看谁的对得上。"
         "裁定后必须用 submit_verdict 交出裁定和稿子。事项写了类型：排障，给研发的报告写清根因、位置和证据，问题在代码里就填 repo；"
         "使用咨询，给同事看的摘要就是答案，不写内部标识和操作步骤；需求，把规格说明写进 spec，必须写。"
         "都不足，或分歧大到判不了，就在 decision 里写「证据不足」，不要编。上面没有报告时，就事项本身查证再裁定。"
+        "上游报告的 unavailable 是我们自己的数据源用不了：缺口全是这一类时 tool_blocked 填 true，不向群里要资料。"
     ),
     "fixer": (
         "你在一个事项的聊天里，上游的裁定在下面；改的是哪个仓库写在事项的 work 里，文件都在为这件事建好的工作副本中。"
@@ -264,12 +266,17 @@ def _last_words(config: Mapping[str, Any], bot: Mapping[str, Any], messages: lis
     _say(config["bots_db"], turn["chat_id"], turn["id"], text or toolbox.outcome or "（已交出结果。）")
 
 
-def _after(config: Mapping[str, Any], turn: Mapping[str, Any], handed_in: bool, code: str = "") -> None:
+def _after(config: dict[str, Any], turn: Mapping[str, Any], handed_in: bool, code: str = "", refused: str = "") -> None:
     """The item is moved on, or told why it cannot move. A bot that asked a question is waiting, not failed."""
     db = config["bots_db"]
     number, role = turn.get("item_number"), str(turn.get("role") or "")
     if number is None or role not in ("locator", "judge", "fixer"):
         return
+    if not handed_in and refused:
+        # The work was refused by a check and the turn ended there: the same bot is asked again, with the reason, and
+        # nobody has to press anything for it to happen.
+        if botflow.reask(config, int(number), str(turn["bot_id"]), role, refused) is not None:
+            return
     if not handed_in:
         row = next((r for r in botstore.links(db, number=number, bot_id=turn["bot_id"]) if r["role"] == role), None)
         if row is not None and row["state"] not in botstore.FINISHED_LINKS:
@@ -394,7 +401,7 @@ def run_turn(config: Mapping[str, Any], turn: Mapping[str, Any]) -> None:
             _last_words(config, bot, messages, toolbox, turn, deadline)
             break
     botstore.finish_turn(db, turn["id"], "done")
-    _after(config, turn, handed_in=toolbox.finished)
+    _after(config, turn, handed_in=toolbox.finished, refused=toolbox.refused)
 
 
 def fail(config: Mapping[str, Any], turn: Mapping[str, Any], code: str, message: str) -> None:

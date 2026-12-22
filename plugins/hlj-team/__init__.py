@@ -1,5 +1,5 @@
-"""HLJ troubleshooting pipeline: launcher, Worker, task store and panel.
+"""HLJ 排障小队：采集 → 定位 → 裁定 → 修复 → 出口，流程即数据。
 
-There is no chat-framework plugin here any more. A question enters through
-launcher.py (the panel or a command line calls it) and bin/worker.py does the work.
+一个消息从主聊天或巡检进来，采集 bot 切成事项派下去；每个环节一个
+回合一个进程（bin/botrun.py），出口走群消息、GitLab MR 或 spec.md。
 """
